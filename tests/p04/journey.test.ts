@@ -11,8 +11,9 @@ import { P03Coordinator } from '../../packages/p03/coordinator.js';
 import { P03Error } from '../../packages/p03/errors.js';
 import { P04Coordinator } from '../../packages/p04/coordinator.js';
 import { P04Error } from '../../packages/p04/errors.js';
+import { createP04NativeReader } from '../../packages/p04/native-reader.js';
 import {
-  ERP_TOKENS, ZAMMAD_ORGS, ZAMMAD_TICKETS, ZAMMAD_USERS,
+  ERP_TOKENS, ZAMMAD_ORGS, ZAMMAD_TICKETS, ZAMMAD_TOKENS, ZAMMAD_USERS,
 } from '../p03/fixture.js';
 import {
   P04_LAB, P04_ORG_A, P04_ORG_B, P04_P03_LAB_A, P04_P03_LABS,
@@ -1061,6 +1062,72 @@ test('isolated P04 employee journey on existing loopback fixtures', async (t) =>
           participants: 5, assignments: 2, messages: 0, commitments: 7, steps: 15,
         });
         st.diagnostic('prior hold/reply state stayed open for new review and commitment; stale baselines stayed open; fresh bound P03 action/reply fulfilled; relaunch changed nothing');
+      } finally {
+        await stack.close();
+      }
+    });
+
+    await t.test('native reader verifies P03 receipts through existing Zammad and ERP HTTP APIs', async (st) => {
+      await resetP04(pool);
+      const stack = await startP04Stack(pool);
+      try {
+        const nativeReader = createP04NativeReader([{
+          config: stack.configA,
+          supportParticipantId: P.maya,
+          supportToken: ZAMMAD_TOKENS.supportA,
+          billingToken: ERP_TOKENS.billingA,
+        }]);
+        await seedP04Participants(stack.coordinator);
+        const assignment = await stack.coordinator.assign(requestInput({
+          request_id: 'req-native-reader-base',
+        }));
+        await stack.coordinator.accept({
+          v: '1.0', request_id: 'req-native-reader-accept',
+          assignment_id: assignment.assignment_id, actor_participant_id: P.maya,
+        });
+        const handoff = await supportHandoff(stack, 'p04-native-reader-handoff');
+        const review = await stack.p03A.review({
+          v: '1.0', review_id: handoff.review_id, staff: P04_STAFF.imani,
+          decision: duplicateDecision(),
+        });
+        const reply = await stack.p03A.reply({
+          v: '1.0', review_id: handoff.review_id, staff: P04_STAFF.maya,
+        });
+        const held = review.invoices.find((entry) => entry.name === 'PI-DUP-0001')?.after;
+        const keep = review.invoices.find((entry) => entry.name === 'PI-VALID-0001')?.after;
+        assert.ok(held && keep);
+        assert.deepEqual(await nativeReader.verifyInvoiceHold({
+          org_id: P04_ORG_A, held_invoice: 'PI-DUP-0001', keep_invoice: 'PI-VALID-0001',
+          held_after: held, keep_after: keep,
+        }), { verified: true, detail: 'readback_confirmed' });
+        assert.deepEqual(await nativeReader.verifyInvoiceHold({
+          org_id: P04_ORG_A, held_invoice: 'PI-DUP-0001', keep_invoice: 'PI-VALID-0001',
+          held_after: { ...held, modified_local: '2000-01-01 00:00:00.000000' },
+          keep_after: keep,
+        }), { verified: false, detail: 'held_readback_mismatch' });
+        assert.deepEqual(await nativeReader.verifyInvoiceHold({
+          org_id: 'org-missing', held_invoice: 'PI-DUP-0001', keep_invoice: 'PI-VALID-0001',
+          held_after: held, keep_after: keep,
+        }), { verified: false, detail: 'unknown_org' });
+        assert.ok(reply.reply);
+        assert.deepEqual(await nativeReader.verifyTicketReply({
+          org_id: P04_ORG_A, ticket_id: ZAMMAD_TICKETS.orgA.ticketId,
+          article_id: reply.reply.article_id, created_by_id: reply.reply.created_by_id,
+          body: reply.reply.body, staff: reply.reply.staff, author_participant_id: P.maya,
+        }), { verified: true, detail: 'reply_confirmed' });
+        assert.deepEqual(await nativeReader.verifyTicketReply({
+          org_id: P04_ORG_A, ticket_id: ZAMMAD_TICKETS.orgA.ticketId,
+          article_id: reply.reply.article_id, created_by_id: reply.reply.created_by_id,
+          body: `${reply.reply.body} altered`, staff: reply.reply.staff,
+          author_participant_id: P.maya,
+        }), { verified: false, detail: 'reply_body_mismatch' });
+        assert.deepEqual(await nativeReader.verifyTicketReply({
+          org_id: P04_ORG_A, ticket_id: ZAMMAD_TICKETS.orgA.ticketId,
+          article_id: reply.reply.article_id, created_by_id: reply.reply.created_by_id,
+          body: reply.reply.body, staff: reply.reply.staff,
+          author_participant_id: P.northbank,
+        }), { verified: false, detail: 'unknown_author' });
+        st.diagnostic('native reader verified held/replied receipt through existing Zammad/ERP HTTP clients; mismatch, wrong author and unknown org stayed unverified');
       } finally {
         await stack.close();
       }

@@ -7,9 +7,9 @@ Opened this way, the page is not connected to the local manual API. `fixture.js`
 ## What you can try
 
 1. Open the case from Shift or Queue.
-2. Follow a claim to its evidence, open the invoice, then use the return control.
-3. Enter a reason and select **Record disposition**. The receipt is simulated.
-4. To see a stale case, reset the demo and write a reason. Select **Simulate a change elsewhere**, then record your disposition. The page refuses it and keeps your draft.
+2. Follow a claim to its evidence, open the invoice, then use the return control. Next to the original record, the Evidence tab lists what the record doesn't show. Your reason never appears there.
+3. Under **Your finding**, nothing is chosen for you. Choose **Leave open** if the evidence isn't enough. That records nothing, and the case stays open with its owner. Or choose **Resolve as a routine dispute**, enter a reason and select **Record disposition**. The receipt is simulated. After a reload or a demo reset, both choices start blank again. A kept reason draft is shown read-only until you choose Resolve again.
+4. To see a stale case, reset the demo, choose **Resolve as a routine dispute** and write a reason. Select **Simulate a change elsewhere**, then record your disposition. The page refuses it and keeps your draft.
 
 Reloading resets the case. An unfinished draft stays in the tab's session storage until you record it, discard it or close the tab.
 
@@ -20,7 +20,7 @@ Reloading resets the case. An unfinished draft stays in the tab's session storag
 | `Esc` | Go back one layer, except while typing |
 | `/` | Find evidence, except while typing |
 
-No shortcut records a disposition.
+No shortcut records a disposition. Pressing `Enter` on a choice doesn't submit it.
 
 ## Isolated browser test
 

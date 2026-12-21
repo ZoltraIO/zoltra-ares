@@ -64,6 +64,14 @@ let outstandingKey = null;
 let draft = '';
 let draftSurvivesReload = true;
 let openedRevision = manual ? null : 0;
+// The analyst's choice in the disposition form. Only the analyst sets it, on this screen. A reload, a new
+// case or a demo reset starts blank, even when a reason draft is kept; the draft stays readable instead.
+let choice = null;
+// Set when the analyst chose to leave the case open. It records nothing and lives only on this screen.
+let keptOpen = null;
+const chosen = () => choice;
+// What the dispute record does not contain. These come from the record's shape, not from a guess.
+const GAPS = ['Why the dispute was raised', 'Whether a payment or approval changed'];
 // A decision that was sent and not yet read back: { input, phase, attempts, refused, checkedAt, snapshot }.
 // `phase` is sending, unknown or committed. `input` never changes, so a retry is the same request.
 let outstanding = null;
@@ -76,6 +84,8 @@ function loadSaved() {
   draftKey = key;
   outstandingKey = `ares-outstanding:${who.principal_id}:${caseId}`;
   draft = '';
+  choice = null;
+  keptOpen = null;
   outstanding = null;
   openedRevision = manual ? null : 0;
   draftSurvivesReload = true;
@@ -375,7 +385,7 @@ function returnControl() {
 // ---------- API reads and the one write (browser test only) ----------
 
 let phase = manual ? 'loading' : 'ready'; // loading, ready or failed
-let failure = null;    // The last read failed: { kind, what }
+let failure = null;    // The last read failed: { kind, what, at }
 let conflict = false;  // A decision was refused because the case had moved on, and it hasn't been read since
 let refusal = '';      // Why the API refused a decision outright
 let reading = false;
@@ -416,7 +426,7 @@ async function load({ evidence = true } = {}) {
         : `The case is now at revision ${view.case.revision}.`));
     return true;
   }
-  failure = result;
+  failure = { ...result, at: new Date().toISOString() };
   // Without access, what was read earlier comes off the screen too.
   if (phase !== 'ready' || result.kind === 'denied' || result.kind === 'missing') {
     phase = 'failed';
@@ -572,10 +582,20 @@ function waitingScreen() {
   return {
     name: title, crumbs: [title],
     html: `<div class="page"><h1 tabindex="-1" data-start>${title}</h1>
-      <p class="lead">${failed ? `${problem(failure)} No case data is shown.` : 'Reading from the local API.'}</p>
+      <p class="lead">${failed ? `${problem(failure)} No case data is shown, so this can't tell you whether anything needs you.` : 'Reading from the local API.'}</p>
       ${failed ? left : ''}
       ${failed ? '<div class="actions"><button type="button" class="primary" data-action="read" data-key="retry-read">Try again</button></div>' : ''}</div>`,
   };
+}
+
+// What Shift's Needs you and the Queue list are based on: the last successful read, and whether checking
+// again failed. A denied or missing read never gets here; it takes the case off screen instead.
+function readState(key) {
+  const last = clockTime(readAt);
+  if (reading) return `<p class="read-state quiet" data-key="${key}">Checking now. Showing the last successful read at ${last}.</p>`;
+  if (failure) return `<p class="read-state alert" data-key="${key}">Couldn't check at ${clockTime(failure.at)}. ${problem(failure)}
+    Showing the last successful read at ${last}.</p>`;
+  return `<p class="read-state quiet" data-key="${key}">Based on the last successful read at ${last}. Only the one case loaded here is checked.</p>`;
 }
 
 function shiftScreen() {
@@ -592,22 +612,26 @@ function shiftScreen() {
         ${unfinished()}
         <section class="block" aria-labelledby="needs">
           <h2 id="needs">Needs you</h2>
+          ${readState('shift-read')}
           ${isOpen() ? `<article class="decision">
             <div class="decision-head"><h3>${TITLE}</h3>${statusChip()}</div>
-            <p class="question">Is this a routine dispute?</p>
-            <p class="quiet">The case stays open until you record a disposition.</p>
+            <p class="question">Decide whether the evidence is enough to resolve it.</p>
+            <p class="quiet">The case stays open until you record a disposition. Leaving it open records nothing.</p>
             <div class="actions">
               <a class="button primary" href="${links.investigation()}" data-key="open-case">Open case</a>
               <a class="text-link" href="${links.evidence}" data-key="shift-evidence">Read the evidence</a>
             </div>
-          </article>` : `<p class="empty">No cases need you. Last read ${clockTime(readAt)}.</p>`}
+          </article>` : `<p class="empty" data-key="shift-empty">${failure
+    ? `Nothing needed you in the last successful read at ${clockTime(readAt)}. It may be out of date.`
+    : `Nothing needs you in the last successful read at ${clockTime(readAt)}.`}</p>`}
         </section>
       </div>
       <aside aria-label="Shift context">
         <section class="side">
           <h2>Data source</h2>
           <p>${chip(words.source)}</p>
-          ${facts([['Last read', clockTime(readAt)], ['Organization', mono(subject.org_id)], ['Evidence records', mono(view.case.evidence_refs.length)]])}
+          ${facts([['Last successful read', clockTime(readAt)], ['Organization', mono(subject.org_id)], ['Evidence records', mono(view.case.evidence_refs.length)]])}
+          <p class="quiet">This console reads one case. It doesn't show whether the rest of the lab is healthy.</p>
         </section>
         <section class="side">
           <h2>${words.latest}</h2>
@@ -646,6 +670,7 @@ function queueScreen({ params }) {
 
   const preview = `<button type="button" class="return narrow-only" data-action="close-preview" data-key="close-preview">
       <span aria-hidden="true">←</span> Back to queue</button>
+    <div class="narrow-block">${readState('queue-read')}</div>
     <div class="title-line"><h2 class="case-title" tabindex="-1" data-start>${TITLE}</h2>${statusChip()}</div>
     ${facts([
     ['Case', mono(item.case_id)], ['Organization', mono(subject.org_id)], ['Invoice ID', mono(subject.native_invoice_id)],
@@ -666,10 +691,13 @@ function queueScreen({ params }) {
           <nav class="filters" aria-label="Queue filters">${Object.entries(queueViews).map(([id, label]) =>
     `<a href="${links.queue(id)}" data-replace data-key="filter-${id}" ${id === current ? 'aria-current="true"' : ''}>${label}</a>`).join('')}</nav>
         </div>
+        ${readState('queue-read')}
         ${listed ? `<div class="row row-head" aria-hidden="true"><span>Severity</span><span>Subject</span><span>Owner</span><span>Status</span><span>Age</span></div>
           <ul class="rows" data-arrows>${row}</ul>
           ${kept ? `<p class="list-note">This case ${isOpen() ? 'was reopened by the demo reset' : 'was resolved'} since you opened this view. It leaves the list when you change filters.</p>` : ''}`
-    : `<div class="empty-pane"><p>No cases match these filters.</p>
+    : `<div class="empty-pane"><p data-key="queue-empty">${failure
+      ? `No case matched these filters in the last successful read at ${clockTime(readAt)}. It may be out of date.`
+      : `No case matches these filters in the last successful read at ${clockTime(readAt)}.`}</p>
             ${current === 'open' ? '' : `<a class="button" href="${links.queue()}" data-replace data-key="clear-filters">Clear filters</a>`}</div>`}
       </section>
       <section class="detail-pane" aria-label="Case preview">${listed ? preview : '<p class="quiet">No case selected.</p>'}</section>
@@ -685,14 +713,15 @@ function evidenceLink(key, item = observation) {
     ${body}</a>` : `<div class="evidence-link">${body}</div>`;
 }
 
-const tabs = { summary: 'Summary', timeline: 'Timeline', evidence: 'Evidence' };
+const tabs = { summary: 'Summary', timeline: 'Timeline', evidence: 'Evidence', entities: 'Entities' };
 
 function caseScreen({ rest, params }) {
   if (rest.length !== 1 || rest[0] !== caseId) return missingScreen();
   const tab = Object.hasOwn(tabs, params.get('tab')) ? params.get('tab') : 'summary';
   const wanted = params.get('observation');
   const body = tab === 'timeline' ? timelinePanel()
-    : tab === 'evidence' ? evidencePanel(!wanted || wanted === observation.ref) : summaryPanel();
+    : tab === 'evidence' ? evidencePanel(!wanted || wanted === observation.ref)
+      : tab === 'entities' ? entitiesPanel() : summaryPanel();
   return {
     name: `${tabs[tab]}, ${TITLE}`,
     crumbs: ['Investigation', caseId],
@@ -724,39 +753,85 @@ function summaryPanel() {
       <h2>Current state</h2>
       <p>${isOpen() ? `Open. ${mono(view.case.owner)} owns this case.` : `Resolved at revision ${mono(view.case.revision)}${decision() ? ' as a routine dispute.' : `. ${notReadBack}`}`}</p>
     </section>
-    <section class="block"><h2>What the evidence says</h2>
+    <section class="block"><h2>What the source recorded</h2>
+      <p class="quiet">From billing record ${mono(record.native_id)}. These are source facts, not anyone's conclusion.</p>
       <dl class="ledger">
         ${claim('Who', actorOf(record), 'who')}
         ${claim('What', `Recorded a dispute on <a class="text-link mono" href="${links.entity}" data-key="summary-entity">${esc(subject.native_invoice_id)}</a> for ${mono(amountOf(record))}`, 'what')}
         ${claim('When', stamp(record.occurred_at), 'when')}
         ${claim('Where', `${mono(subject.source)} at ${mono(subject.org_id)}`, 'where')}
-        ${claim('Why', missing)}
-        ${claim('Payment or approval change', missing)}
       </dl>
     </section>
+    <section class="block"><h2>What the evidence doesn't show</h2>
+      <ul class="gaps">${GAPS.map((gap) => `<li>${gap}</li>`).join('')}</ul>
+    </section>
     <section class="block"><h2>Contrary evidence</h2><p>No contrary evidence is linked.</p></section>
-    ${isOpen() ? '<section class="block"><h2>Next step</h2><p>Review the linked evidence, then record a disposition.</p></section>' : ''}`;
+    <section class="block finding"><h2>Analyst's finding</h2>${findingSummary()}</section>
+    ${isOpen() ? '<section class="block"><h2>Next step</h2><p>Decide whether the evidence is enough to resolve this case. If it isn\'t, leave it open.</p></section>' : ''}`;
 }
 
+// The analyst's conclusion, kept apart from what the source recorded.
+function findingSummary() {
+  const done = decision();
+  if (done) return `<p>Resolved as a routine dispute by ${mono(done.principal_id)} at revision ${mono(done.revision)}. ${simulated}</p>
+    <p class="quiet">Their reason, in their words:</p><blockquote>${esc(done.change.input.reason)}</blockquote>`;
+  if (!isOpen()) return `<p class="quiet">${notReadBack}</p>`;
+  if (keptOpen?.revision === view.case.revision) return `<p>None recorded. You chose to leave the case open at ${clockTime(keptOpen.at)}.</p>`;
+  return '<p>None recorded. Nothing is chosen for you.</p>';
+}
+
+// Case changes and the source event, newest first by when each happened. A tie keeps the case's own
+// order, and a case change at the same instant as the source event is shown above it.
 function timelinePanel() {
-  return `<section><h2 tabindex="-1" data-start data-key="timeline">Timeline</h2>
-    <p class="quiet">Newest first. Times are UTC.</p>
-    ${historyBehind() ? `<p class="alert">This timeline was read at revision ${mono(view.changes.at(-1).revision)}. The case is now at revision ${mono(view.case.revision)}.</p>` : ''}
-    <ol class="timeline">
-      ${[...view.changes].reverse().map(({ revision, principal_id: by, change: { input }, recorded_at: when }) => `<li>
+  const second = (iso) => iso.slice(0, 19);
+  const received = observation.received_at;
+  const changes = view.changes.map(({ revision, principal_id: by, change: { input }, recorded_at: when }) => ({
+    at: when, rank: revision + 1, html: `<li data-at="${esc(when)}">
         <div class="timeline-mark mono">r${revision}</div>
         <div>
           <p class="timeline-title"><strong>${input.kind === 'resolve' ? 'Case resolved' : 'Case opened'}</strong>${simulated}</p>
           <p class="quiet">${mono(by)} · ${stamp(when)}</p>
           ${input.kind === 'resolve' ? `<p>Routine dispute</p><blockquote>${esc(input.reason)}</blockquote>` : `<p>${words.opened}</p>`}
           ${manual ? `<p class="quiet">Request ${mono(input.request_id)}</p>` : ''}
-        </div></li>`).join('')}
-      <li><div class="timeline-mark mono">src</div><div>
+        </div></li>`,
+  }));
+  const source = { at: record.occurred_at, rank: 0, html: `<li data-at="${esc(record.occurred_at)}" data-key="timeline-source">
+        <div class="timeline-mark mono">src</div><div>
         <p class="timeline-title"><strong>Invoice dispute recorded</strong></p>
         <p class="quiet">${record.actor === null ? missing : mono(record.actor)} · ${stamp(record.occurred_at)}</p>
+        ${second(received) === second(record.occurred_at) ? ''
+    : `<p class="quiet" data-key="timeline-received">The evidence arrived here ${stamp(received)}.</p>`}
         <p><a class="text-link" href="${links.evidence}" data-key="timeline-evidence">Read the evidence</a></p>
-      </div></li>
+      </div></li>` };
+  const entries = [...changes, source].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.rank - a.rank);
+  return `<section><h2 tabindex="-1" data-start data-key="timeline">Timeline</h2>
+    <p class="quiet">Newest first, by when each event happened. Times are UTC.</p>
+    ${historyBehind() ? `<p class="alert">This timeline was read at revision ${mono(view.changes.at(-1).revision)}. The case is now at revision ${mono(view.case.revision)}.</p>` : ''}
+    <ol class="timeline">
+      ${entries.map((entry) => entry.html).join('')}
     </ol></section>`;
+}
+
+// Only relationships the loaded case itself proves: the record in its evidence_refs, and the invoice
+// its scope names. Nothing is inferred from names, amounts or other cases.
+function entitiesPanel() {
+  const linked = view.case.evidence_refs.includes(observation.ref);
+  const scope = view.case.scope;
+  const scoped = Object.keys(subject).every((key) => scope?.[key] === subject[key]);
+  const row = (key, href, title, detail, why) => `<li><a class="evidence-link" href="${href}" data-key="${key}">
+      <span><strong>${title}</strong><span class="mono">${detail}</span></span><span class="quiet">${why}</span></a></li>`;
+  return `<section><h2 tabindex="-1" data-start data-key="entities">Entities</h2>
+    <p class="quiet">Only what this case links to. Nothing here is inferred.</p>
+    <ul class="entity-links">
+      ${linked ? row('entities-evidence', links.evidence, 'Source record',
+    `${esc(record.native_id)} · ${esc(subject.source)} revision ${esc(record.source_revision)}`, 'Listed as this case\'s evidence') : ''}
+      ${scoped ? row('entities-invoice', links.entity, `Invoice ${esc(subject.native_invoice_id)}`,
+    `${esc(subject.org_id)} · ${esc(subject.source)}`, 'Named in this case\'s scope') : ''}
+    </ul>
+    ${linked || scoped ? '' : '<p>This case links to no record or invoice in the last read.</p>'}
+    <section class="block"><h3>Not linked by this case</h3>
+      ${facts([['Payment or approval', missing]])}</section>
+  </section>`;
 }
 
 function evidencePanel(found) {
@@ -775,10 +850,12 @@ function evidencePanel(found) {
     ['Source record', `${mono(record.native_id)}, source revision ${mono(record.source_revision)}`],
     ['Operation', mono(record.operation)],
     ['Result', mono(record.result)],
-    ['Reason for dispute', missing],
   ])}
     <section class="block"><h3>${words.added}</h3>
       ${facts([['Evidence ID', mono(observation.ref)], ['Received', stamp(observation.received_at)]])}</section>
+    <section class="block" data-key="evidence-gaps"><h3>What this record doesn't show</h3>
+      <ul class="gaps">${GAPS.map((gap) => `<li>${gap}</li>`).join('')}</ul>
+      <p class="quiet">Any reason or finding from an analyst is kept on the Summary tab. It is not part of this record.</p></section>
     <section class="block">
       <div class="title-line">
         <button type="button" data-action="inspect" data-key="inspect" aria-expanded="${inspectorOpen}" aria-controls="original">${inspectorOpen ? 'Hide' : 'Show'} original record</button>
@@ -872,17 +949,28 @@ function dispositionPanel() {
       : `Only ${mono(view.case.owner)} can record a disposition on this case.`}</p>${draft ? savedDraft(draft) : ''}`;
   } else {
     body = `${refusal ? `<div class="conflict refusal"><h3 tabindex="-1" data-key="outcome">Not recorded</h3><p>${refusal} Your draft is kept.</p></div>` : ''}
+    ${keptOpen?.revision === view.case.revision ? `<div class="receipt">
+      <h3 tabindex="-1" data-key="outcome">Left open. Nothing was recorded.</h3>
+      ${facts([['Status', 'Open'], ['Owner', mono(view.case.owner)], ['Revision', mono(view.case.revision)]])}
+      <p class="quiet">The case is unchanged. This note is only on this screen and a reload forgets it.</p></div>` : ''}
     <form id="disposition-form" novalidate>
-      <p class="fixed-value">Routine dispute</p>
-      <label for="reason">Reason</label>
-      <p class="quiet" id="reason-help">Explain what in the evidence supports this.</p>
-      <textarea id="reason" data-key="reason" rows="5" maxlength="${REASON_MAX}" required
-        aria-describedby="reason-help reason-error">${esc(draft)}</textarea>
-      <p class="field-error" id="reason-error" role="alert"></p>
-      <p class="draft-line quiet"><span id="draft-status">${draftStatus()}</span><span class="mono" id="reason-count">${draft.length}/${REASON_MAX}</span></p>
-      <p>This resolves the case. It does not change the invoice or approve a payment.</p>
-      <button type="submit" class="primary wide" data-key="record">Record disposition</button>
-      <p class="sim-note">${simulated}<span>${manual ? 'Saved to the local scratch database.' : 'Saved only in this page. Reloading resets the case.'}</span></p>
+      <fieldset class="choices">
+        <legend>Your finding</legend>
+        <p class="quiet">Nothing is chosen for you.</p>
+        ${[['open', 'Leave open', "The evidence isn't enough yet. Nothing is recorded."],
+    ['resolve', 'Resolve as a routine dispute', 'Records your finding and closes the case.']].map(([value, label, hint]) =>
+    `<label class="choice"><input type="radio" name="choice" value="${value}" data-key="choice-${value}" ${chosen() === value ? 'checked' : ''}>
+          <span><strong>${label}</strong><span class="quiet">${hint}</span></span></label>`).join('')}
+      </fieldset>
+      ${chosen() === 'resolve' ? resolveFields() : chosen() === 'open' ? `<div class="open-note">
+        <p>The case stays open with ${mono(view.case.owner)}. Nothing is sent or saved.</p>
+        <p>Still missing from the evidence:</p>
+        <ul class="gaps">${GAPS.map((gap) => `<li>${gap}</li>`).join('')}</ul>
+        ${draft.trim() ? `<p class="quiet">Your reason draft is kept. ${draftStatus()}.</p>` : ''}
+        <button type="submit" class="primary wide" data-key="keep-open">Keep open</button></div>`
+    : draft.trim() ? `<div class="kept-draft" data-key="kept-draft">
+        <p>Your reason draft is kept. Choose Resolve as a routine dispute to use it.</p>
+        <blockquote>${esc(draft)}</blockquote></div>` : ''}
     </form>`;
   }
   return `<section class="side">
@@ -890,6 +978,18 @@ function dispositionPanel() {
     </section>
     <section class="side"><h2 tabindex="-1" data-key="disposition">Disposition</h2>${body}</section>
     ${manual ? '' : demoPanel()}`;
+}
+
+function resolveFields() {
+  return `<label for="reason">Reason</label>
+      <p class="quiet" id="reason-help">Explain what in the evidence supports resolving it.</p>
+      <textarea id="reason" data-key="reason" rows="5" maxlength="${REASON_MAX}" required
+        aria-describedby="reason-help reason-error">${esc(draft)}</textarea>
+      <p class="field-error" id="reason-error" role="alert"></p>
+      <p class="draft-line quiet"><span id="draft-status">${draftStatus()}</span><span class="mono" id="reason-count">${draft.length}/${REASON_MAX}</span></p>
+      <p>This resolves the case. It does not change the invoice or approve a payment.</p>
+      <button type="submit" class="primary wide" data-key="record">Record disposition</button>
+      <p class="sim-note">${simulated}<span>${manual ? 'Saved to the local scratch database.' : 'Saved only in this page. Reloading resets the case.'}</span></p>`;
 }
 
 function demoPanel() {
@@ -1113,6 +1213,8 @@ const actions = {
   reset() {
     store.reset();
     readCase();
+    keptOpen = null;
+    choice = null; // a fresh case never inherits a conclusion; a kept draft stays readable until Resolve is chosen
     demoNote = 'Case reset to revision 0. Your draft was left alone.';
     refresh('demo-note');
   },
@@ -1141,6 +1243,12 @@ document.addEventListener('click', (event) => {
 // A click matters only until focus moves. Some browsers don't focus a clicked link, so it is tracked separately.
 document.addEventListener('focusin', () => { clickedKey = null; });
 
+document.addEventListener('change', (event) => {
+  if (event.target.name !== 'choice') return;
+  choice = event.target.value;
+  refresh(`choice-${choice}`);
+});
+
 document.addEventListener('input', (event) => {
   if (event.target.id !== 'reason') return;
   setDraft(event.target.value);
@@ -1152,6 +1260,14 @@ document.addEventListener('input', (event) => {
 document.addEventListener('submit', (event) => {
   if (event.target.id === 'disposition-form') {
     event.preventDefault();
+    if (event.submitter?.dataset.key === 'keep-open') {
+      keptOpen = { revision: view.case.revision, at: new Date().toISOString() };
+      refresh('outcome');
+      announce('Left open. Nothing was recorded.');
+      return;
+    }
+    // Only the Record disposition button records. It exists only once Resolve is chosen.
+    if (event.submitter?.dataset.key !== 'record') return;
     const reason = draft.trim();
     if (!reason) {
       showError($('#reason'), $('#reason-error'), 'Enter a reason.');
@@ -1207,6 +1323,11 @@ $('#discard').addEventListener('close', (event) => {
 // No shortcut records a disposition. That takes the Record disposition button.
 document.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || $('#discard').open) return;
+  // Enter on a choice must not submit the form. Recording takes the button.
+  if (event.key === 'Enter' && event.target.matches('input[type="radio"]')) {
+    event.preventDefault();
+    return;
+  }
   if (event.target.matches('input, textarea')) return;
   if (event.key === '/') {
     event.preventDefault();

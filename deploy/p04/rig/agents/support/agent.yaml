@@ -1,0 +1,18 @@
+name: copperline-support
+version: "1.0"
+
+# Role material reaches the seat as startup text from rig.yaml; this agent adds nothing.
+profiles:
+  default:
+    uses:
+      skills: []
+      guidance: []
+      subagents: []
+      plugins: []
+      runtime_resources: []
+
+resources: {}
+
+startup:
+  files: []
+  actions: []

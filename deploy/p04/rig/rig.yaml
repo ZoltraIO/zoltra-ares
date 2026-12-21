@@ -1,0 +1,89 @@
+version: "0.2"
+name: copperline
+summary: Copperline staff seats for the ARES P04 employee journey (synthetic, fictional business)
+
+# Each seat receives its role card, the shared culture, its own skill and the continuity skill as startup text.
+# With the Hermes community preset (first_input: true), OpenRig folds these files, in this order, into the seat's
+# first input, which the launcher passes to Hermes with --query-file. Customers are not seats in this rig.
+pods:
+  - id: desk
+    label: Copperline Desk
+    members:
+      - id: support
+        label: Support · Maya Brooks
+        agent_ref: "local:agents/support"
+        profile: default
+        runtime: hermes
+        role: support
+        cwd: "${ARES_P04_WORKSPACES}/support"
+        startup:
+          files:
+            - path: roles/maya-brooks.md
+              orientation: role
+              delivery_hint: send_text
+              required: true
+            - path: staff/culture.md
+              delivery_hint: send_text
+              required: true
+            - path: skills/support.md
+              delivery_hint: send_text
+              required: true
+            - path: skills/continuity.md
+              delivery_hint: send_text
+              required: true
+      - id: billing
+        label: Billing · Finch
+        agent_ref: "local:agents/billing"
+        profile: default
+        runtime: hermes
+        role: billing
+        cwd: "${ARES_P04_WORKSPACES}/billing"
+        startup:
+          files:
+            - path: roles/finch.md
+              orientation: role
+              delivery_hint: send_text
+              required: true
+            - path: staff/culture.md
+              delivery_hint: send_text
+              required: true
+            - path: skills/billing.md
+              delivery_hint: send_text
+              required: true
+            - path: skills/continuity.md
+              delivery_hint: send_text
+              required: true
+      - id: finance
+        label: Finance Lead · Imani Reed
+        agent_ref: "local:agents/finance"
+        profile: default
+        runtime: hermes
+        role: finance
+        cwd: "${ARES_P04_WORKSPACES}/finance"
+        startup:
+          files:
+            - path: roles/imani-reed.md
+              orientation: role
+              delivery_hint: send_text
+              required: true
+            - path: staff/culture.md
+              delivery_hint: send_text
+              required: true
+            - path: skills/finance.md
+              delivery_hint: send_text
+              required: true
+            - path: skills/continuity.md
+              delivery_hint: send_text
+              required: true
+    edges:
+      - kind: delegates_to
+        from: support
+        to: billing
+      - kind: delegates_to
+        from: billing
+        to: finance
+      - kind: collaborates_with
+        from: finance
+        to: support
+
+edges: []

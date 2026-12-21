@@ -60,6 +60,7 @@ When handing work back, state what changed, what you verified and what remains u
 
 - At each normal review handoff, stage only the files for that slice and make a small local commit. Keep unrelated work and private evidence out of the commit.
 - Once Dev Echo accepts a slice, push its reviewed, public-safe commits to GitHub at the next handoff. Run the repository public-tree check and the normal checks for that slice. Never push secrets, private lab evidence, or proprietary Zoltra code, including in commit history.
+- Base public updates on GitHub's current `main`. If the working branch includes private history, carry over only the reviewed changes onto public `main` in a separate checkout; never merge or push the private branch itself.
 - Use a regular fast-forward push; never force-push. If a push is blocked, keep the local commits, note the blocker, and start the next eligible task. An ordinary source push is not a deployment or a release announcement.
 
 ## Write plainly

@@ -1,0 +1,9 @@
+# Exclude local secrets/output from the build context; only `frappe/` is copied by the Dockerfile.
+.p03-private/
+p03.env
+secrets.env
+*.env
+*.log
+__pycache__/
+*.pyc
+.DS_Store

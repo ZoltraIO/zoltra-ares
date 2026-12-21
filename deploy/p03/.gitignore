@@ -1,0 +1,7 @@
+# Local-only P03 inputs/outputs; never commit real secrets or the upstream source tree.
+.p03-private/
+p03.env
+secrets.env
+frappe/
+__pycache__/
+*.pyc

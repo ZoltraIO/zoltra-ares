@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "target": "ES2023",
+    "rootDir": ".",
+    "outDir": "dist",
+    "strict": true,
+    "noEmitOnError": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["apps/api/**/*.ts", "apps/connector/**/*.ts", "apps/p02/**/*.ts", "packages/**/*.ts", "tests/p01/**/*.ts", "tests/p02/**/*.ts"]
+}

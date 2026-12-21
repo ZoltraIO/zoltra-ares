@@ -1,0 +1,48 @@
+# Service contract for the Railway configuration handoff, not a Railway deployment command.
+# Intentionally publishes no port. Explicit edge mapping is an owner-approved platform operation.
+name: railway-p02
+services:
+  receiver:
+    image: ${ARES_RECEIVER_IMAGE:?approved immutable receiver image required}
+    platform: linux/amd64
+    user: '1000:1000'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 500m
+    cpus: 0.5
+    init: true
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: ${ARES_RECEIVER_CONFIG:?operator private config directory required}
+        target: /run/ares
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data]
+  pg:
+    image: docker.io/library/postgres:16.14-bookworm@sha256:714b08dd70c05160db032e4321033ac4e5b6328935b2d03ed419c3a898aa8219
+    platform: linux/amd64
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 1
+    environment:
+      POSTGRES_DB: ares
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin
+    secrets: [pg_admin]
+    volumes:
+      - evidence:/var/lib/postgresql/data
+    networks:
+      data:
+        aliases: [pg.railway.internal]
+secrets:
+  pg_admin:
+    file: ${ARES_PG_ADMIN_FILE:?private DB initialization input required}
+volumes:
+  evidence: {}
+networks:
+  data:
+    internal: true

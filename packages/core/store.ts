@@ -1,0 +1,258 @@
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import type { Pool, PoolClient } from 'pg';
+import { Value } from '@sinclair/typebox/value';
+import { isUtc, SourceRecord, type ConnectorUpload, type ConnectorAck, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
+  type ResolveCase } from '../contracts/v1.js';
+
+export class Rejection extends Error {
+  constructor(readonly status: number, readonly code: string) { super(code); }
+}
+
+export class StaleDecision extends Rejection {
+  constructor(readonly current: CaseSnapshot) { super(409, 'case_revision_conflict'); }
+}
+
+export type Member = { labId: string; principalId: string };
+export type Connector = { labId: string; connectorId: string };
+
+async function transaction<T>(pool: Pool, run: (db: PoolClient) => Promise<T>): Promise<T> {
+  const db = await pool.connect();
+  let discard = false;
+  try {
+    await db.query('BEGIN');
+    const result = await run(db);
+    await db.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await db.query('ROLLBACK'); }
+    catch (rollbackError) {
+      discard = true;
+      throw new AggregateError([error, rollbackError], 'Transaction and rollback failed');
+    }
+    throw error;
+  } finally {
+    db.release(discard);
+  }
+}
+
+export async function migrate(pool: Pool) {
+  await transaction(pool, async (db) => {
+    await db.query('SELECT pg_advisory_xact_lock(7130042001)');
+    await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY)');
+    for (const [version, file] of [[1, '001-manual.sql'], [2, '002-connector.sql']] as const) {
+      if (!(await db.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version])).rowCount) {
+        const sql = await readFile(new URL('../../../packages/core/' + file, import.meta.url), 'utf8');
+        await db.query(sql);
+        await db.query('INSERT INTO schema_migrations VALUES ($1)', [version]);
+      }
+    }
+  });
+}
+
+type ObservationRow = { ref: string; record: SourceRecord; received_at: Date };
+const observe = (row: ObservationRow): Observation =>
+  ({ ...row.record, ref: row.ref, received_at: row.received_at.toISOString() });
+type CaseRow = { case_id: string; revision: number; owner: string;
+  status: CaseSnapshot['status']; org_id: string; source: string;
+  native_invoice_id: string; evidence_ref: string };
+type CaseHistoryRow = CaseRow & (
+  { change_revision: null } |
+  { change_revision: number; principal_id: string; change: unknown; recorded_at: Date }
+);
+const snapshot = (row: CaseRow): CaseSnapshot => ({
+  case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
+  scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
+  evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
+});
+
+export type ConnectorScope = Connector & { orgId: string; source: string };
+
+function scopeKey(scope: ConnectorScope) {
+  return [scope.labId, scope.connectorId, scope.orgId, scope.source];
+}
+
+async function connectorScope(db: PoolClient, scope: ConnectorScope, exclusive: boolean) {
+  const allowed = await db.query(`SELECT 1 FROM connector_scopes WHERE
+    lab_id=$1 AND connector_id=$2 AND org_id=$3 AND source=$4
+    ${exclusive ? 'FOR UPDATE' : 'FOR SHARE'}`, scopeKey(scope));
+  if (!allowed.rowCount) throw new Rejection(403, 'connector_scope');
+}
+
+function validSource(input: unknown): asserts input is SourceRecord {
+  if (!Value.Check(SourceRecord, input) || !isUtc(input.occurred_at) ||
+    ((input.actor === null) !== (input.actor_kind === 'unknown'))) {
+    throw new Rejection(422, 'invalid_source_record');
+  }
+}
+
+async function writeObservation(db: PoolClient, labId: string, input: SourceRecord) {
+  const { org_id, source, native_invoice_id } = input.subject;
+  const key = [labId, org_id, source, input.native_id];
+  const inserted = await db.query<ObservationRow>(`
+    INSERT INTO observations(lab_id,org_id,source,native_id,native_invoice_id,ref,record)
+    VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (lab_id,org_id,source,native_id) DO NOTHING
+    RETURNING ref,record,received_at`, [...key, native_invoice_id, randomUUID(), input]);
+  if (inserted.rows[0]) return { observation: observe(inserted.rows[0]), duplicate: false };
+  const replay = await db.query<ObservationRow>(`SELECT ref,record,received_at FROM observations
+    WHERE lab_id=$1 AND org_id=$2 AND source=$3 AND native_id=$4 AND record=$5::jsonb`,
+  [...key, JSON.stringify(input)]);
+  if (!replay.rows[0]) throw new Rejection(409, 'source_record_conflict');
+  return { observation: observe(replay.rows[0]), duplicate: true };
+}
+
+export class Store {
+  constructor(private readonly pool: Pool) {}
+
+  // The caller binds a connector identity out of band. The payload cannot grant scope.
+  async ingest(identity: Connector, input: unknown): Promise<Observation> {
+    validSource(input);
+    const scope = { ...identity, orgId: input.subject.org_id, source: input.subject.source };
+    return transaction(this.pool, async (db) => {
+      await connectorScope(db, scope, false);
+      return (await writeObservation(db, identity.labId, input)).observation;
+    });
+  }
+
+  async acceptObservation(scope: ConnectorScope, { cursor, record }: ConnectorUpload): Promise<ConnectorAck> {
+    validSource(record);
+    if (record.subject.org_id !== scope.orgId || record.subject.source !== scope.source)
+      throw new Rejection(403, 'connector_scope');
+    if (!Number.isInteger(cursor) || cursor < 1 || cursor > 2147483647)
+      throw new Rejection(422, 'invalid_cursor');
+    return transaction(this.pool, async (db) => {
+      await db.query('SET LOCAL synchronous_commit = on');
+      // Serialize this stream, including the first upload before a cursor row exists.
+      await connectorScope(db, scope, true);
+      const key = scopeKey(scope);
+      const { rows: [last] } = await db.query<{ cursor: number; ref: string }>(`
+        SELECT cursor, ref FROM connector_cursors
+        WHERE lab_id=$1 AND connector_id=$2 AND org_id=$3 AND source=$4`, key);
+      const previous = last?.cursor ?? 0;
+      if (cursor !== previous && cursor !== previous + 1)
+        throw new Rejection(409, 'connector_cursor_conflict');
+
+      const { observation, duplicate } = await writeObservation(db, scope.labId, record);
+      if (cursor === previous) {
+        if (!duplicate || observation.ref !== last.ref)
+          throw new Rejection(409, 'connector_cursor_conflict');
+      } else {
+        if (duplicate) throw new Rejection(409, 'connector_cursor_conflict');
+        await db.query(`
+          INSERT INTO connector_cursors(lab_id, connector_id, org_id, source, cursor, ref)
+          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (lab_id, connector_id, org_id, source)
+          DO UPDATE SET cursor=EXCLUDED.cursor, ref=EXCLUDED.ref`, [...key, cursor, observation.ref]);
+      }
+      return { v: '1.0', accepted_cursor: cursor, observation, duplicate };
+    });
+  }
+
+  async checkConnector(scope: ConnectorScope): Promise<void> {
+    await transaction(this.pool, (db) => connectorScope(db, scope, false));
+  }
+
+  private async role(db: PoolClient, actor: Member, write = false) {
+    const { rows: [membership] } = await db.query<{ role: 'viewer' | 'operator' | 'owner' }>(
+      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 FOR SHARE',
+      [actor.labId, actor.principalId],
+    );
+    if (!membership || (write && membership.role === 'viewer'))
+      throw new Rejection(403, 'membership_required');
+    return membership.role;
+  }
+
+  async me(actor: Member) {
+    return transaction(this.pool, async (db) =>
+      ({ v: '1.0', lab_id: actor.labId, principal_id: actor.principalId,
+        role: await this.role(db, actor), defender_mode: 'manual' }));
+  }
+
+  async observation(actor: Member, ref: string) {
+    return transaction(this.pool, async (db) => {
+      await this.role(db, actor);
+      const { rows: [row] } = await db.query<ObservationRow>(
+        'SELECT ref,record,received_at FROM observations WHERE lab_id=$1 AND ref::text=$2',
+        [actor.labId, ref]);
+      if (!row) throw new Rejection(404, 'observation_not_found');
+      return observe(row);
+    });
+  }
+
+  async evidence(actor: Member, scope: EvidenceQuery) {
+    return transaction(this.pool, async (db) => {
+      await this.role(db, actor);
+      const key = [actor.labId, scope.org_id, scope.source, scope.native_invoice_id];
+      if (scope.after && !(await db.query(`SELECT 1 FROM observations
+        WHERE lab_id=$1 AND org_id=$2 AND source=$3 AND native_invoice_id=$4 AND ref=$5`,
+      [...key, scope.after])).rowCount) throw new Rejection(404, 'evidence_cursor_not_found');
+      const { rows } = await db.query<ObservationRow>(`
+        SELECT ref,record,received_at FROM observations
+        WHERE lab_id=$1 AND org_id=$2 AND source=$3 AND native_invoice_id=$4
+        AND ($5::uuid IS NULL OR (received_at,ref) > (
+          SELECT received_at,ref FROM observations WHERE lab_id=$1 AND ref=$5::uuid))
+        ORDER BY received_at,ref LIMIT 21`, [...key, scope.after ?? null]);
+      return { v: '1.0', observations: rows.slice(0, 20).map(observe),
+        next_after: rows.length > 20 ? rows[19].ref : null };
+    });
+  }
+
+  async getCase(actor: Member, id: string) {
+    return transaction(this.pool, async (db) => {
+      await this.role(db, actor);
+      // One SELECT gives the case and its history the same PostgreSQL snapshot.
+      const { rows } = await db.query<CaseHistoryRow>(`
+        SELECT c.*, h.revision AS change_revision, h.principal_id, h.change, h.recorded_at
+        FROM cases c
+        LEFT JOIN case_changes h ON h.lab_id=c.lab_id AND h.case_id=c.case_id
+        WHERE c.lab_id=$1 AND c.case_id::text=$2 ORDER BY h.revision`, [actor.labId, id]);
+      if (!rows[0]) throw new Rejection(404, 'case_not_found');
+      const changes = rows.flatMap((row) => row.change_revision === null ? [] : [{
+        revision: row.change_revision, principal_id: row.principal_id,
+        change: row.change, recorded_at: row.recorded_at,
+      }]);
+      return { v: '1.0', case: snapshot(rows[0]), changes };
+    });
+  }
+
+  async changeCase(actor: Member, body: OpenCase | ResolveCase, caseId?: string) {
+    return transaction(this.pool, async (db) => {
+      await this.role(db, actor, true);
+      // Serialize mutation receipts for this lab, so concurrent replay sees a committed receipt.
+      await db.query('SELECT id FROM labs WHERE id=$1 FOR NO KEY UPDATE', [actor.labId]);
+      const record = JSON.stringify({ target: caseId ?? null, input: body });
+      const key = [actor.labId, actor.principalId, body.request_id];
+      const { rows: [prior] } = await db.query<{ matches: boolean; snapshot: CaseSnapshot }>(
+        `SELECT change=$4::jsonb AS matches,snapshot FROM case_changes
+        WHERE lab_id=$1 AND principal_id=$2 AND request_id=$3`, [...key, record]);
+      if (prior) {
+        if (!prior.matches) throw new Rejection(409, 'request_conflict');
+        return prior.snapshot;
+      }
+
+      let row: CaseRow;
+      if ('evidence_ref' in body) {
+        const { rows: [created] } = await db.query<CaseRow>(`
+          INSERT INTO cases(lab_id,case_id,org_id,source,native_invoice_id,evidence_ref,owner)
+          SELECT lab_id,$3,org_id,source,native_invoice_id,ref,$4 FROM observations
+          WHERE lab_id=$1 AND ref::text=$2 RETURNING *`,
+        [actor.labId, body.evidence_ref, randomUUID(), actor.principalId]);
+        if (!created) throw new Rejection(404, 'observation_not_found');
+        row = created;
+      } else {
+        const { rows: [current] } = await db.query<CaseRow>(
+          'SELECT * FROM cases WHERE lab_id=$1 AND case_id::text=$2 FOR UPDATE', [actor.labId, caseId]);
+        if (!current) throw new Rejection(404, 'case_not_found');
+        if (current.owner !== actor.principalId) throw new Rejection(403, 'case_owner_required');
+        if (current.revision !== body.expected_revision || current.status !== 'open')
+          throw new StaleDecision(snapshot(current));
+        const result = await db.query<CaseRow>(`UPDATE cases SET revision=revision+1,status='resolved'
+          WHERE lab_id=$1 AND case_id=$2 RETURNING *`, [actor.labId, caseId]);
+        row = result.rows[0];
+      }
+      const view = snapshot(row);
+      await db.query(`INSERT INTO case_changes(lab_id,principal_id,request_id,case_id,revision,change,snapshot)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...key, row.case_id, row.revision, record, view]);
+      return view;
+    });
+  }
+}

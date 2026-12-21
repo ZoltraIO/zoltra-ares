@@ -1,0 +1,14 @@
+[Unit]
+Description=ARES P02 one-shot Copperline observation
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/ares/p02
+EnvironmentFile=/etc/ares/p02/compose.env
+ExecStart=/usr/bin/docker compose -f /opt/ares/p02/copperline.compose.yaml run --rm connector
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,34 @@
+name: copperline-p02
+services:
+  connector:
+    image: ${ARES_CONNECTOR_IMAGE:?approved immutable connector image required}
+    platform: linux/amd64
+    user: '1000:1000'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: 'no'
+    pids_limit: 64
+    mem_limit: 500m
+    cpus: 0.5
+    volumes:
+      - type: bind
+        source: ${ARES_CONNECTOR_CONFIG:?operator private config directory required}
+        target: /run/ares
+        read_only: true
+        bind:
+          create_host_path: false
+      - checkpoint:/state
+    networks: [egress]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+volumes:
+  checkpoint: {}
+networks:
+  egress:
+    external: true
+    name: ${ARES_CONNECTOR_EGRESS_NETWORK:?approved Docker-aware egress network required}

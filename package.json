@@ -1,0 +1,25 @@
+{
+  "name": "zoltra-ares",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24 <25" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/tests/p01/manual.test.js dist/tests/p02/connector.test.js",
+    "test:p02:https": "npm run build && node --test dist/tests/p02/https.test.js",
+    "demo:manual": "npm run build && node dist/apps/api/demo.js",
+    "contract:schemas": "npm run --silent build && node dist/packages/contracts/export.js"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "0.34.41",
+    "fastify": "5.12.10",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
+    "typescript": "5.9.3"
+  }
+}

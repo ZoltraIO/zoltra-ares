@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readdir, rmdir, unlink } from 'node:fs/promises';
+import { request } from 'node:http';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { connectorSocketName, listenConnector, observationPath, workClaimPath } from '../../apps/api/connector.js';
+import { localConnector, readCheckpoint } from '../../apps/connector/local.js';
+import { connector, disposableLab, invoice, operator } from '../../apps/api/synthetic.js';
+import { Store } from '../../packages/core/store.js';
+import type { ConnectorAck, ConnectorUpload } from '../../packages/contracts/v1.js';
+
+const fixtureToken = 'fixture-only-p02';
+const scope = { ...connector, orgId: 'org-a', source: 'billing' };
+const upload: ConnectorUpload = { v: '1.0', cursor: 1, record: invoice('org-a', 18200) };
+
+async function post(directory: string, path: string, body: unknown, token?: string) {
+  const payload = JSON.stringify(body);
+  return new Promise<{ status: number | undefined; body: unknown }>((resolve, reject) => {
+    const req = request({ socketPath: join(directory, connectorSocketName), path, method: 'POST', agent: false,
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+        ...(token === undefined ? {} : { authorization: `Bearer ${token}` }) } }, async (res) => {
+      try {
+        let raw = '';
+        res.setEncoding('utf8');
+        for await (const chunk of res) raw += chunk;
+        resolve({ status: res.statusCode, body: JSON.parse(raw) });
+      } catch (error) { reject(error); }
+    });
+    req.once('error', reject);
+    req.end(payload);
+  });
+}
+
+test('private connector authenticates, survives a lost acknowledgment, and never issues effects', async () => {
+  await disposableLab(async (store, pool) => {
+    const socketDir = await mkdtemp('/tmp/ares-p02-sock-');
+    const stateRoot = await mkdtemp('/tmp/ares-p02-state-');
+    const stateDir = await mkdtemp(join(stateRoot, 'checkpoint-'));
+    let receiver: Awaited<ReturnType<typeof listenConnector>> | undefined;
+    const controller = new AbortController();
+    let releaseResponse!: () => void;
+    const disconnect = new Promise<void>((resolve) => { releaseResponse = resolve; });
+    let firstAck: ConnectorAck | undefined;
+    const snapshot = async () => (await pool.query(`SELECT
+      (SELECT count(*)::int FROM observations) AS observations,
+      (SELECT count(*)::int FROM connector_cursors) AS checkpoints,
+      (SELECT count(*)::int FROM cases) AS cases,
+      (SELECT count(*)::int FROM case_changes) AS history`)).rows[0];
+    const count = (records: number) => ({ observations: records, checkpoints: records, cases: 0, history: 0 });
+    try {
+      receiver = await listenConnector(socketDir, {
+        checkConnector: store.checkConnector.bind(store),
+        async acceptObservation(bound, input) {
+          firstAck = await store.acceptObservation(bound, input);
+          // Client disconnects only once the actual DB commit is visible, while the response is withheld.
+          controller.abort();
+          await disconnect;
+          return firstAck;
+        },
+      }, { token: fixtureToken, scope });
+
+      for (const path of [observationPath, workClaimPath]) {
+        const body = path === observationPath ? upload : { v: '1.0' };
+        for (const token of [undefined, 'fixture-only-bad']) {
+          assert.deepEqual(await post(socketDir, path, body, token), {
+            status: 401, body: { error: 'connector_auth' },
+          });
+        }
+      }
+      for (const subject of [{ ...upload.record.subject, org_id: 'org-b' },
+        { ...upload.record.subject, source: 'unknown' }]) {
+        assert.deepEqual(await post(socketDir, observationPath,
+          { ...upload, record: { ...upload.record, subject } }, fixtureToken),
+        { status: 403, body: { error: 'connector_scope' } });
+      }
+      assert.equal((await post(socketDir, observationPath, { ...upload, lab_id: 'other-lab' }, fixtureToken)).status, 422);
+      assert.deepEqual(await snapshot(), count(0));
+      const client = await localConnector(socketDir, stateDir, fixtureToken);
+      try {
+        await assert.rejects(client.upload(upload, controller.signal), { code: 'ABORT_ERR' });
+        assert.ok(firstAck);
+        assert.equal(firstAck.duplicate, false);
+        assert.equal(firstAck.accepted_cursor, 1);
+        assert.equal(await readCheckpoint(stateDir), null);
+        assert.deepEqual(await snapshot(), count(1));
+        assert.deepEqual(await store.observation(operator, firstAck.observation.ref), firstAck.observation);
+      } finally {
+        releaseResponse();
+      }
+      await receiver.close();
+      receiver = undefined;
+
+      // Restart the receiver and retry in a fresh client process with the original fixture input.
+      receiver = await listenConnector(socketDir, new Store(pool), { token: fixtureToken, scope });
+      const module = new URL('../../apps/connector/local.js', import.meta.url).href;
+      const script = `
+        import { localConnector } from ${JSON.stringify(module)};
+        const [socketDir, stateDir, fixtureToken, input] = process.argv.slice(1);
+        const client = await localConnector(socketDir, stateDir, fixtureToken);
+        console.log(JSON.stringify(await client.upload(JSON.parse(input))));
+      `;
+      const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script,
+        socketDir, stateDir, fixtureToken, JSON.stringify(upload)]);
+      const ack: ConnectorAck = JSON.parse(stdout);
+      const restarted = await localConnector(socketDir, stateDir, fixtureToken);
+      assert.deepEqual(ack, { ...firstAck, duplicate: true });
+      assert.deepEqual(await readCheckpoint(stateDir), ack);
+      assert.deepEqual(await restarted.poll(), { v: '1.0', work: null });
+      assert.equal((await post(socketDir, workClaimPath, { v: '1.0', work: 'unused' }, fixtureToken)).status, 422);
+
+      await assert.rejects(restarted.upload({ ...upload, record: invoice('org-a', 18201) }),
+        { message: 'Connector response: 409' });
+      assert.deepEqual(await post(socketDir, observationPath,
+        { ...upload, record: { ...upload.record, native_id: 'ticket-other' } }, fixtureToken),
+      { status: 409, body: { error: 'connector_cursor_conflict' } });
+      assert.equal((await post(socketDir, observationPath, { ...upload, cursor: 3 }, fixtureToken)).status, 409);
+      assert.equal((await post(socketDir, observationPath, { ...upload, cursor: 2 }, fixtureToken)).status, 409);
+      assert.deepEqual(await snapshot(), count(1));
+      assert.deepEqual(await readCheckpoint(stateDir), ack);
+      assert.deepEqual(await store.observation(operator, firstAck.observation.ref), firstAck.observation);
+      assert.deepEqual((await pool.query('SELECT lab_id, org_id, source, cursor, ref FROM connector_cursors')).rows,
+        [{ lab_id: 'copperline', org_id: 'org-a', source: 'billing', cursor: 1, ref: ack.observation.ref }]);
+
+      await receiver.close();
+      receiver = undefined;
+      receiver = await listenConnector(socketDir, new Store(pool),
+        { token: fixtureToken, scope: { ...scope, connectorId: 'unassigned' } });
+      assert.equal((await post(socketDir, workClaimPath, { v: '1.0' }, fixtureToken)).status, 403);
+      assert.equal((await post(socketDir, observationPath, upload, fixtureToken)).status, 403);
+      assert.deepEqual(await snapshot(), count(1));
+    } finally {
+      releaseResponse();
+      await receiver?.close();
+      // Only the owned fixture state (including any assertion-failure leftovers).
+      for (const name of await readdir(stateDir)) await unlink(join(stateDir, name));
+      await rmdir(stateDir);
+      await rmdir(stateRoot);
+      await rmdir(socketDir);
+    }
+  });
+});
+
+test('checkpoint accepts the JSON wire value for negative zero, but not a changed acknowledgment', async () => {
+  await disposableLab(async (store, pool) => {
+    const directory = await mkdtemp('/tmp/ares-p02-zero-');
+    const input = { ...upload, record: invoice('org-a', -0) };
+    assert.ok(Object.is(input.record.facts.amount_minor, -0));
+    let alterAck = true;
+    const receiver = await listenConnector(directory, {
+      checkConnector: store.checkConnector.bind(store),
+      async acceptObservation(bound, body) {
+        assert.equal(body.record.facts.amount_minor, 0);
+        const ack = await store.acceptObservation(bound, body);
+        if (!alterAck) return ack;
+        return { ...ack, observation: { ...ack.observation,
+          facts: { ...ack.observation.facts, amount_minor: 1 } } };
+      },
+    }, { token: fixtureToken, scope });
+    try {
+      const client = await localConnector(directory, directory, fixtureToken);
+      await assert.rejects(client.upload(input), { message: 'Connector acknowledgment did not match the uploaded record' });
+      assert.equal(await readCheckpoint(directory), null);
+
+      alterAck = false;
+      const ack = await client.upload(input);
+      assert.equal(ack.accepted_cursor, 1);
+      assert.equal(ack.observation.facts.amount_minor, 0);
+      assert.equal(ack.duplicate, true);
+      assert.deepEqual(await readCheckpoint(directory), ack);
+      assert.deepEqual(await client.upload(input), ack);
+      assert.deepEqual(await store.observation(operator, ack.observation.ref), ack.observation);
+      assert.equal((await pool.query('SELECT ref FROM observations')).rowCount, 1);
+    } finally {
+      await receiver.close();
+      for (const name of await readdir(directory)) await unlink(join(directory, name));
+      await rmdir(directory);
+    }
+  });
+});

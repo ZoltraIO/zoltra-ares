@@ -1,0 +1,3 @@
+# https://github.com/gitleaks/gitleaks/blob/v8.30.1/README.md#configuration
+[extend]
+useDefault = true

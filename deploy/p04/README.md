@@ -28,7 +28,8 @@ The customers are independent Hermes identities, not seats in this rig, and they
   - That customers stay outside the staff rig.
   - That the material contains no scripted verdicts, record IDs, private references or local paths.
 - `rig/rig.yaml` and the three agent specs pass OpenRig v0.8.0's own spec validators, run from the pinned source outside this repository.
+- `deploy/p04/customer-hermes/` holds the customer Hermes configuration and `customer-scope` plugin that limit a customer session to its own scoped Support, product-site and mailbox reads.
 
 ## What hasn't been proven
 
-Nobody has launched a seat with this material yet. Passing the first input at launch doesn't show that Hermes read it. A real seat still has to show that it received its role. The customer launch route is planned and hasn't been run. Tool access is not set here. Permissions are enforced by each application, not by these files.
+The staff role material has been delivered to three separate pinned staff seats. The customer boundary is enforced by the Hermes allowlist and plugin in `customer-hermes/`; its tool exposure and synthetic canary denials are checked separately without inference. A live customer completion check against deployed Support, product-site and mailbox applications has not been run, and the permissions of those applications remain the authority for which records exist.

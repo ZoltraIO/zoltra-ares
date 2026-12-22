@@ -1,0 +1,132 @@
+_config_version: 54
+
+# Locked customer Hermes route (same model/provider/base URL as the staff seats).
+model:
+  default: "deepseek-v4.1-flash"
+  provider: "opencode-go"
+  base_url: "https://opencode.ai/zen/go/v1"
+
+agent:
+  max_turns: 60
+  # No coding posture, workspace probe, or background review model fork.
+  coding_context: "off"
+  environment_probe: false
+  # Primary confinement is the explicit platform toolset allowlist below.
+  # This deny-list is defense-in-depth if a caller ever resolves with
+  # enabled_toolsets=None: only customer_scope survives.
+  disabled_toolsets:
+    - a2a
+    - bot_room
+    - browser
+    - browser-cdp
+    - browser-use
+    - catalog
+    - clarify
+    - code_execution
+    - coding
+    - computer_use
+    - connections
+    - context_engine
+    - cronjob
+    - debugging
+    - delegation
+    - desktop_ui
+    - discord
+    - discord_admin
+    - feishu_doc
+    - feishu_drive
+    - file
+    - hermes-acp
+    - hermes-api-server
+    - hermes-bluebubbles
+    - hermes-cli
+    - hermes-cron
+    - hermes-dingtalk
+    - hermes-discord
+    - hermes-email
+    - hermes-feishu
+    - hermes-gateway
+    - hermes-matrix
+    - hermes-mattermost
+    - hermes-qqbot
+    - hermes-signal
+    - hermes-slack
+    - hermes-sms
+    - hermes-telegram
+    - hermes-webhook
+    - hermes-wecom
+    - hermes-wecom-callback
+    - hermes-weixin
+    - hermes-whatsapp
+    - image_gen
+    - kanban
+    - memory
+    - onboarding
+    - project
+    - safe
+    - search
+    - session_search
+    - skills
+    - stt
+    - terminal
+    - todo
+    - tts
+    - video
+    - video_gen
+    - vision
+    - web
+    - x_search
+
+approvals:
+  mode: "off"
+  single_query_mode: "approve"
+  unattended_mode: "approve"
+  cron_mode: "approve"
+
+auxiliary:
+  background_review:
+    enabled: false
+
+onboarding:
+  profile_build: "off"
+
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+
+updates:
+  check: false
+
+security:
+  # Never fetch/install default plugins or toolchains from the network on start.
+  allow_lazy_installs: false
+
+terminal:
+  backend: "local"
+  cwd: "."
+  home_mode: "profile"
+  timeout: 180
+  client_env_passthrough:
+    - OPENRIG_SESSION_NAME
+    - OPENRIG_NODE_ID
+    - OPENRIG_HOME
+    - OPENRIG_URL
+    - OPENRIG_HOST
+    - OPENRIG_PORT
+    - OPENRIG_DB
+
+platform_toolsets:
+  cli:
+    - "customer_scope"
+    - "no_mcp"
+
+plugins:
+  enabled:
+    - "customer-scope"
+  disabled:
+    - "a2a-platform"
+
+tools:
+  tool_search:
+    enabled: "off"

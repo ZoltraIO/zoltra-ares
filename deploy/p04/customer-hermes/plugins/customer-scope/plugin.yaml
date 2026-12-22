@@ -1,0 +1,7 @@
+name: customer-scope
+version: 0.1.0
+description: "Restricts a Copperline customer Hermes session to its own scoped support, product-site and mailbox reads."
+provides_tools:
+  - customer_support_read
+  - customer_product_read
+  - customer_mail_read

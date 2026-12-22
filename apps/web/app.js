@@ -554,7 +554,8 @@ async function runSearch(key, query) {
   const mine = search = { key, state: 'loading', items: [], stop: new AbortController() };
   const result = await manual.findEvidence(query, mine.stop.signal);
   if (search !== mine) return;
-  Object.assign(mine, result.ok ? { state: 'done', ...result.value } : { state: 'failed', kind: result.kind });
+  Object.assign(mine, result.ok ? { state: 'done', ...result.value } : { state: 'failed', kind: result.kind },
+    { at: new Date().toISOString() });
   if (phase !== 'ready' || parse(location.hash).screen !== 'search') return;
   repaint('results');
   announce(!result.ok ? problem({ kind: result.kind, what: 'this search' })
@@ -1010,19 +1011,30 @@ const searchFields = [
   ['native_invoice_id', 'Invoice ID', 'Enter an invoice ID.'],
 ];
 
+// The fixture answers at once; it is kept per query like an API search, so its read time stays true on return.
+let fixtureSearch = null;
+
 function searchResults(query) {
   let result;
-  if (!manual) result = { state: 'done', items: store.findEvidence(query).length ? [observation] : [] };
+  if (!manual) {
+    const key = links.search(query);
+    if (fixtureSearch?.key !== key) {
+      fixtureSearch = { key, state: 'done', items: store.findEvidence(query).length ? [observation] : [], at: new Date().toISOString() };
+    }
+    result = fixtureSearch;
+  }
   else if (!searchFields.every(([name]) => ID.test(query[name]))) result = { state: 'invalid' };
   else result = searchFor(query);
   const { state, items } = result;
   const again = '<p><button type="button" data-action="search-again" data-key="search-again">Search again</button></p>';
   if (state === 'invalid') return "<p>This search wasn't sent. Use letters, numbers, hyphens and underscores in each field.</p>";
   if (state === 'loading') return `<p class="quiet">Searching.</p>${again}`;
-  if (state === 'failed') return `<p>${problem({ kind: result.kind, what: 'this search' })} There may still be matching evidence.</p>${again}`;
-  if (!items.length) return '<p>No evidence matches this organization, source and invoice ID.</p>';
+  const read = clockTime(result.at);
+  if (state === 'failed') return `<p class="alert" data-key="results-read">Couldn't search at ${read}. ${problem({ kind: result.kind, what: 'this search' })}
+    There may still be matching evidence.</p>${again}`;
+  if (!items.length) return `<p data-key="results-read">No evidence matches this organization, source and invoice ID. Read at ${read}.</p>`;
   const linked = Object.keys(subject).every((key) => subject[key] === query[key]);
-  return `<p class="quiet">${items.length} evidence ${items.length === 1 ? 'record' : 'records'}${result.more ? '. There are more than this page shows.' : ''}</p>${items.map((item, index) => evidenceLink(index ? `result-evidence-${index}` : 'result-evidence', item)).join('')}
+  return `<p class="quiet" data-key="results-read">${items.length} evidence ${items.length === 1 ? 'record' : 'records'}${result.more ? '. There are more than this page shows' : ''}. Read at ${read}.</p>${items.map((item, index) => evidenceLink(index ? `result-evidence-${index}` : 'result-evidence', item)).join('')}
           ${linked ? `<p><a class="text-link" href="${links.entity}" data-key="result-entity">Open ${esc(subject.native_invoice_id)}</a></p>` : ''}`;
 }
 

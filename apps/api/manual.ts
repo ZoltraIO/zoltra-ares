@@ -5,14 +5,17 @@ import { Id, OpenCase, ResolveCase, EvidenceQuery, EvidencePage, Observation, Ca
   type CaseRevisionConflict, type OpenCase as Open, type ResolveCase as Resolve,
   type EvidenceQuery as Query } from '../../packages/contracts/v1.js';
 import { Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
-import { DefenderStatus, DefenderTurnView, ObservationTurnRequest } from '../../packages/contracts/p06.js';
+import {
+  CaseLinksRead, DefenderStatus, DefenderTurnView, ObservationTurnRequest,
+} from '../../packages/contracts/p06.js';
 import type { DefenderTurns } from '../../packages/p06/turns.js';
+import type { CaseLinks } from '../../packages/p06/links.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 
 // Identity is selected by the local process owner, not a request header or payload.
 // Only in-process injection is exposed; this is not a hosted authentication adapter.
-export function manualApi(store: Store, actor: Member, defenderTurns?: DefenderTurns) {
+export function manualApi(store: Store, actor: Member, defenderTurns?: DefenderTurns, caseLinks?: CaseLinks) {
   const identity = Object.freeze({ ...actor });
   const app = Fastify({ ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } } });
   app.setErrorHandler((error, _request, reply) => {
@@ -37,6 +40,12 @@ export function manualApi(store: Store, actor: Member, defenderTurns?: DefenderT
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id',
     { schema: { params, response: { 200: CaseRead } } },
     (req) => store.getCase(identity, req.params.id));
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/links',
+    { schema: { params, response: { 200: CaseLinksRead } } },
+    (req) => {
+      if (!caseLinks) throw new Rejection(503, 'links_unavailable');
+      return caseLinks.linksForCase(identity, req.params.id);
+    });
   app.post<{ Body: Open }>('/api/v1/cases', { schema: { body: OpenCase } },
     async (req, reply) => reply.code(201).send(await store.changeCase(identity, req.body)));
   app.post<{ Params: { id: string }; Body: Resolve }>('/api/v1/cases/:id/changes',

@@ -12,6 +12,7 @@
     "test:p02:backup": "npm run build && node --test dist/tests/p02/backup.test.js",
     "test:p03": "npm run build && node --test dist/tests/p03/slice.test.js",
     "test:p04": "npm run build && node --test dist/tests/p04/journey.test.js dist/tests/p04/responsibility.test.js dist/tests/p04/delivery.test.js",
+    "test:p06": "npm run build && node --test dist/tests/p06/turn.test.js",
     "tick:p04": "npm run --silent build && node dist/apps/p04/tick-to-queue.js",
     "demo:manual": "npm run build && node dist/apps/api/demo.js",
     "contract:schemas": "npm run --silent build && node dist/packages/contracts/export.js"

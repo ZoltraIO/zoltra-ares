@@ -5,12 +5,14 @@ import { Id, OpenCase, ResolveCase, EvidenceQuery, EvidencePage, Observation, Ca
   type CaseRevisionConflict, type OpenCase as Open, type ResolveCase as Resolve,
   type EvidenceQuery as Query } from '../../packages/contracts/v1.js';
 import { Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
+import { DefenderStatus, DefenderTurnView, ObservationTurnRequest } from '../../packages/contracts/p06.js';
+import type { DefenderTurns } from '../../packages/p06/turns.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 
 // Identity is selected by the local process owner, not a request header or payload.
 // Only in-process injection is exposed; this is not a hosted authentication adapter.
-export function manualApi(store: Store, actor: Member) {
+export function manualApi(store: Store, actor: Member, defenderTurns?: DefenderTurns) {
   const identity = Object.freeze({ ...actor });
   const app = Fastify({ ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } } });
   app.setErrorHandler((error, _request, reply) => {
@@ -40,6 +42,24 @@ export function manualApi(store: Store, actor: Member) {
   app.post<{ Params: { id: string }; Body: Resolve }>('/api/v1/cases/:id/changes',
     { schema: { params, body: ResolveCase, response: { 200: CaseSnapshot, 409: CaseDecisionConflict } } },
     (req) => store.changeCase(identity, req.body, req.params.id));
+  app.get('/api/v1/defender/status', { schema: { response: { 200: DefenderStatus } } }, async () => {
+    if (defenderTurns) return defenderTurns.status(identity);
+    await store.me(identity);
+    return { v: '1.0' as const, lab_id: identity.labId, mode: 'manual' as const, live: false as const,
+      connection: 'disconnected' as const, checked_at: null };
+  });
+  app.post<{ Body: ObservationTurnRequest }>('/api/v1/defender/turns',
+    { schema: { body: ObservationTurnRequest, response: { 202: DefenderTurnView } } },
+    async (req, reply) => {
+      if (!defenderTurns) throw new Rejection(503, 'defender_unavailable');
+      return reply.code(202).send(await defenderTurns.createObservationTurn(identity, req.body));
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/defender/turns/:id',
+    { schema: { params, response: { 200: DefenderTurnView } } },
+    (req) => {
+      if (!defenderTurns) throw new Rejection(503, 'defender_unavailable');
+      return defenderTurns.pollTurn(identity, req.params.id);
+    });
   return {
     inject: (options: string | InjectOptions) => app.inject(options),
     close: () => app.close(),

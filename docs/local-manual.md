@@ -44,6 +44,8 @@ The tests use PostgreSQL and the same in-process API as the manual command. The 
 | `Store.ingest` | In-process connector boundary; scope comes from its bound identity, not the payload |
 | `ExampleDefender` | Read-only contract fixture for one observation; no server, action requests, case changes or live work |
 
+The local read-only defender turn slice is documented in [local-p06.md](local-p06.md) and checked with `npm run test:p06`.
+
 The P01 fixture does not implement a live connector, a hosted identity adapter, a defender worker, authorization grants for business actions, or the full analyst UI.
 
 Implementation references: [Fastify request validation](https://fastify.dev/docs/latest/Reference/Validation-and-Serialization/), [in-process testing](https://fastify.dev/docs/latest/Guides/Testing/), [node-postgres transactions](https://node-postgres.com/features/transactions), and [PostgreSQL 16 cluster control](https://www.postgresql.org/docs/16/app-pg-ctl.html).

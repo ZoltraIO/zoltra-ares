@@ -7,10 +7,12 @@ import { Id, OpenCase, ResolveCase, EvidenceQuery, EvidencePage, Observation, Ca
 import { Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
 import {
   CaseLinksRead, DefenderStatus, DefenderTurnView, JobChainsRead, ObservationTurnRequest,
+  StaffQuestionsRead,
 } from '../../packages/contracts/p06.js';
 import type { DefenderTurns } from '../../packages/p06/turns.js';
 import type { CaseLinks } from '../../packages/p06/links.js';
 import type { JobChains } from '../../packages/p06/job-chain.js';
+import type { StaffQuestions } from '../../packages/p06/staff-questions.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 
@@ -18,7 +20,7 @@ const params = Type.Object({ id: Id }, { additionalProperties: false });
 // Only in-process injection is exposed; this is not a hosted authentication adapter.
 export function manualApi(
   store: Store, actor: Member, defenderTurns?: DefenderTurns, caseLinks?: CaseLinks,
-  jobChains?: JobChains,
+  jobChains?: JobChains, staffQuestions?: StaffQuestions,
 ) {
   const identity = Object.freeze({ ...actor });
   const app = Fastify({ ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } } });
@@ -55,6 +57,12 @@ export function manualApi(
     (req) => {
       if (!jobChains) throw new Rejection(503, 'job_chain_unavailable');
       return jobChains.chainsForCase(identity, req.params.id);
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/staff-questions',
+    { schema: { params, response: { 200: StaffQuestionsRead } } },
+    (req) => {
+      if (!staffQuestions) throw new Rejection(503, 'staff_questions_unavailable');
+      return staffQuestions.questionsForCase(identity, req.params.id);
     });
   app.post<{ Body: Open }>('/api/v1/cases', { schema: { body: OpenCase } },
     async (req, reply) => reply.code(201).send(await store.changeCase(identity, req.body)));

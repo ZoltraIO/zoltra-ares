@@ -65,7 +65,7 @@ test('P06 read-only source-backed job chain: request, authenticated job, approva
     assert.deepEqual(
       (await pool.query<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version'))
         .rows.map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
     );
     await pool.query(`
       INSERT INTO labs VALUES ('copperline'), ('other-lab');

@@ -209,3 +209,72 @@ export const JobChainsRead = Type.Object({
   chains: Type.Array(JobChainView),
 }, Closed);
 export type JobChainsRead = Static<typeof JobChainsRead>;
+
+// P06 scoped staff question (Operations "Employee questions", staff.ask). A request
+// names one allowed seat, a concise question, business record references and a case
+// correlation ID. The connector sends a normal OpenRig message under the guardian's
+// organizational contact through an injected deliverer. The delivery receipt and the
+// attributed answer are separate; only the linked exchange is exposed for the case.
+// Advice is never permission, assigned work or a business effect.
+const StaffSeatRef = Type.String({ minLength: 1, maxLength: 200, pattern: '^\\S+$' });
+
+export const StaffAskRequest = Type.Object({
+  v: Version, request_id: Id, case_id: Id,
+  seat: StaffSeatRef,
+  question: Type.String({ minLength: 1, maxLength: 500, pattern: '\\S' }),
+  business_record_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+}, Closed);
+export type StaffAskRequest = Static<typeof StaffAskRequest>;
+
+export const StaffAnswerInput = Type.Object({
+  v: Version, request_id: Id, question_id: Id,
+  seat: StaffSeatRef,
+  body: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
+}, Closed);
+export type StaffAnswerInput = Static<typeof StaffAnswerInput>;
+
+export const StaffDeliveryStatus = Type.Union([
+  Type.Literal('delivered'),
+  Type.Literal('rendered_unconfirmed'),
+  Type.Literal('recorded'),
+  Type.Literal('retained'),
+  Type.Literal('bridged'),
+  Type.Literal('unconfirmed'),
+]);
+export type StaffDeliveryStatus = Static<typeof StaffDeliveryStatus>;
+
+export const StaffQuestionDelivery = Type.Object({
+  status: StaffDeliveryStatus,
+  destination: StaffSeatRef,
+  sender: StaffSeatRef,
+  recorded_at: Time,
+}, Closed);
+export type StaffQuestionDelivery = Static<typeof StaffQuestionDelivery>;
+
+export const StaffQuestionAnswer = Type.Object({
+  seat: StaffSeatRef,
+  body: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
+  recorded_by: Id,
+  recorded_at: Time,
+}, Closed);
+export type StaffQuestionAnswer = Static<typeof StaffQuestionAnswer>;
+
+export const StaffQuestionView = Type.Object({
+  question_id: Id,
+  case_id: Id,
+  seat: StaffSeatRef,
+  question: Type.String({ minLength: 1, maxLength: 500, pattern: '\\S' }),
+  business_record_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  status: Type.Union([Type.Literal('open'), Type.Literal('answered')]),
+  delivery: Type.Union([StaffQuestionDelivery, Type.Null()]),
+  answer: Type.Union([StaffQuestionAnswer, Type.Null()]),
+  recorded_by: Id,
+  recorded_at: Time,
+}, Closed);
+export type StaffQuestionView = Static<typeof StaffQuestionView>;
+
+export const StaffQuestionsRead = Type.Object({
+  v: Version, case_id: Id,
+  questions: Type.Array(StaffQuestionView),
+}, Closed);
+export type StaffQuestionsRead = Static<typeof StaffQuestionsRead>;

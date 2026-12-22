@@ -29,7 +29,7 @@ test('P06 read-only cross-case links: sourced edge, refused older record and unr
     await migrateP06(pool);
     assert.deepEqual((await pool.query('SELECT version FROM schema_migrations ORDER BY version')).rows,
       [{ version: 1 }, { version: 2 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 },
-        { version: 10 }]);
+        { version: 10 }, { version: 11 }]);
     // Known authorized source instance with no delivered record yet.
     const links = new CaseLinks({ pool, now: clock() });
     const clients: Client[] = [];

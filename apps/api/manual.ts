@@ -6,16 +6,20 @@ import { Id, OpenCase, ResolveCase, EvidenceQuery, EvidencePage, Observation, Ca
   type EvidenceQuery as Query } from '../../packages/contracts/v1.js';
 import { Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
 import {
-  CaseLinksRead, DefenderStatus, DefenderTurnView, ObservationTurnRequest,
+  CaseLinksRead, DefenderStatus, DefenderTurnView, JobChainsRead, ObservationTurnRequest,
 } from '../../packages/contracts/p06.js';
 import type { DefenderTurns } from '../../packages/p06/turns.js';
 import type { CaseLinks } from '../../packages/p06/links.js';
+import type { JobChains } from '../../packages/p06/job-chain.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 
 // Identity is selected by the local process owner, not a request header or payload.
 // Only in-process injection is exposed; this is not a hosted authentication adapter.
-export function manualApi(store: Store, actor: Member, defenderTurns?: DefenderTurns, caseLinks?: CaseLinks) {
+export function manualApi(
+  store: Store, actor: Member, defenderTurns?: DefenderTurns, caseLinks?: CaseLinks,
+  jobChains?: JobChains,
+) {
   const identity = Object.freeze({ ...actor });
   const app = Fastify({ ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } } });
   app.setErrorHandler((error, _request, reply) => {
@@ -45,6 +49,12 @@ export function manualApi(store: Store, actor: Member, defenderTurns?: DefenderT
     (req) => {
       if (!caseLinks) throw new Rejection(503, 'links_unavailable');
       return caseLinks.linksForCase(identity, req.params.id);
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/job-chain',
+    { schema: { params, response: { 200: JobChainsRead } } },
+    (req) => {
+      if (!jobChains) throw new Rejection(503, 'job_chain_unavailable');
+      return jobChains.chainsForCase(identity, req.params.id);
     });
   app.post<{ Body: Open }>('/api/v1/cases', { schema: { body: OpenCase } },
     async (req, reply) => reply.code(201).send(await store.changeCase(identity, req.body)));

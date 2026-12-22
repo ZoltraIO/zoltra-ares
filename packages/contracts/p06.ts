@@ -1,5 +1,10 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { Finding, Id, ObservePacket, TurnDocument } from './v1.js';
+import {
+  ActionRecord, DecisionRecord, InvoiceName, InvoiceObservation, P03Uuid, ReceiptStatus,
+  StaffKey, SupportHandoff,
+} from './p03.js';
+import { Commitment } from './p04.js';
 
 const Closed = { additionalProperties: false };
 const Version = Type.Literal('1.0');
@@ -106,3 +111,101 @@ export const CaseLinksRead = Type.Object({
   links: Type.Array(CaseLinkView),
 }, Closed);
 export type CaseLinksRead = Static<typeof CaseLinksRead>;
+
+// P06 read-only source-backed job chain. A claim names exact recorded references from a
+// P03 handoff request to the authenticated review job and the P04 obligation bound to that
+// review. A claim only names a candidate: source access comes from the resolver's explicit
+// ARES-lab and composed source-lab config, and the originating case's immutable evidence ref
+// must be bound to the scoped handoff request by trusted composition wiring (never by a
+// claim or recordClaim). The read view resolves committed P03/P04 records only; it never
+// joins reviews or obligations by invoice number or timestamp.
+export const JobChainObligationKind = Type.Union([
+  Type.Literal('invoice_hold'), Type.Literal('ticket_reply'),
+]);
+export type JobChainObligationKind = Static<typeof JobChainObligationKind>;
+
+export const JobChainClaimInput = Type.Object({
+  v: Version, request_id: Id, from_case_id: Id,
+  p03_lab_id: Id, handoff_request_id: Id, review_id: P03Uuid,
+  p04_lab_id: Id, obligation_kind: JobChainObligationKind,
+}, Closed);
+export type JobChainClaimInput = Static<typeof JobChainClaimInput>;
+
+export const JobChainClaim = Type.Object({
+  v: Version, lab_id: Id, chain_id: Id, request_id: Id, from_case_id: Id,
+  p03_lab_id: Id, handoff_request_id: Id, review_id: P03Uuid,
+  p04_lab_id: Id, obligation_kind: JobChainObligationKind,
+  recorded_by: Id, recorded_at: Time,
+}, Closed);
+export type JobChainClaim = Static<typeof JobChainClaim>;
+
+export const JobChainReason = Type.Union([
+  Type.Literal('source_backed_job_chain'),
+  Type.Literal('job_record_missing'),
+  Type.Literal('source_scope_mismatch'),
+  Type.Literal('case_evidence_mismatch'),
+  Type.Literal('handoff_binding_missing'),
+  Type.Literal('request_reference_mismatch'),
+  Type.Literal('approval_record_missing'),
+  Type.Literal('change_unconfirmed'),
+  Type.Literal('changed_object_not_recorded'),
+  Type.Literal('changed_object_mismatch'),
+  Type.Literal('change_not_current'),
+  Type.Literal('obligation_record_missing'),
+  Type.Literal('obligation_record_ambiguous'),
+  Type.Literal('obligation_reference_mismatch'),
+  Type.Literal('obligation_not_pending'),
+]);
+export type JobChainReason = Static<typeof JobChainReason>;
+
+export const JobChainJobView = Type.Object({
+  p03_lab_id: Id,
+  review_id: P03Uuid,
+  handoff_request_id: Id,
+  status: ReceiptStatus,
+  site_id: Id,
+  finance_staff: StaffKey,
+}, Closed);
+export type JobChainJobView = Static<typeof JobChainJobView>;
+
+export const JobChainInvoiceChange = Type.Object({
+  name: InvoiceName,
+  before: InvoiceObservation,
+  after: InvoiceObservation,
+}, Closed);
+export type JobChainInvoiceChange = Static<typeof JobChainInvoiceChange>;
+
+export const JobChainChangeView = Type.Object({
+  action: ActionRecord,
+  held: JobChainInvoiceChange,
+  peer: JobChainInvoiceChange,
+}, Closed);
+export type JobChainChangeView = Static<typeof JobChainChangeView>;
+
+export const JobChainView = Type.Object({
+  chain_id: Id,
+  state: Type.Union([
+    Type.Literal('established'), Type.Literal('refused'), Type.Literal('unresolved'),
+  ]),
+  reason: JobChainReason,
+  from_case_id: Id,
+  p03_lab_id: Id,
+  handoff_request_id: Id,
+  review_id: P03Uuid,
+  p04_lab_id: Id,
+  obligation_kind: JobChainObligationKind,
+  request: Type.Union([SupportHandoff, Type.Null()]),
+  job: Type.Union([JobChainJobView, Type.Null()]),
+  approval: Type.Union([DecisionRecord, Type.Null()]),
+  change: Type.Union([JobChainChangeView, Type.Null()]),
+  obligation: Type.Union([Commitment, Type.Null()]),
+  recorded_by: Id,
+  recorded_at: Time,
+}, Closed);
+export type JobChainView = Static<typeof JobChainView>;
+
+export const JobChainsRead = Type.Object({
+  v: Version, case_id: Id,
+  chains: Type.Array(JobChainView),
+}, Closed);
+export type JobChainsRead = Static<typeof JobChainsRead>;

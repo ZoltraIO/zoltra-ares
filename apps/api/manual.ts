@@ -60,6 +60,13 @@ export function manualApi(store: Store, actor: Member, defenderTurns?: DefenderT
       if (!defenderTurns) throw new Rejection(503, 'defender_unavailable');
       return defenderTurns.pollTurn(identity, req.params.id);
     });
+  app.delete<{ Params: { id: string } }>('/api/v1/defender/turns/:id',
+    { schema: { params, response: { 200: DefenderTurnView, 202: DefenderTurnView } } },
+    async (req, reply) => {
+      if (!defenderTurns) throw new Rejection(503, 'defender_unavailable');
+      const result = await defenderTurns.cancelTurn(identity, req.params.id);
+      return reply.code(result.status).send(result.view);
+    });
   return {
     inject: (options: string | InjectOptions) => app.inject(options),
     close: () => app.close(),

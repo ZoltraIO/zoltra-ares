@@ -12,6 +12,7 @@ export async function migrateP06(pool: Pool): Promise<void> {
     const migrations = [
       [6, '006-p06-defender-turn.sql'],
       [7, '007-p06-defender-turn-requests.sql'],
+      [8, '008-p06-defender-turn-cancel.sql'],
     ] as const;
     for (const [version, file] of migrations) {
       if (!(await db.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version])).rowCount) {

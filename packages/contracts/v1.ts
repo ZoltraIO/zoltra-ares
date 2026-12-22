@@ -104,6 +104,7 @@ const TurnIdentity = {
 };
 export const TurnDocument = Type.Union([
   Type.Object({ ...TurnIdentity, status: Type.Literal('accepted') }, Closed),
+  Type.Object({ ...TurnIdentity, status: Type.Literal('cancelling') }, Closed),
   Type.Object({ ...TurnIdentity, status: Type.Literal('completed'),
     outputs: Type.Array(Finding, { minItems: 1, maxItems: 1 }) }, Closed),
   Type.Object({ ...TurnIdentity, status: Type.Literal('cancelled') }, Closed),

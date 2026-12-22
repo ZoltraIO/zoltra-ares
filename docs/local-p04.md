@@ -2,7 +2,7 @@
 
 This package is the first isolated P04 employee-work slice on synthetic loopback fixtures only. It links a Support request to a named employee assignment, an internal handoff, evidence-backed Finance/Billing commitments, a customer-visible Support reply, an unattended reconciler, and durable relaunch state. It does not provision or contact hosted inference, Hermes seats, OIDC/Keycloak, Zammad 7.3.1, ERPNext/Frappe, a hosted database, an email server or a provider API.
 
-From the repository root, with the locked dependencies already installed and Node 24.11.1 plus PostgreSQL 16.14 tools (`initdb`, `pg_ctl`) on PATH, run `npm run test:p04`. It compiles TypeScript, starts a disposable socket-only PostgreSQL cluster (no TCP), applies core migrations 001 and 002 plus the P03 migration 003 and P04 migrations 004 and 005, starts loopback Zammad and ERPNext fixtures on `127.0.0.1` for the employee journey scenarios, and also runs the deterministic scheduled-responsibility continuity tests on the same disposable cluster with an injected clock. It then stops both fixture servers and stops and removes the scratch cluster.
+From the repository root, with the locked dependencies already installed and Node 24.11.1 plus PostgreSQL 16.14 tools (`initdb`, `pg_ctl`) on PATH, run `npm run test:p04`. It compiles TypeScript, starts a disposable socket-only PostgreSQL cluster (no TCP), applies core migrations 001 and 002 plus the P03 migration 003 and P04 migrations 004 and 005, starts loopback Zammad and ERPNext fixtures on `127.0.0.1` for the employee journey scenarios, and also runs the deterministic scheduled-responsibility continuity and operator tick-to-queue delivery tests on the same disposable cluster with an injected clock and local queue boundary model. It then stops both fixture servers and stops and removes the scratch cluster.
 
 ## Participants and boundaries
 
@@ -29,8 +29,25 @@ Customers are denied all employee work views (`403 employee_required`): they can
 - **Failure and relaunch**: a rejected native hold leaves the books unchanged; when the native response is lost before commit, P03 records `needs_investigation`, no false hold or reply is claimed, and P04 records the real blocker and overdue state instead of closing. A fresh coordinator/relaunch reads back the same records, statuses, blockers and history without repeating side effects. Request IDs are idempotent; reusing one with a different payload returns `409 request_conflict`.
 - **Atomicity**: each mutation runs in a PostgreSQL transaction under a lab advisory lock. Work steps record every assignment/commitment transition and operation in the same transaction as the current record update.
 
+## Operator-invoked tick-to-queue
+
+`apps/p04/tick-to-queue.ts` is a thin operator-invoked entrypoint that an existing native timer can call; it is not a scheduler and does not start itself. Build first, then invoke the compiled entrypoint (or `npm run --silent tick:p04 -- ...`):
+
+```sh
+node dist/apps/p04/tick-to-queue.js \
+  --db-socket <local-postgres-socket-dir> --db-port <port> \
+  --db-user <role> --db-name <database> --lab-id <p04-lab-id> \
+  --rig-bin <pinned-rig-cli>
+```
+
+Optional flags are `--seats-file <path>` (default `config/p04-seats.json`, which maps named employee participants to the existing native Copperline seats in `deploy/p04/rig/rig.yaml`: `desk-support@copperline`, `desk-billing@copperline`, `desk-finance@copperline`) and `--source <queue-source>` (default `ares-p04-tick-to-queue@external`).
+
+The command runs one `tickResponsibilities()` with the coordinator's UTC clock, then delivers every persisted outstanding obligation (not only obligations newly woken by that tick) as `responsibilityWakeItem(obligation)` through the proven OpenRig seam: `rig queue create --id <queue_item_id> --destination <seat> --body-file <temp> --summary <title> --tags p04,scheduled-responsibility --priority routine --source <source> --no-nudge --json`. A quiet tick makes no queue call. Because recovery uses persisted outstanding obligations and the stable queue item id, an interruption between the database commit and queue delivery is recovered on the next invocation without losing or duplicating the item; repeating a delivery with the same id targets the same OpenRig row.
+
+Missing or malformed seat configuration, a missing owner-to-seat mapping, queue command failures, invalid or conflicting queue responses, and returned destination or content mismatches are visible as structured errors with a nonzero exit. OpenRig destination advisories, such as `destination_status: missing` on a daemon without a local rig or live seat, are preserved in delivery warnings and records. A queue row is never P04 business completion: the obligation stays unresolved until its owner explicitly resolves it through the coordinator. This entrypoint sends no nudge and starts no seat, Hermes runtime or model; wiring an actual timer and proving timed seat wake remain separate.
+
 ## Fixture scope and limits
 
 The fixture tests reuse the existing P03 loopback Zammad and ERP fixtures with separate `org-a`/`org-b` configurations and synthetic tokens. No Docker image, network, volume, public port, external mail, hosted model or external provider is used.
 
-This proves only the isolated P04 employee-work contract, the fixture journey and the deterministic scheduled-responsibility continuity path described above. It does **not** prove hosted inference or Gate G, real Hermes employee seats or skill delivery, real OIDC/Keycloak staff identity, a live pinned Zammad 7.3.1 or ERPNext/Frappe deployment, real customer-organization accounts, or full live P03/P04 composition. The scheduled-responsibility tests use an injected clock and a local model of the native queue boundary; a production queue adapter, an external clock driver and live seat wake delivery are not wired here. P03 final acceptance remains blocked; P02's first operational proof passed, while its separate Railway backup/restore check remains separate. No live employee-seat or composed acceptance claim is made.
+This proves only the isolated P04 employee-work contract, the fixture journey and the deterministic scheduled-responsibility continuity and tick-to-queue delivery paths described above. It does **not** prove hosted inference or Gate G, real Hermes employee seats or skill delivery, real OIDC/Keycloak staff identity, a live pinned Zammad 7.3.1 or ERPNext/Frappe deployment, real customer-organization accounts, or full live P03/P04 composition. The tests use an injected clock and a local model of the native queue boundary for the tick-to-queue flow; no external timer driver, nudge, seat/model launch or live timed seat wake delivery is wired or claimed here. P03 final acceptance remains blocked; P02's first operational proof passed, while its separate Railway backup/restore check remains separate. No live employee-seat or composed acceptance claim is made.

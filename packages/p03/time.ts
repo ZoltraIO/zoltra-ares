@@ -98,3 +98,15 @@ export function naiveLocalToUtc(local: string, timeZone: string): string {
   }
   return formatEpochWithFraction(guess, frac ?? '0');
 }
+
+// Local wall-clock calendar date and time for an explicit UTC instant in an IANA zone.
+export function localWallInZone(value: string, timeZone: string): { date: string; time: string } {
+  if (!isP03Time(value)) throw new Error('invalid_utc_timestamp');
+  if (!validTimeZone(timeZone)) throw new Error('invalid_time_zone');
+  const p = zonedParts(timeZone, Date.parse(value));
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return {
+    date: `${p.y}-${pad(p.mo)}-${pad(p.d)}`,
+    time: `${pad(p.h)}:${pad(p.mi)}:${pad(p.s)}`,
+  };
+}

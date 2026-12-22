@@ -230,3 +230,106 @@ export const ReconcileResult = Type.Object({
   changed: Type.Array(Commitment, { maxItems: 200 }),
 }, Closed);
 export type ReconcileResult = Static<typeof ReconcileResult>;
+
+export const P04QueueItemId = Type.String({
+  pattern: '^qitem-p04-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+});
+export const P04LocalTime = Type.String({ pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$' });
+export const P04ResponseWindowSeconds = Type.Integer({ minimum: 1, maximum: 2592000 });
+
+export const ResponsibilitySourceKind = Type.Union([
+  Type.Literal('invoice_cycle'),
+  Type.Literal('native_schedule'),
+]);
+export type ResponsibilitySourceKind = Static<typeof ResponsibilitySourceKind>;
+
+export const ResponsibilitySource = Type.Object({
+  kind: ResponsibilitySourceKind,
+  ref: P04EvidenceRef,
+}, Closed);
+export type ResponsibilitySource = Static<typeof ResponsibilitySource>;
+
+export const ResponsibilityRecurrence = Type.Object({
+  every_days: Type.Integer({ minimum: 1, maximum: 31 }),
+  local_time: P04LocalTime,
+}, Closed);
+export type ResponsibilityRecurrence = Static<typeof ResponsibilityRecurrence>;
+
+export const ResponsibilityInput = Type.Object({
+  v: P04Version,
+  request_id: P04Id,
+  owner_participant_id: P04Id,
+  org_id: P04Id,
+  source: ResponsibilitySource,
+  title: P04Text,
+  recurrence: ResponsibilityRecurrence,
+  first_due_at: P04Time,
+  response_window_seconds: P04ResponseWindowSeconds,
+}, Closed);
+export type ResponsibilityInput = Static<typeof ResponsibilityInput>;
+
+export const Responsibility = Type.Object({
+  v: P04Version,
+  responsibility_id: P04Uuid,
+  lab_id: P04Id,
+  owner_participant_id: P04Id,
+  org_id: P04Id,
+  source: ResponsibilitySource,
+  title: P04Text,
+  recurrence: ResponsibilityRecurrence,
+  first_due_at: P04Time,
+  next_due_at: P04Time,
+  response_window_seconds: P04ResponseWindowSeconds,
+  revision: Type.Integer({ minimum: 1 }),
+  created_at: P04Time,
+  updated_at: P04Time,
+}, Closed);
+export type Responsibility = Static<typeof Responsibility>;
+
+export const ResponsibilityObligationStatus = Type.Union([
+  Type.Literal('outstanding'),
+  Type.Literal('overdue'),
+  Type.Literal('resolved'),
+]);
+export type ResponsibilityObligationStatus = Static<typeof ResponsibilityObligationStatus>;
+
+export const ResponsibilityObligation = Type.Object({
+  v: P04Version,
+  obligation_id: P04Uuid,
+  responsibility_id: P04Uuid,
+  lab_id: P04Id,
+  owner_participant_id: P04Id,
+  org_id: P04Id,
+  source: ResponsibilitySource,
+  title: P04Text,
+  occurrence_due_at: P04Time,
+  deadline: P04Time,
+  status: ResponsibilityObligationStatus,
+  queue_item_id: P04QueueItemId,
+  resolution_ref: Type.Union([P04EvidenceRef, Type.Null()]),
+  resolved_at: Type.Union([P04Time, Type.Null()]),
+  revision: Type.Integer({ minimum: 1 }),
+  created_at: P04Time,
+  updated_at: P04Time,
+}, Closed);
+export type ResponsibilityObligation = Static<typeof ResponsibilityObligation>;
+
+export const ResolveResponsibilityObligationInput = Type.Object({
+  v: P04Version,
+  request_id: P04Id,
+  obligation_id: P04Uuid,
+  actor_participant_id: P04Id,
+  resolution_ref: P04EvidenceRef,
+}, Closed);
+export type ResolveResponsibilityObligationInput = Static<typeof ResolveResponsibilityObligationInput>;
+
+export const ResponsibilityTickResult = Type.Object({
+  v: P04Version,
+  lab_id: P04Id,
+  checked_at: P04Time,
+  checked: Type.Integer({ minimum: 0 }),
+  woken: Type.Array(ResponsibilityObligation, { maxItems: 200 }),
+  overdue: Type.Array(ResponsibilityObligation, { maxItems: 200 }),
+  outstanding: Type.Array(ResponsibilityObligation, { maxItems: 200 }),
+}, Closed);
+export type ResponsibilityTickResult = Static<typeof ResponsibilityTickResult>;

@@ -345,8 +345,9 @@ export async function startP04Stack(pool: pg.Pool): Promise<P04Stack> {
 }
 
 export async function resetP04(pool: pg.Pool): Promise<void> {
-  await pool.query(`TRUNCATE p04_work_steps, p04_commitments, p04_messages,
-    p04_assignments, p04_participants`);
+  await pool.query(`TRUNCATE p04_work_steps, p04_responsibility_obligations,
+    p04_responsibilities, p04_commitments, p04_messages, p04_assignments,
+    p04_participants`);
 }
 
 export async function seedP04Participants(coordinator: P04Coordinator) {

@@ -11,7 +11,7 @@
     "test:p02:https": "npm run build && node --test dist/tests/p02/https.test.js",
     "test:p02:backup": "npm run build && node --test dist/tests/p02/backup.test.js",
     "test:p03": "npm run build && node --test dist/tests/p03/slice.test.js",
-    "test:p04": "npm run build && node --test dist/tests/p04/journey.test.js",
+    "test:p04": "npm run build && node --test dist/tests/p04/journey.test.js dist/tests/p04/responsibility.test.js",
     "demo:manual": "npm run build && node dist/apps/api/demo.js",
     "contract:schemas": "npm run --silent build && node dist/packages/contracts/export.js"
   },

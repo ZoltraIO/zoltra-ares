@@ -4,7 +4,9 @@ import { Value } from '@sinclair/typebox/value';
 import {
   AcceptAssignmentInput, Assignment, AssignmentInput, BlockCommitmentInput, Commitment,
   CommitmentInput, CompleteAssignmentInput, HandoffAssignmentInput, Message, MessageInput,
-  P04EvidenceRef, Participant, ParticipantInput, ReconcileResult,
+  P04EvidenceRef, Participant, ParticipantInput, ReconcileResult, Responsibility,
+  ResponsibilityInput, ResponsibilityObligation, ResponsibilityTickResult,
+  ResolveResponsibilityObligationInput,
 } from '../contracts/p04.js';
 import {
   ReviewReceipt as ReviewReceiptSchema,
@@ -12,6 +14,9 @@ import {
 } from '../contracts/p03.js';
 import { isP03Time, nowUtc, validTimeZone } from '../p03/time.js';
 import { P04Error } from './errors.js';
+import {
+  addSecondsUtc, firstOccurrenceAfter, localOccurrenceMatches, nextLocalOccurrence,
+} from './schedule.js';
 
 export type P04VerifyResult = {
   verified: boolean;
@@ -69,6 +74,8 @@ type StepRecord = {
   record: unknown;
 };
 
+type ReplayRecord = Assignment | Commitment | Responsibility | ResponsibilityObligation;
+
 function canonical(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -84,7 +91,7 @@ function fingerprint(value: unknown): string {
 export class P04Coordinator {
   constructor(private readonly options: {
     pool: Pool; labId: string; reader: P04SourceReader;
-    p03LabIdsByOrg: Record<string, string>;
+    p03LabIdsByOrg: Record<string, string>; clock?: () => string;
   }) {}
 
   private get labId(): string {
@@ -97,6 +104,10 @@ export class P04Coordinator {
 
   private get reader(): P04SourceReader {
     return this.options.reader;
+  }
+
+  private now(): string {
+    return this.options.clock ? this.options.clock() : nowUtc();
   }
 
   private expectedP03Lab(orgId: string): string | null {
@@ -162,6 +173,22 @@ export class P04Coordinator {
   private async loadCommitment(db: Queryable, id: string): Promise<Commitment | null> {
     const { rows: [row] } = await db.query<{ record: Commitment }>(
       'SELECT record FROM p04_commitments WHERE lab_id=$1 AND commitment_id=$2',
+      [this.labId, id],
+    );
+    return row?.record ?? null;
+  }
+
+  private async loadResponsibility(db: Queryable, id: string): Promise<Responsibility | null> {
+    const { rows: [row] } = await db.query<{ record: Responsibility }>(
+      'SELECT record FROM p04_responsibilities WHERE lab_id=$1 AND responsibility_id=$2',
+      [this.labId, id],
+    );
+    return row?.record ?? null;
+  }
+
+  private async loadObligation(db: Queryable, id: string): Promise<ResponsibilityObligation | null> {
+    const { rows: [row] } = await db.query<{ record: ResponsibilityObligation }>(
+      'SELECT record FROM p04_responsibility_obligations WHERE lab_id=$1 AND obligation_id=$2',
       [this.labId, id],
     );
     return row?.record ?? null;
@@ -243,7 +270,7 @@ export class P04Coordinator {
 
   private async replay(
     db: Queryable, requestId: string, requestFingerprint: string, operation: string,
-  ): Promise<Assignment | Commitment | null> {
+  ): Promise<ReplayRecord | null> {
     const { rows: [step] } = await db.query<StepRecord>(
       `SELECT operation, request_fingerprint, record FROM p04_work_steps
        WHERE lab_id=$1 AND request_id=$2`, [this.labId, requestId],
@@ -252,7 +279,7 @@ export class P04Coordinator {
     if (step.operation !== operation || step.request_fingerprint !== requestFingerprint) {
       throw new P04Error(409, 'request_conflict');
     }
-    return step.record as Assignment | Commitment;
+    return step.record as ReplayRecord;
   }
 
   private validateParticipantShape(input: ParticipantInput): void {
@@ -306,7 +333,7 @@ export class P04Coordinator {
         [this.labId, input.work_home_ref],
       );
       if (homeTaken) throw new P04Error(409, 'home_ref_conflict');
-      const record: Participant = { ...input, registered_at: nowUtc() };
+      const record: Participant = { ...input, registered_at: this.now() };
       if (!Value.Check(Participant, record)) throw new P04Error(500, 'invalid_record');
       await db.query(
         `INSERT INTO p04_participants(lab_id, participant_id, work_home_ref, record, registered_at)
@@ -357,7 +384,7 @@ export class P04Coordinator {
         );
         if (creator.participant_id === owner.participant_id) throw new P04Error(422, 'invalid_assignment');
       }
-      const createdAt = nowUtc();
+      const createdAt = this.now();
       const record: Assignment = {
         v: '1.0', assignment_id: randomUUID(), lab_id: this.labId, kind: input.kind,
         status: 'pending', owner_participant_id: owner.participant_id,
@@ -409,7 +436,7 @@ export class P04Coordinator {
       const record: Message = {
         v: '1.0', message_id: randomUUID(), lab_id: this.labId,
         from_participant_id: from.participant_id, to_participant_id: to.participant_id,
-        body: input.body, recorded_at: nowUtc(),
+        body: input.body, recorded_at: this.now(),
       };
       if (!Value.Check(Message, record)) throw new P04Error(500, 'invalid_record');
       await db.query(
@@ -444,7 +471,7 @@ export class P04Coordinator {
       }
       if (row.status === 'done') throw new P04Error(409, 'assignment_done');
       if (row.status === 'accepted') throw new P04Error(409, 'assignment_already_accepted');
-      const updatedAt = nowUtc();
+      const updatedAt = this.now();
       const updated: Assignment = {
         ...current, status: 'accepted', revision: current.revision + 1, updated_at: updatedAt,
       };
@@ -493,7 +520,7 @@ export class P04Coordinator {
       if (newOwner.participant_id === actor.participant_id) {
         throw new P04Error(422, 'invalid_new_owner');
       }
-      const updatedAt = nowUtc();
+      const updatedAt = this.now();
       const updated: Assignment = {
         ...current, owner_participant_id: newOwner.participant_id, question: input.question,
         evidence_refs: input.evidence_refs, deadline: input.deadline, status: 'pending',
@@ -590,7 +617,7 @@ export class P04Coordinator {
         throw new P04Error(409, 'review_scope_mismatch');
       }
       const baseline = this.boundResult(receipt, input.obligation);
-      const createdAt = nowUtc();
+      const createdAt = this.now();
       const record: Commitment = {
         v: '1.0', commitment_id: randomUUID(), lab_id: this.labId,
         assignment_id: input.assignment_id, owner_participant_id: owner.participant_id,
@@ -650,7 +677,7 @@ export class P04Coordinator {
       }
       if (row.status === 'fulfilled') throw new P04Error(409, 'commitment_fulfilled');
       if (row.status === 'blocked') throw new P04Error(409, 'commitment_already_blocked');
-      const updatedAt = nowUtc();
+      const updatedAt = this.now();
       const updated: Commitment = {
         ...current, status: 'blocked', blocker: input.reason,
         unblock_owner_participant_id: unblockOwner.participant_id,
@@ -717,7 +744,7 @@ export class P04Coordinator {
         entry.status !== 'fulfilled' || entry.record.verified_result_ref === null)) {
         throw new P04Error(409, 'business_result_unverified');
       }
-      const updatedAt = nowUtc();
+      const updatedAt = this.now();
       const updated: Assignment = {
         ...current, status: 'done', verified_result_ref: commitment.verified_result_ref,
         revision: current.revision + 1, updated_at: updatedAt,
@@ -826,7 +853,7 @@ export class P04Coordinator {
   }
 
   async reconcile(): Promise<ReconcileResult> {
-    const checkedAt = nowUtc();
+    const checkedAt = this.now();
     const checkedMs = Date.parse(checkedAt);
     const { rows } = await this.pool.query<{
       commitment_id: string; revision: number; status: Commitment['status']; record: Commitment;
@@ -908,6 +935,360 @@ export class P04Coordinator {
         : await db.query<{ record: Commitment }>(
           `SELECT record FROM p04_commitments WHERE lab_id=$1 AND org_id=$2
            ORDER BY created_at, commitment_id`, [this.labId, orgId],
+        );
+      return rows.map((row) => row.record);
+    });
+  }
+
+  private responsibilityDefinition(record: Responsibility) {
+    return {
+      owner_participant_id: record.owner_participant_id,
+      org_id: record.org_id,
+      source: record.source,
+      title: record.title,
+      recurrence: record.recurrence,
+      first_due_at: record.first_due_at,
+      response_window_seconds: record.response_window_seconds,
+    };
+  }
+
+  async scheduleResponsibility(input: ResponsibilityInput): Promise<Responsibility> {
+    if (!Value.Check(ResponsibilityInput, input)) throw new P04Error(422, 'invalid_input');
+    this.validTime(input.first_due_at);
+    const requestFingerprint = fingerprint(input);
+    return this.tx(async (db) => {
+      const prior = await this.replay(db, input.request_id, requestFingerprint, 'schedule');
+      if (prior) {
+        return await this.loadResponsibility(db, (prior as Responsibility).responsibility_id)
+          ?? prior as Responsibility;
+      }
+      const owner = this.requireEmployee(await this.requireParticipant(db, input.owner_participant_id));
+      if (!localOccurrenceMatches(input.first_due_at, input.recurrence, owner.time_zone)) {
+        throw new P04Error(422, 'invalid_due_time');
+      }
+      const { rows: [existing] } = await db.query<{ record: Responsibility }>(
+        `SELECT record FROM p04_responsibilities
+         WHERE lab_id=$1 AND source_kind=$2 AND source_ref=$3`,
+        [this.labId, input.source.kind, input.source.ref],
+      );
+      if (existing) {
+        const wanted = {
+          owner_participant_id: input.owner_participant_id,
+          org_id: input.org_id,
+          source: input.source,
+          title: input.title,
+          recurrence: input.recurrence,
+          first_due_at: input.first_due_at,
+          response_window_seconds: input.response_window_seconds,
+        };
+        if (canonical(this.responsibilityDefinition(existing.record)) !== canonical(wanted)) {
+          throw new P04Error(409, 'responsibility_conflict');
+        }
+        return existing.record;
+      }
+      const createdAt = this.now();
+      const record: Responsibility = {
+        v: '1.0', responsibility_id: randomUUID(), lab_id: this.labId,
+        owner_participant_id: owner.participant_id, org_id: input.org_id,
+        source: input.source, title: input.title, recurrence: input.recurrence,
+        first_due_at: input.first_due_at, next_due_at: input.first_due_at,
+        response_window_seconds: input.response_window_seconds,
+        revision: 1, created_at: createdAt, updated_at: createdAt,
+      };
+      if (!Value.Check(Responsibility, record)) throw new P04Error(500, 'invalid_record');
+      await db.query(
+        `INSERT INTO p04_responsibilities(
+          lab_id, responsibility_id, request_id, request_fingerprint, owner_participant_id,
+          org_id, source_kind, source_ref, next_due_at, revision, record, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$12)`, [
+          this.labId, record.responsibility_id, input.request_id, requestFingerprint,
+          record.owner_participant_id, record.org_id, record.source.kind, record.source.ref,
+          record.next_due_at, record.revision, JSON.stringify(record), record.created_at,
+        ],
+      );
+      await db.query(
+        `INSERT INTO p04_work_steps(
+          lab_id, subject_kind, subject_id, revision, operation, actor_participant_id,
+          request_id, request_fingerprint, recorded_at, record)
+         VALUES ($1,'responsibility',$2,1,'schedule',NULL,$3,$4,$5,$6::jsonb)`, [
+          this.labId, record.responsibility_id, input.request_id, requestFingerprint,
+          record.created_at, JSON.stringify(record),
+        ],
+      );
+      return record;
+    });
+  }
+
+  async tickResponsibilities(): Promise<ResponsibilityTickResult> {
+    const checkedAt = this.now();
+    const checkedMs = Date.parse(checkedAt);
+    return this.tx(async (db) => {
+      const { rows } = await db.query<{ record: Responsibility }>(
+        `SELECT record FROM p04_responsibilities WHERE lab_id=$1
+         ORDER BY created_at, responsibility_id FOR UPDATE`, [this.labId],
+      );
+      const woken: ResponsibilityObligation[] = [];
+      const overdue: ResponsibilityObligation[] = [];
+      const outstanding: ResponsibilityObligation[] = [];
+      for (const row of rows) {
+        const responsibility = row.record;
+        const { rows: [activeRow] } = await db.query<{ record: ResponsibilityObligation }>(
+          `SELECT record FROM p04_responsibility_obligations
+           WHERE lab_id=$1 AND responsibility_id=$2 AND status IN ('outstanding','overdue')
+           ORDER BY occurrence_due_at, obligation_id LIMIT 1 FOR UPDATE`,
+          [this.labId, responsibility.responsibility_id],
+        );
+        if (activeRow) {
+          let active = activeRow.record;
+          if (active.status === 'outstanding' && Date.parse(active.deadline) <= checkedMs) {
+            const updated: ResponsibilityObligation = {
+              ...active, status: 'overdue', revision: active.revision + 1, updated_at: checkedAt,
+            };
+            if (!Value.Check(ResponsibilityObligation, updated)) {
+              throw new P04Error(500, 'invalid_record');
+            }
+            await db.query(
+              `UPDATE p04_responsibility_obligations
+               SET status=$1, revision=$2, record=$3::jsonb, updated_at=$4
+               WHERE lab_id=$5 AND obligation_id=$6 AND revision=$7`, [
+                updated.status, updated.revision, JSON.stringify(updated), updated.updated_at,
+                this.labId, updated.obligation_id, active.revision,
+              ],
+            );
+            await db.query(
+              `INSERT INTO p04_work_steps(
+                lab_id, subject_kind, subject_id, revision, operation, actor_participant_id,
+                request_id, request_fingerprint, recorded_at, record)
+               VALUES ($1,'obligation',$2,$3,'overdue',NULL,NULL,NULL,$4,$5::jsonb)`, [
+                this.labId, updated.obligation_id, updated.revision, checkedAt,
+                JSON.stringify(updated),
+              ],
+            );
+            overdue.push(updated);
+            active = updated;
+          }
+          outstanding.push(active);
+          continue;
+        }
+        if (Date.parse(responsibility.next_due_at) > checkedMs) continue;
+        const owner = await this.requireParticipant(db, responsibility.owner_participant_id);
+        let nextDueAt: string;
+        try {
+          nextDueAt = nextLocalOccurrence(
+            responsibility.next_due_at, responsibility.recurrence, owner.time_zone,
+          );
+        } catch {
+          throw new P04Error(422, 'invalid_local_occurrence');
+        }
+        const occurrenceDueAt = responsibility.next_due_at;
+        const deadline = addSecondsUtc(occurrenceDueAt, responsibility.response_window_seconds);
+        const obligationId = randomUUID();
+        const obligation: ResponsibilityObligation = {
+          v: '1.0', obligation_id: obligationId,
+          responsibility_id: responsibility.responsibility_id, lab_id: this.labId,
+          owner_participant_id: responsibility.owner_participant_id,
+          org_id: responsibility.org_id, source: responsibility.source,
+          title: responsibility.title, occurrence_due_at: occurrenceDueAt, deadline,
+          status: checkedMs >= Date.parse(deadline) ? 'overdue' : 'outstanding',
+          queue_item_id: `qitem-p04-${obligationId}`,
+          resolution_ref: null, resolved_at: null, revision: 1,
+          created_at: checkedAt, updated_at: checkedAt,
+        };
+        if (!Value.Check(ResponsibilityObligation, obligation)) {
+          throw new P04Error(500, 'invalid_record');
+        }
+        await db.query(
+          `INSERT INTO p04_responsibility_obligations(
+            lab_id, obligation_id, responsibility_id, occurrence_due_at, owner_participant_id,
+            org_id, status, queue_item_id, revision, record, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$11)`, [
+            this.labId, obligation.obligation_id, obligation.responsibility_id,
+            obligation.occurrence_due_at, obligation.owner_participant_id, obligation.org_id,
+            obligation.status, obligation.queue_item_id, obligation.revision,
+            JSON.stringify(obligation), obligation.created_at,
+          ],
+        );
+        await db.query(
+          `INSERT INTO p04_work_steps(
+            lab_id, subject_kind, subject_id, revision, operation, actor_participant_id,
+            request_id, request_fingerprint, recorded_at, record)
+           VALUES ($1,'obligation',$2,1,'wake',NULL,NULL,NULL,$3,$4::jsonb)`, [
+            this.labId, obligation.obligation_id, checkedAt, JSON.stringify(obligation),
+          ],
+        );
+        const updatedResponsibility: Responsibility = {
+          ...responsibility, next_due_at: nextDueAt,
+          revision: responsibility.revision + 1, updated_at: checkedAt,
+        };
+        if (!Value.Check(Responsibility, updatedResponsibility)) {
+          throw new P04Error(500, 'invalid_record');
+        }
+        await db.query(
+          `UPDATE p04_responsibilities
+           SET next_due_at=$1, revision=$2, record=$3::jsonb, updated_at=$4
+           WHERE lab_id=$5 AND responsibility_id=$6 AND revision=$7`, [
+            updatedResponsibility.next_due_at, updatedResponsibility.revision,
+            JSON.stringify(updatedResponsibility), updatedResponsibility.updated_at,
+            this.labId, updatedResponsibility.responsibility_id, responsibility.revision,
+          ],
+        );
+        await db.query(
+          `INSERT INTO p04_work_steps(
+            lab_id, subject_kind, subject_id, revision, operation, actor_participant_id,
+            request_id, request_fingerprint, recorded_at, record)
+           VALUES ($1,'responsibility',$2,$3,'wake',NULL,NULL,NULL,$4,$5::jsonb)`, [
+            this.labId, updatedResponsibility.responsibility_id,
+            updatedResponsibility.revision, checkedAt, JSON.stringify(updatedResponsibility),
+          ],
+        );
+        woken.push(obligation);
+        outstanding.push(obligation);
+      }
+      return {
+        v: '1.0', lab_id: this.labId, checked_at: checkedAt, checked: rows.length,
+        woken, overdue, outstanding,
+      };
+    });
+  }
+
+  async resolveResponsibilityObligation(
+    input: ResolveResponsibilityObligationInput,
+  ): Promise<ResponsibilityObligation> {
+    if (!Value.Check(ResolveResponsibilityObligationInput, input)) {
+      throw new P04Error(422, 'invalid_input');
+    }
+    const requestFingerprint = fingerprint(input);
+    return this.tx(async (db) => {
+      const prior = await this.replay(db, input.request_id, requestFingerprint, 'resolve');
+      if (prior) return prior as ResponsibilityObligation;
+      const actor = this.requireEmployee(await this.requireParticipant(db, input.actor_participant_id));
+      const { rows: [row] } = await db.query<{
+        record: ResponsibilityObligation; revision: number; status: string;
+      }>(
+        `SELECT record, revision, status FROM p04_responsibility_obligations
+         WHERE lab_id=$1 AND obligation_id=$2 FOR UPDATE`, [this.labId, input.obligation_id],
+      );
+      if (!row) throw new P04Error(404, 'obligation_not_found');
+      const current = row.record;
+      if (current.owner_participant_id !== actor.participant_id) {
+        throw new P04Error(403, 'owner_required');
+      }
+      if (row.status === 'resolved' || current.status === 'resolved') {
+        throw new P04Error(409, 'obligation_resolved');
+      }
+      const resolvedAt = this.now();
+      const updated: ResponsibilityObligation = {
+        ...current, status: 'resolved', resolution_ref: input.resolution_ref,
+        resolved_at: resolvedAt, revision: current.revision + 1, updated_at: resolvedAt,
+      };
+      if (!Value.Check(ResponsibilityObligation, updated)) {
+        throw new P04Error(500, 'invalid_record');
+      }
+      await db.query(
+        `UPDATE p04_responsibility_obligations
+         SET status=$1, revision=$2, record=$3::jsonb, updated_at=$4
+         WHERE lab_id=$5 AND obligation_id=$6 AND revision=$7`, [
+          updated.status, updated.revision, JSON.stringify(updated), updated.updated_at,
+          this.labId, updated.obligation_id, current.revision,
+        ],
+      );
+      await db.query(
+        `INSERT INTO p04_work_steps(
+          lab_id, subject_kind, subject_id, revision, operation, actor_participant_id,
+          request_id, request_fingerprint, recorded_at, record)
+         VALUES ($1,'obligation',$2,$3,'resolve',$4,$5,$6,$7,$8::jsonb)`, [
+          this.labId, updated.obligation_id, updated.revision, actor.participant_id,
+          input.request_id, requestFingerprint, resolvedAt, JSON.stringify(updated),
+        ],
+      );
+      const responsibility = await this.loadResponsibility(db, current.responsibility_id);
+      if (!responsibility) throw new P04Error(404, 'responsibility_not_found');
+      const owner = await this.requireParticipant(db, responsibility.owner_participant_id);
+      let nextDueAt: string;
+      try {
+        nextDueAt = firstOccurrenceAfter(
+          responsibility.next_due_at, responsibility.recurrence, owner.time_zone, resolvedAt,
+        );
+      } catch {
+        throw new P04Error(422, 'invalid_local_occurrence');
+      }
+      if (nextDueAt !== responsibility.next_due_at) {
+        const advanced: Responsibility = {
+          ...responsibility, next_due_at: nextDueAt,
+          revision: responsibility.revision + 1, updated_at: resolvedAt,
+        };
+        if (!Value.Check(Responsibility, advanced)) {
+          throw new P04Error(500, 'invalid_record');
+        }
+        await db.query(
+          `UPDATE p04_responsibilities
+           SET next_due_at=$1, revision=$2, record=$3::jsonb, updated_at=$4
+           WHERE lab_id=$5 AND responsibility_id=$6 AND revision=$7`, [
+            advanced.next_due_at, advanced.revision, JSON.stringify(advanced),
+            advanced.updated_at, this.labId, advanced.responsibility_id, responsibility.revision,
+          ],
+        );
+        await db.query(
+          `INSERT INTO p04_work_steps(
+            lab_id, subject_kind, subject_id, revision, operation, actor_participant_id,
+            request_id, request_fingerprint, recorded_at, record)
+           VALUES ($1,'responsibility',$2,$3,'resolve',NULL,NULL,NULL,$4,$5::jsonb)`, [
+            this.labId, advanced.responsibility_id, advanced.revision, resolvedAt,
+            JSON.stringify(advanced),
+          ],
+        );
+      }
+      return updated;
+    });
+  }
+
+  async readResponsibility(
+    actorParticipantId: string, responsibilityId: string,
+  ): Promise<Responsibility> {
+    return this.tx(async (db) => {
+      this.requireEmployee(await this.requireParticipant(db, actorParticipantId));
+      const responsibility = await this.loadResponsibility(db, responsibilityId);
+      if (!responsibility) throw new P04Error(404, 'responsibility_not_found');
+      return responsibility;
+    });
+  }
+
+  async listResponsibilities(actorParticipantId: string): Promise<Responsibility[]> {
+    return this.tx(async (db) => {
+      this.requireEmployee(await this.requireParticipant(db, actorParticipantId));
+      const { rows } = await db.query<{ record: Responsibility }>(
+        `SELECT record FROM p04_responsibilities WHERE lab_id=$1
+         ORDER BY created_at, responsibility_id`, [this.labId],
+      );
+      return rows.map((row) => row.record);
+    });
+  }
+
+  async readResponsibilityObligation(
+    actorParticipantId: string, obligationId: string,
+  ): Promise<ResponsibilityObligation> {
+    return this.tx(async (db) => {
+      this.requireEmployee(await this.requireParticipant(db, actorParticipantId));
+      const obligation = await this.loadObligation(db, obligationId);
+      if (!obligation) throw new P04Error(404, 'obligation_not_found');
+      return obligation;
+    });
+  }
+
+  async listResponsibilityObligations(
+    actorParticipantId: string, responsibilityId?: string,
+  ): Promise<ResponsibilityObligation[]> {
+    return this.tx(async (db) => {
+      this.requireEmployee(await this.requireParticipant(db, actorParticipantId));
+      const { rows } = responsibilityId === undefined
+        ? await db.query<{ record: ResponsibilityObligation }>(
+          `SELECT record FROM p04_responsibility_obligations WHERE lab_id=$1
+           ORDER BY created_at, obligation_id`, [this.labId],
+        )
+        : await db.query<{ record: ResponsibilityObligation }>(
+          `SELECT record FROM p04_responsibility_obligations
+           WHERE lab_id=$1 AND responsibility_id=$2
+           ORDER BY created_at, obligation_id`, [this.labId, responsibilityId],
         );
       return rows.map((row) => row.record);
     });

@@ -1,0 +1,17 @@
+# Isolated lab-only OpenRouter-compatible key service for ARES.
+# Only POST /v1/chat/completions exists. The provider key never leaves this
+# process's environment; callers use scoped role credentials.
+FROM docker.io/library/node:24.11.1-bookworm-slim@sha256:44b49d6e2d23f6754fb084ef9d34ff14590343ad1ee168f8acf8f7bc9fccde2f AS build
+WORKDIR /opt/ares
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY apps/key-service apps/key-service
+RUN npm run build
+
+FROM docker.io/library/node:24.11.1-bookworm-slim@sha256:44b49d6e2d23f6754fb084ef9d34ff14590343ad1ee168f8acf8f7bc9fccde2f AS runtime
+WORKDIR /opt/ares
+ENV NODE_ENV=production
+COPY --from=build /opt/ares/dist/apps/key-service ./dist/apps/key-service
+USER 1000:1000
+EXPOSE 8080
+CMD ["node","dist/apps/key-service/server.js"]

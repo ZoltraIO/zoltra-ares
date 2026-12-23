@@ -18,9 +18,9 @@ user, files, users, and API credentials.
 | --- | --- | --- |
 | ERPNext | `v16.64.0` | `d22758970c61af330a666f1e2720eb8ed78750c4` |
 | Frappe | `v16.66.0` | `e3c5247fffaa20697c84d6acbda7e3d493c01d21` |
-| Base image `frappe/erpnext:v16.64.0` | | `sha256:12344f66d69c50183c6873a2cd0a20f0377b9e3945fde724e958a3ee43cb0fde` |
+| Base image `frappe/erpnext:v16.64.0` | | `sha256:84fe6a72aad9f0c43dd3244c6e8c49365cee34c8f193b5d42ab2121a757b0a00` (Docker Hub tag digest observed 2026-12-22) |
 | `mariadb:11.8` | | `sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8` |
-| `redis:7` | reused if present | `sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738` |
+| `redis:7` | reused if present | `sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669` (Docker Hub tag digest observed 2026-12-22) |
 
 The base image provides Python `3.14.11`. Never update Frappe or ERPNext
 independently; the pair above is pinned together. `provision-bench.sh` verifies

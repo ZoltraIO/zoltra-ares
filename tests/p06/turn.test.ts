@@ -52,7 +52,8 @@ test('P06 local synthetic observation turn: persistence, retry, rejection, stale
     await migrateP06(pool);
     assert.deepEqual((await pool.query('SELECT version FROM schema_migrations ORDER BY version')).rows,
       [{ version: 1 }, { version: 2 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 },
-        { version: 10 }, { version: 11 }]);
+        { version: 10 }, { version: 11 }, { version: 18 }, { version: 19 }, { version: 20 }, { version: 21 },
+        { version: 22 }, { version: 23 }]);
 
     const clients: Client[] = [];
     const open = (actor: Parameters<typeof manualApi>[1], turns?: DefenderTurns) => {
@@ -199,8 +200,11 @@ test('P06 local synthetic observation turn: persistence, retry, rejection, stale
         assert.ok(Value.Check(DefenderTurnView, completed));
         assert.equal(completed.document?.status, 'completed');
         assert.equal(completed.result?.state, 'applied');
-        assert.deepEqual(completed.result?.outputs[0].evidence_refs, [eligibleObs.ref]);
-        assert.deepEqual(completed.result?.outputs[0].subject, eligibleObs.subject);
+        const completedOutput = completed.result?.outputs[0];
+        assert.equal(completedOutput?.type, 'finding');
+        if (!completedOutput || completedOutput.type !== 'finding') assert.fail();
+        assert.deepEqual(completedOutput.evidence_refs, [eligibleObs.ref]);
+        assert.deepEqual(completedOutput.subject, eligibleObs.subject);
         const eligibleChanges = await pool.query(
           'SELECT revision FROM case_changes WHERE case_id=$1 ORDER BY revision', [openedCase.case_id]);
         assert.deepEqual(eligibleChanges.rows, [{ revision: 0 }]);

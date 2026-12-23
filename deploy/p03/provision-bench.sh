@@ -18,11 +18,13 @@ SECRETS_FILE="${P03_SECRETS_FILE:-$OUT_DIR/secrets.env}"
 BIND_PORT="${P03_BIND_PORT:-18080}"
 APP_IMAGE="ares-p03-erpnext-pinned:v16.64.0-f16.66.0"
 BASE_IMAGE="frappe/erpnext:v16.64.0"
-BASE_ID="sha256:12344f66d69c50183c6873a2cd0a20f0377b9e3945fde724e958a3ee43cb0fde"
+# Official Docker Hub tag digests observed 2026-12-22; both tags were re-pushed
+# upstream (erpnext 2026-12-22, redis 2026-12-19) after earlier pins were recorded.
+BASE_ID="sha256:84fe6a72aad9f0c43dd3244c6e8c49365cee34c8f193b5d42ab2121a757b0a00"
 MARIADB_IMAGE="mariadb:11.8"
 MARIADB_ID="sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8"
 REDIS_IMAGE="redis:7"
-REDIS_ID="sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738"
+REDIS_ID="sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669"
 NET="ares-p03-three-net"
 APP="ares-p03-three-app"
 DB="ares-p03-three-db"
@@ -38,9 +40,13 @@ if [ "$BIND_PORT" = "3101" ] || [ "$BIND_PORT" = "3102" ]; then
   die "ports 3101 and 3102 are reserved live-proof ports"
 fi
 
+file_mode() {
+  # GNU stat (Linux lab hosts) and BSD stat (macOS workstations) differ on -f/-c.
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
 [ -f "$SECRETS_FILE" ] || die "secrets file not found: $SECRETS_FILE"
-[ "$(cd "$(dirname "$SECRETS_FILE")" && stat -f '%Lp' .)" = "700" ] || die "secrets directory must be mode 0700"
-[ "$(stat -f '%Lp' "$SECRETS_FILE")" = "600" ] || die "secrets file must be mode 0600"
+[ "$(file_mode "$(dirname "$SECRETS_FILE")")" = "700" ] || die "secrets directory must be mode 0700"
+[ "$(file_mode "$SECRETS_FILE")" = "600" ] || die "secrets file must be mode 0600"
 set -a
 # shellcheck disable=SC1090
 . "$SECRETS_FILE"
@@ -157,12 +163,14 @@ create_site() {
     return 0
   fi
   echo "== create site $site (database $db) =="
-  docker exec \
-    -e DB_PASSWORD="$dbpw" \
-    -e ADMIN_PASSWORD="$adminpw" \
-    -e MARIADB_ROOT_PASSWORD="$MARIADB_ROOT_PASSWORD" \
-    -w "$BENCH" "$APP" \
-    bash -lc 'bench new-site "$1" --db-type mariadb --db-name "$2" --db-password "$DB_PASSWORD" --db-host ares-p03-three-db --db-port 3306 --mariadb-root-username root --mariadb-root-password "$MARIADB_ROOT_PASSWORD" --admin-password "$ADMIN_PASSWORD" --install-app erpnext' _ "$site" "$db" \
+  # Secrets travel over stdin as NUL-delimited fields; never in docker exec -e
+  # argv or environment metadata visible outside the container.
+  {
+    printf '%s\0' "$dbpw" "$adminpw" "$MARIADB_ROOT_PASSWORD"
+  } | docker exec -i -w "$BENCH" "$APP" \
+    bash -lc 'IFS= read -r -d "" DB_PASSWORD; IFS= read -r -d "" ADMIN_PASSWORD; IFS= read -r -d "" MARIADB_ROOT_PASSWORD
+      export DB_PASSWORD ADMIN_PASSWORD MARIADB_ROOT_PASSWORD
+      bench new-site "$1" --db-type mariadb --db-name "$2" --db-password "$DB_PASSWORD" --db-host ares-p03-three-db --db-port 3306 --mariadb-root-username root --mariadb-root-password "$MARIADB_ROOT_PASSWORD" --admin-password "$ADMIN_PASSWORD" --install-app erpnext' _ "$site" "$db" \
     > "$OUT_DIR/logs/site-create-$site.log" 2>&1 || die "site create failed for $site (see $OUT_DIR/logs/site-create-$site.log)"
   docker exec "$APP" bash -lc "cd $BENCH && bench --site '$site' set-config developer_mode 0" >/dev/null || die "site config failed for $site"
 }

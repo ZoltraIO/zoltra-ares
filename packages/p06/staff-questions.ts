@@ -212,11 +212,84 @@ function runStaffRigCommand(
   });
 }
 
+// The only staff-seat message consumer approved to receive a delivered question: an OpenRig
+// community-harness Hermes seat whose pane is running the harness (not a shell). Delivered text
+// is conversation input to that consumer, never a shell command line. A terminal seat's shell
+// would execute the lines, so it is refused; absent, duplicate, unknown or stopped seats fail
+// closed before any message text is written or sent.
+const APPROVED_RECEIVER_RUNTIME = 'hermes';
+const SHELL_FOREGROUND_BASENAMES = new Set([
+  'bash', 'zsh', 'sh', 'fish', 'nu', 'dash', 'ksh', 'tcsh', 'csh',
+  'powershell', 'pwsh', 'cmd',
+]);
+
+function foregroundIsShell(command: string): boolean {
+  const trimmed = command.trim().toLowerCase();
+  if (trimmed.length === 0) return false;
+  const withoutLogin = trimmed.startsWith('-') ? trimmed.slice(1) : trimmed;
+  const basename = withoutLogin.split('/').pop() ?? withoutLogin;
+  return SHELL_FOREGROUND_BASENAMES.has(basename.replace(/\.exe$/, ''));
+}
+
+type ReceiverVerdict = { ok: true } | { ok: false; reason: string };
+
+function verifyApprovedReceiver(
+  node: Record<string, unknown>, destination: string, rig: string,
+): ReceiverVerdict {
+  if (node.canonicalSessionName !== destination) return { ok: false, reason: 'session_mismatch' };
+  if (node.rigName !== rig) return { ok: false, reason: 'rig_mismatch' };
+  if (node.nodeKind !== 'agent') return { ok: false, reason: 'not_agent_seat' };
+  if (node.attachmentType !== 'tmux') return { ok: false, reason: 'not_tmux_bound' };
+  if (node.runtime !== APPROVED_RECEIVER_RUNTIME) return { ok: false, reason: 'runtime_not_approved' };
+  if (node.sessionStatus !== 'running') return { ok: false, reason: 'session_not_running' };
+  if (node.startupStatus !== 'ready') return { ok: false, reason: 'startup_not_ready' };
+  if (node.lifecycleState !== 'running') return { ok: false, reason: 'lifecycle_not_running' };
+  if (node.occupantLifecycle !== 'active') return { ok: false, reason: 'occupant_not_active' };
+  if (node.intentionallyStopped !== false) return { ok: false, reason: 'seat_stopped' };
+  if (node.standbyStopped === true || node.stopRequested === true || node.externalAttachment !== undefined)
+    return { ok: false, reason: 'seat_stopping_or_external' };
+  if (node.agentLiveness !== undefined && node.agentLiveness !== null)
+    return { ok: false, reason: 'shell_foreground' };
+  const harness = node.communityHarness;
+  if (!isRecord(harness)) return { ok: false, reason: 'community_harness_missing' };
+  if (harness.harness !== APPROVED_RECEIVER_RUNTIME || harness.community !== true ||
+    harness.testedByOpenRig !== false)
+    return { ok: false, reason: 'community_harness_mismatch' };
+  if (harness.presetError !== undefined && harness.presetError !== null)
+    return { ok: false, reason: 'community_harness_unusable' };
+  const named = typeof harness.namedConversation === 'string' &&
+    harness.namedConversation.trim().length > 0;
+  const reported = typeof harness.reportedConversation === 'string' &&
+    harness.reportedConversation.trim().length > 0;
+  if (!named && !reported) return { ok: false, reason: 'conversation_unidentified' };
+  const identity = node.identityVerdict;
+  if (!isRecord(identity) || typeof identity.verdict !== 'string' ||
+    typeof identity.observedAt !== 'string' || identity.observedAt.length === 0)
+    return { ok: false, reason: 'identity_unknown' };
+  if (identity.verdict !== 'verified' && identity.verdict !== 'unconfirmed')
+    return { ok: false, reason: `identity_${identity.verdict}` };
+  if (identity.verdict === 'unconfirmed' && identity.reason !== 'process_identity_unconfirmed')
+    return {
+      ok: false,
+      reason: typeof identity.reason === 'string' ? `identity_${identity.reason}` : 'identity_unconfirmed',
+    };
+  const evidence = identity.evidence;
+  if (!isRecord(evidence) || typeof evidence.observedCommand !== 'string' ||
+    evidence.observedCommand.trim().length === 0)
+    return { ok: false, reason: 'foreground_unknown' };
+  if (foregroundIsShell(evidence.observedCommand))
+    return { ok: false, reason: 'shell_foreground' };
+  return { ok: true };
+}
+
 // Native OpenRig plain-message delivery for one staff question: `rig send <seat> --text-file
 // <temp> --json` under the guardian's organizational contact (`OPENRIG_SESSION_NAME`), never
 // `rig queue create` (a question does not become assigned work) and never `--from` (ignored).
-// The returned daemon result is validated and normalized; only an explicit delivered outcome
-// is reported as delivered. Temp question text is 0600 in a unique directory removed after use.
+// Before any question text is written or sent, `rig ps --nodes --rig <rig> --session <seat>
+// --json --full` must positively identify the destination as an approved message consumer;
+// absent, duplicate, unknown or shell-backed seats fail closed with zero send. The returned
+// daemon result is validated and normalized; only an explicit delivered outcome is reported
+// as delivered. Temp question text is 0600 in a unique directory removed after use.
 export function openRigMessageDeliverer(options: {
   rigBin: string;
   runner?: StaffCommandRunner;
@@ -232,6 +305,38 @@ export function openRigMessageDeliverer(options: {
       throw new StaffQuestionDeliveryError('invalid_destination', 'destination must be an OpenRig seat address');
     if (!SEAT_ADDRESS_PATTERN.test(sender))
       throw new StaffQuestionDeliveryError('invalid_sender', 'sender must be an OpenRig organizational address');
+    const env: NodeJS.ProcessEnv = { ...baseEnv, OPENRIG_SESSION_NAME: sender };
+    delete env.RIGGED_SESSION_NAME;
+    const rig = destination.slice(destination.indexOf('@') + 1);
+    const preflight = await runner([
+      options.rigBin, 'ps', '--nodes', '--rig', rig, '--session', destination, '--json', '--full',
+    ], env);
+    if (preflight.code !== 0) {
+      const reason = preflight.error ?? `exit_${preflight.code ?? preflight.signal ?? 'unknown'}`;
+      const stderr = preflight.stderr.trim().slice(0, 500);
+      throw new StaffQuestionDeliveryError(
+        'receiver_check_failed', stderr.length > 0 ? `${reason}: ${stderr}` : reason,
+      );
+    }
+    let nodes: unknown;
+    try {
+      nodes = JSON.parse(preflight.stdout.trim());
+    } catch {
+      throw new StaffQuestionDeliveryError('receiver_check_invalid', 'rig ps did not return JSON');
+    }
+    if (!Array.isArray(nodes) || nodes.some((node) => !isRecord(node)))
+      throw new StaffQuestionDeliveryError(
+        'receiver_check_invalid', 'rig ps did not return a bare node array',
+      );
+    const matches = (nodes as Record<string, unknown>[])
+      .filter((node) => node.canonicalSessionName === destination);
+    if (matches.length === 0)
+      throw new StaffQuestionDeliveryError('receiver_not_verified', 'receiver_absent');
+    if (matches.length > 1)
+      throw new StaffQuestionDeliveryError('receiver_not_verified', 'receiver_ambiguous');
+    const verdict = verifyApprovedReceiver(matches[0]!, destination, rig);
+    if (!verdict.ok)
+      throw new StaffQuestionDeliveryError('receiver_not_verified', verdict.reason);
     const parent = await mkdtemp(join(options.tempRoot ?? tmpdir(), 'ares-p06-staff-'));
     const textPath = join(parent, 'question.txt');
     try {
@@ -245,8 +350,6 @@ export function openRigMessageDeliverer(options: {
       } finally {
         await fd.close();
       }
-      const env: NodeJS.ProcessEnv = { ...baseEnv, OPENRIG_SESSION_NAME: sender };
-      delete env.RIGGED_SESSION_NAME;
       const argv = [options.rigBin, 'send', destination, '--text-file', textPath, '--json'];
       const result = await runner(argv, env);
       if (result.code !== 0) {
@@ -389,7 +492,7 @@ export class StaffQuestions {
 
   private async role(db: PoolClient, actor: Member, write = false) {
     const { rows: [membership] } = await db.query<{ role: 'viewer' | 'operator' | 'owner' }>(
-      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 FOR SHARE',
+      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 AND revoked_at IS NULL FOR SHARE',
       [actor.labId, actor.principalId],
     );
     if (!membership || (write && membership.role === 'viewer'))

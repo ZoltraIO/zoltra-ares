@@ -278,6 +278,139 @@ pre { max-width: 100%; margin-top: 12px; padding: 14px 16px; overflow-x: auto; b
 .search-form { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 12px; align-items: start; margin-top: 20px; }
 .search-form button { margin-top: 24px; }
 
+/* Bounded response. Pauses, a down defender and a waiting decision each have their own look and words. */
+.lab-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 12px; color: var(--second); font-size: 13px; line-height: 19px; }
+.coverage-read { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
+.coverage-read button { min-height: 28px; padding: 2px 10px; font-size: 12px; }
+.note { margin-top: 12px; padding: 8px 12px; border: 1px solid var(--edge); border-radius: 5px; background: var(--surface); }
+.plain-list { margin-top: 8px; }
+.plain-list li + li { margin-top: 4px; }
+.citations { margin-top: 8px; border-top: 1px solid var(--rule); }
+.citations > div { display: grid; grid-template-columns: 136px minmax(0, 1fr); gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--rule); }
+.columns-sheet { grid-template-columns: minmax(0, 1fr) 440px; margin-top: 20px; }
+.sheet { padding: 16px; border: 1px solid var(--edge); border-radius: 6px; background: var(--surface); }
+.sheet > * + * { margin-top: 10px; }
+.sheet .facts > div { grid-template-columns: 120px minmax(0, 1fr); }
+.sheet-target { font: 600 14px/20px var(--body); }
+.sheet textarea { margin-top: 6px; }
+.sheet .primary { margin-top: 12px; }
+.state-grid { border-top: 1px solid var(--rule); }
+.state-grid > div { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--rule); }
+.state-grid dt { color: var(--muted); font-size: 13px; }
+.state-grid dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; min-width: 0; overflow-wrap: anywhere; }
+.chip-pause { border-color: var(--caution); color: var(--caution); }
+.chip-pause-global { border-color: var(--caution); background: var(--caution); color: var(--ground); }
+.chip-down { border-style: dotted; border-color: var(--caution); color: var(--caution); }
+.status-executed { border-color: var(--text); color: var(--text); }
+.status-refused, .status-declined, .status-needs_investigation, .status-unknown { border-color: var(--caution); color: var(--caution); }
+.pause-form { margin-top: 14px; }
+.pause-form input { margin-top: 6px; }
+.disabled-control { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+.action-card { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+.action-card > * + * { margin-top: 8px; }
+.action-card h3 { font: 700 15px/20px var(--display); }
+.conflict-box { padding-left: 12px; border-left: 2px solid var(--caution); }
+.calls, .authority { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 18px; }
+.calls th, .calls td, .authority th, .authority td { padding: 6px 8px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.calls th, .authority th { color: var(--muted); font-weight: 600; overflow-wrap: normal; }
+.authority { margin-top: 16px; }
+.authority td { min-width: 0; }
+.revoke-form input { margin: 4px 0; height: 32px; }
+.prose blockquote { margin-top: 6px; }
+
+/* Coverage. Each framework stands alone; state chips carry text, never color alone. */
+.framework-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 20px; margin-top: 20px; align-items: start; }
+.framework { min-width: 0; padding: 16px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+.score { margin-top: 10px; font: 700 18px/24px var(--display); }
+.score .mono { font-size: 17px; }
+.target { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--caution); color: var(--caution); font-size: 13px; line-height: 19px; }
+.target strong { display: block; }
+.state-counts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 12px; }
+.state-counts li { display: flex; align-items: center; gap: 6px; }
+.state-detected { border-color: var(--white); background: var(--white); color: var(--ground); }
+.state-telemetry { border-color: var(--text); color: var(--text); }
+.state-blind { border-style: dotted; }
+.state-none { border-color: var(--rule); color: var(--muted); }
+.tactics { margin-top: 14px; border-top: 1px solid var(--rule); }
+.tactic-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 40px; padding: 6px 8px; border-bottom: 1px solid var(--rule); text-decoration: none; }
+.tactic-row:hover { background: var(--raised); }
+.tactic-row:focus-visible { outline-offset: -2px; }
+.tactic-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.tactic-name .mono { color: var(--second); }
+.uncounted-list { margin-top: 8px; }
+.uncounted { padding: 10px 12px; border: 1px dashed var(--edge); border-radius: 5px; }
+.uncounted + .uncounted { margin-top: 8px; }
+.uncounted p + p { margin-top: 4px; }
+.pin { margin-top: 16px; }
+.pin summary { color: var(--second); font: 600 13px/18px var(--body); cursor: pointer; }
+.pin .facts { margin-top: 8px; }
+.detection, .fixture-case { margin-top: 12px; padding: 16px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+.detection > * + * { margin-top: 8px; }
+.detection h4 { margin-top: 16px; color: var(--muted); font: 600 12px/16px var(--body); }
+.fixture-case .facts { margin-top: 12px; }
+
+/* Intervene, save context, hand off. Stale and sustained get their own chips, apart from pauses and a down defender. */
+.message-button { width: auto; gap: 10px; font: 400 13px/18px var(--body); cursor: pointer; }
+.chip-stale { border-style: dashed; border-color: var(--caution); color: var(--caution); }
+.chip-sustained { border-width: 2px; border-color: var(--text); color: var(--text); }
+.takeover { padding-left: 12px; border-left: 2px solid var(--caution); }
+.takeover > * + * { margin-top: 6px; }
+.changed-note { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--caution); border-radius: 5px; }
+.changed-note button { margin-top: 8px; }
+.draft-line:not(:empty) { margin-top: 6px; font-size: 13px; }
+.stack-form > * + * { margin-top: 14px; }
+.stack-form h3 { font: 700 16px/22px var(--display); }
+.stack-form select, .scope-form select {
+  display: block; width: 100%; height: 36px; margin-top: 6px; padding: 0 8px;
+  border: 1px solid var(--edge); border-radius: 5px; background: var(--ground); color: var(--text); font: 400 14px/21px var(--body);
+}
+.stack-form fieldset { margin: 0; padding: 0; border: 0; }
+.stack-form legend { padding: 0; font: 600 13px/18px var(--body); }
+.check { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; font-weight: 400; }
+.check input { width: 16px; height: 16px; margin: 0; flex: none; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 14px; }
+.two > .field { margin: 0; }
+.restriction { padding: 12px !important; border: 1px solid var(--rule) !important; border-radius: 6px; }
+.restriction legend { padding: 0 6px !important; }
+.widen { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 12px; border: 1px dashed var(--edge); border-radius: 5px; }
+.widen > p { flex-basis: 100%; color: var(--second); }
+.preview, .enforced { margin-top: 12px; }
+.preview { padding: 14px 16px; border: 1px solid var(--edge); border-radius: 6px; background: var(--surface); }
+.preview > * + * { margin-top: 10px; }
+.grants-nothing { padding-left: 12px; border-left: 2px solid var(--edge); }
+.context-list li, .handoff-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 8px 0; border-bottom: 1px solid var(--rule); }
+.history li { padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.history li > * + * { margin-top: 6px; }
+.finding-card { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+.finding-card > * + * { margin-top: 8px; }
+.finding-card h3 { font: 700 15px/20px var(--display); }
+.finding-card:focus-visible { outline-offset: 2px; }
+.text-button { display: inline; min-height: 0; padding: 0; border: 0; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; font: inherit; }
+.text-button:hover { background: none; text-decoration-color: currentColor; }
+
+/* Messages: a 408px overlay on the right, over the work, which stays where it was underneath. */
+.chat-overlay {
+  position: fixed; top: 84px; right: 0; bottom: 0; z-index: 8; width: 408px; overflow-y: auto;
+  padding: 16px 20px 20px; border-left: 1px solid var(--edge); background: var(--surface);
+  box-shadow: -12px 0 24px rgb(0 0 0 / 35%);
+}
+.chat > * + * { margin-top: 12px; }
+.chat-full { margin-top: 0; }
+.chat-head { display: flex; align-items: center; gap: 8px; }
+.chat-head h2 { flex: 1; }
+.icon-button { width: 32px; padding: 0; font-size: 18px; }
+.private-line { padding: 6px 10px; border: 1px solid var(--rule); border-radius: 5px; color: var(--text); font: 600 13px/18px var(--body); }
+.object-chip { display: inline; padding: 1px 6px; border: 1px solid var(--edge); border-radius: 4px; }
+.scope-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.scope-form label { grid-column: 1 / -1; }
+.scope-form select { margin-top: 0; }
+.messages li { padding: 8px 0; border-bottom: 1px solid var(--rule); }
+.msg-meta { color: var(--muted); font-size: 12px; line-height: 16px; }
+.msg-body { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.object-link { display: inline-block; margin-top: 4px; color: var(--second); font-size: 13px; }
+#chat-form textarea { min-height: 72px; }
+
 dialog { width: min(400px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--edge); border-radius: 6px; background: var(--surface); color: var(--text); }
 dialog::backdrop { background: rgb(9 10 11 / 78%); }
 
@@ -295,6 +428,12 @@ dialog::backdrop { background: rgb(9 10 11 / 78%); }
   }
   .rail a:hover .label, .rail a:focus-visible .label { opacity: 1; }
   .split { grid-template-columns: minmax(0, 576fr) minmax(0, 600fr); }
+  /* The authority table becomes one labeled block per grant. */
+  .authority thead { display: none; }
+  .authority, .authority tbody, .authority tr, .authority td { display: block; width: 100%; }
+  .authority tr { padding: 10px 0; border-bottom: 1px solid var(--edge); }
+  .authority td { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; border: 0; padding: 4px 0; }
+  .authority td::before { content: attr(data-label); color: var(--muted); font-weight: 600; }
 }
 
 @media (max-width: 1100px) {
@@ -311,6 +450,8 @@ dialog::backdrop { background: rgb(9 10 11 / 78%); }
   .narrow-only { display: inline-flex; }
   .narrow-block { display: block; }
   .row-head { display: none; }
+  .columns-sheet { grid-template-columns: minmax(0, 1fr); }
+  .chat-overlay { width: 100%; top: 0; border-left: 0; }
   .rows { border-top: 1px solid var(--rule); }
   a.row { grid-template: "subject subject status" auto "sev owner age" auto / auto 1fr auto; gap: 6px 16px; padding-block: 12px; }
   .c-subject { grid-area: subject; }
@@ -327,7 +468,8 @@ dialog::backdrop { background: rgb(9 10 11 / 78%); }
   body { grid-template: "top" 52px "strip" auto "main" minmax(0, 1fr) "rail" auto / minmax(0, 1fr); }
   .rail { flex-direction: row; border-right: 0; border-top: 1px solid var(--rule); padding-bottom: env(safe-area-inset-bottom); }
   .brand, .rail-title { display: none; }
-  .rail-group { flex: 1; display: flex; padding: 0; }
+  /* Every rail link gets an equal share of the bar, whichever group it is in. */
+  .rail-group { display: contents; }
   .rail-group + .rail-group { margin: 0; border: 0; }
   .rail a { flex: 1 1 0; min-width: 0; height: 56px; flex-direction: column; gap: 3px; }
   .rail a[aria-current] { box-shadow: inset 0 2px var(--white); }
@@ -339,6 +481,17 @@ dialog::backdrop { background: rgb(9 10 11 / 78%); }
   .find { width: auto; min-height: 44px; }
   .find kbd { display: none; }
   .find { padding: 0 12px; }
+  .top { gap: 8px; }
+  /* Six tabs wrap to a second line instead of running off the screen. */
+  .tabs { flex-wrap: wrap; column-gap: 16px; }
+  .chat-overlay { padding: 16px; }
+  .icon-button { width: 44px; }
+  .stack-form select, .scope-form select, .check input { min-height: 44px; }
+  .check { align-items: center; min-height: 44px; margin-top: 0; }
+  .check input { width: 20px; height: 20px; min-height: 0; }
+  /* Nine links share 390px: drop the desktop side padding and never squeeze a label below its own width. */
+  .rail a { min-width: min-content; padding: 0 1px; }
+  .rail .label { font-size: 10px; letter-spacing: -0.01em; }
   .strip { padding-inline: 16px; }
   .strip-counts { margin-left: 0; }
   .strip a { display: inline-flex; align-items: center; gap: 4px; }
@@ -356,6 +509,13 @@ dialog::backdrop { background: rgb(9 10 11 / 78%); }
   .choice input { width: 20px; height: 20px; }
   .choice { grid-template-columns: 20px minmax(0, 1fr); }
   .conflict .actions button { width: 100%; }
+  .state-grid > div, .sheet .facts > div, .citations > div { grid-template-columns: 104px minmax(0, 1fr); }
+  .authority td { grid-template-columns: 96px minmax(0, 1fr); }
+  .revoke-form input { height: 44px; }
+  .calls { table-layout: fixed; }
+  .tactic-row, .coverage-read button, .pin summary { min-height: 44px; }
+  .pin summary { display: flex; align-items: center; }
+  .framework { padding: 12px; }
 }
 
 /* Short windows and high zoom: let the page scroll instead of squeezing the work area. */

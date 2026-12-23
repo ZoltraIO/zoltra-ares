@@ -6,7 +6,7 @@ ARES is a defensive security operations lab for protecting a working fictional b
 
 The lab source is open and designed to work by hand or with a defender you bring yourself. Zoltra is an optional proprietary defender. It lives outside this repository and will connect through the same lab API as any other defender.
 
-> **Status: local manual case available.** The full lab and hosted experience are not available.
+> **Status: hosted shift at `ares.zoltra.io`, hosted and local frozen explorer, and local manual case available.** The hosted worker and private lab defender are deployed; full V1-01 through V1-08 acceptance remains open (V1-01 through V1-06 accepted, V1-07 qualifying coverage 0 detected tactics, V1-08 parked). See [docs/local-p11.md](docs/local-p11.md) for the hosted P11 slice and its limits.
 
 ## The company you will be defending
 
@@ -35,31 +35,83 @@ Operations is the planned workspace where people review evidence, set authority 
 
 The request, authorization, execution, effect, business impact and later recheck are separate facts. If the result is unknown, ARES should say unknown. It should not call that a success.
 
-## Planned ways in
+## Three ways in
 
 | Path | What it is for | Status |
 | --- | --- | --- |
-| Read-only example | Look through a completed case without an account | Not available |
-| Invited hosted shift | Work a shift without supplying an inference account | Not available |
-| Self-hosted lab | Investigate manually or connect your own defender | Not available |
+| Anonymous frozen explorer | Look through one completed synthetic case without an account | Available hosted at `https://ares.zoltra.io/explore` (JSON at `/showcase`) and locally. Read-only frozen snapshot; no cookies, live lab, writes or model calls. |
+| Hosted shift | Work a shift at `https://ares.zoltra.io/shift` after a Zoltra signup or sign-in, with no invite, allowlist or workspace setup | Hosted sign-in, first-entry operator access, case claim, peer-visible display names, durable worker and private lab defender are live. V1-01 through V1-06 are accepted in the live lab evidence; V1-07 qualifying coverage remains open at 0 detected tactics; V1-08 is parked. |
+| Self-hosted lab | Investigate manually today, or connect your own defender | Manual case available now. Bring-your-own defender is planned. |
 
-Links will appear here when there is something behind them.
+The frozen explorer runs locally after the quick start below:
+
+```sh
+npm run explorer:export
+node dist/apps/explorer/serve.js --port 4317
+```
+
+Open `http://127.0.0.1:4317/explore`, or the same approved frozen snapshot hosted at `https://ares.zoltra.io/explore` (bundle JSON at `https://ares.zoltra.io/showcase`). The page serves only its own static files and cannot read the live lab, write data or call a model. The files and route names are described in [apps/explorer/README.md](apps/explorer/README.md). The hosted shift starts at `https://ares.zoltra.io/shift`.
 
 ## Quick start
 
-Follow the [local manual quickstart](docs/local-manual.md) to inspect a fictional invoice dispute and record your disposition. It needs no Zoltra key, private registry, hosted account or model subscription.
+Run from a clean clone of this repository as a non-root user. The manual case and the local console tests have been run with Node 24.11.1, npm 11.6.2 and PostgreSQL 16.14 on macOS. The repository tooling checks also use Python 3.9.6, Git 2.51.1 and Gitleaks 8.30.1. The manual case needs Node, npm and PostgreSQL 16 with `initdb` and `pg_ctl` on your `PATH`. For a Homebrew installation of `postgresql@16`:
 
-For repository tooling checks, see [CONTRIBUTING.md](CONTRIBUTING.md#repository-checks).
+```sh
+export PATH="$(brew --prefix postgresql@16)/bin:$PATH"
+```
+
+You do not need a running PostgreSQL service, an environment variable for a database connection, a Zoltra key, a private registry, a hosted account or a model subscription.
+
+**Storage and cost.** `npm ci` installs the locked npm dependencies. Each command starts a private scratch PostgreSQL cluster in a temporary directory and stops and removes it when the command finishes. That temporary cluster takes a small amount of local disk while the command runs. Nothing is billed and no model call is made. The full living workforce is planned and will require a configured inference path; that inference path and its cost are not part of the manual case.
+
+**Config names.** The manual case and explorer need no config file or environment variable. The checked-in local configs live in `config/`: `p04-seats.json`, `p06-staff-questions.json`, `p10-freshness.json`, `p07-catalog/` and `gitleaks.toml`. Do not put secrets in the repository.
+
+```sh
+cd zoltra-ares
+npm ci --ignore-scripts
+npm run walkthrough
+```
+
+The walkthrough builds the code, starts a scratch database and runs one complete synthetic case. Each step prints as it happens, followed by a readback of the native invoice state, the peer invoice, the write count, the standing grant count and the handoff. The last line is `Walkthrough complete.` The command is manual mode with fixture data: it opens no HTTP server, performs no login, makes no inference call and contacts no real ERP.
+
+**Stop.** The walkthrough and the explorer server are the only things that run, and neither keeps a background service. Press Ctrl+C to stop the explorer server. The walkthrough runs to completion on its own; Ctrl+C stops it and its cleanup stops the scratch database. No case survives exit because there is no persistent local database yet, so there is no stop step that could lose one.
+
+**Backup and restore.** A local encrypted backup and clean-restore rehearsal for one synthetic receiver stream is documented in [docs/local-p02-backup.md](docs/local-p02-backup.md) and run with `npm run test:p02:backup`. It uses disposable credentials and scratch clusters. It is not a hosted backup or a whole-lab restore.
+
+**Reset boundary.** The scratch PostgreSQL cluster is the only database these commands touch, and each command removes its own scratch cluster on exit. The hosted deployment uses its own separate ARES-only Railway project and database. Never run a delete, drop or reset command against a database you did not create for this lab.
+
+The shorter invoice-dispute command is in the [local manual quickstart](docs/local-manual.md). For repository tooling checks, see [CONTRIBUTING.md](CONTRIBUTING.md#repository-checks).
 
 ## A complete case
 
-No completed case is published yet. When one is ready, this section will show a sanitized investigation from evidence to human decision, including the downstream proof and any business impact. We will not use a mockup as a stand-in.
+One synthetic case is available in two forms: the terminal walkthrough above and the frozen explorer. Both use fixture data and fake money, and neither contacts Zoltra or a real ERP.
 
-## Evidence and coverage
+- **What was observed.** A billing clerk recorded a dispute on supplier invoice `PI-WIDE-0001`, with an approval on file that names a different payee from the current invoice record.
+- **Why it relates.** The billed amount and invoice number match the same invoice record under the same organization.
+- **What changed.** The operator opened a case from the evidence, recorded a finding citing that evidence, and requested a hold on the invoice. The request waited because no standing grant covered it. A lab owner approved it, and the bounded native hold ran and was read back from the invoice record.
+- **Downstream proof.** After review, the operator requested a release of the hold this system placed. That also waited. The lab owner approved it, and the release was confirmed from native readback: the invoice is no longer on hold, its outstanding amount is unchanged, and the peer invoice `PI-LEGIT-0001` is untouched. Two native writes ran and no standing grant was used.
+- **Business impact.** One invoice was paused before a payment run without moving money or changing any other invoice, then returned to its prior payable workflow state after review.
+- **Human decision.** A lab owner approved one narrow hold and later the release. The operator recorded a shift handoff to the owner, the owner acknowledged it, and the case stays open for a fresh supplier confirmation.
 
-ARES is planned to use MITRE ATT&CK Enterprise and the applicable parts of MITRE ATLAS to describe observed behavior. Each mapping should keep its catalog version and point back to evidence.
+The terminal run names the same facts in `npm run walkthrough`. The explorer shows them at `/explore`, `/showcase`, `#/evidence`, `#/finding`, `#/actions` and `#/handoff`. The version 1.0 request and response contract is printed as JSON Schema by `npm run --silent contract:schemas` and described in [docs/local-manual.md](docs/local-manual.md).
 
-A technique label is not proof of coverage. There are no measured coverage results today. When there are, planned and measured coverage will be listed separately, along with known blind spots.
+## Scope of evidence
+
+ARES pins a small local index of MITRE ATT&CK Enterprise v20.1 and MITRE ATLAS v2026.11 to describe observed behavior. Each mapping keeps its catalog version and points back to the observed evidence. The pinned sources, versions and notices are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+A technique label, a static simulation replay score or a fixture-only record is not proof of coverage. The hosted coverage view reports qualifying coverage only from resolved detections over normal persisted lab ingress observations linked to an investigation case; it currently shows 0 qualifying tactics and keeps declared gaps open. No leaderboard or comparison is claimed.
+
+Everything shown in this repository is synthetic. Local tests and walkthroughs use scratch PostgreSQL clusters, a loopback fake ERP and fixture identity data. The hosted deployment at `ares.zoltra.io` adds the dedicated ARES WorkOS AuthKit sign-in, a private hosted PostgreSQL database, the lab-only key service, a durable worker and a private lab defender that runs outside this repository. Hosted inference works only through that key service for the fixed model. Full V1-01 through V1-08 shift acceptance remains open: V1-01 through V1-06 are accepted in the live lab evidence, V1-07 qualifying coverage is 0 detected tactics (current lab sources emit only invoice-dispute observations; gaps stay open), and V1-08 is parked. A real ERP or mail server is not part of the hosted deployment. Hosted CI has not run.
+
+## Architecture and operating guides
+
+- [Local manual quickstart](docs/local-manual.md) and [local manual slice notes](docs/local-p10.md), with earlier slices in [local-p02.md](docs/local-p02.md), [local-p03.md](docs/local-p03.md), [local-p04.md](docs/local-p04.md), [local-p06.md](docs/local-p06.md), [local-p07.md](docs/local-p07.md), [local-p08.md](docs/local-p08.md), [local-p09.md](docs/local-p09.md) and [local-p11.md](docs/local-p11.md).
+- [Local P12 continuity harness](docs/local-p12.md): the invited-analyst journey and continuity under process restart, worker kill and PostgreSQL restore, run with `npm run test:p12`.
+- [Local console](apps/web/README.md) and [anonymous frozen explorer](apps/explorer/README.md).
+- [Local encrypted backup and restore rehearsal](docs/local-p02-backup.md).
+- Deployment files live under [deploy/](deploy/). The hosted P11 slice ([deploy/p11/](deploy/p11/)) is deployed as the separate ARES-only Railway project `ares-v1`; the earlier deployment sketches are not deployed.
+
+Alternate defenders connect through the public lab API; [CONTRIBUTING.md](CONTRIBUTING.md) lists what fits and how to hand over a safe defensive example.
 
 ## Boundaries
 

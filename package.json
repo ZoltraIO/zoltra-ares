@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24 <25" },
+  "engines": {
+    "node": ">=24 <25"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -12,9 +14,18 @@
     "test:p02:backup": "npm run build && node --test dist/tests/p02/backup.test.js",
     "test:p03": "npm run build && node --test dist/tests/p03/slice.test.js",
     "test:p04": "npm run build && node --test dist/tests/p04/journey.test.js dist/tests/p04/responsibility.test.js dist/tests/p04/delivery.test.js",
-    "test:p06": "npm run build && node --test dist/tests/p06/turn.test.js dist/tests/p06/links.test.js dist/tests/p06/job-chain.test.js dist/tests/p06/staff-question.test.js",
+    "test:p06": "npm run build && node --test dist/tests/p06/turn.test.js dist/tests/p06/links.test.js dist/tests/p06/job-chain.test.js dist/tests/p06/staff-question.test.js dist/tests/p06/inquiry.test.js dist/tests/p06/thirty-signal.test.js dist/tests/p06/batch.test.js",
+    "test:p07": "npm run build && node --test dist/tests/p07/catalog.test.js dist/tests/p07/coverage.test.js",
+    "test:p08": "npm run build && node --test dist/tests/p08/actions.test.js",
+    "test:p09": "npm run build && node --test dist/tests/p09/bridge.test.js",
+    "test:p10": "npm run build && node --test dist/tests/p10/intervene.test.js",
+    "test:p11": "npm run build && node --test dist/tests/p11/explorer.test.js dist/tests/p11/identity.test.js dist/tests/p11/hosted.test.js dist/tests/p11/hosted-worker.test.js dist/tests/p11/hosted-obligation.test.js dist/tests/p11/hosted-inquiry-coverage.test.js dist/tests/p11/key-service.test.js",
+    "test:p12": "npm run build && node --test dist/tests/p12/invitation.test.js dist/tests/p12/continuity.test.js",
     "tick:p04": "npm run --silent build && node dist/apps/p04/tick-to-queue.js",
     "demo:manual": "npm run build && node dist/apps/api/demo.js",
+    "walkthrough": "npm run build && node dist/apps/api/walkthrough.js",
+    "explorer:export": "npm run build && node dist/apps/explorer/export.js",
+    "hosted:serve": "npm run build && node dist/apps/api/hosted-serve.js",
     "contract:schemas": "npm run --silent build && node dist/packages/contracts/export.js"
   },
   "dependencies": {

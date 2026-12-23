@@ -1,0 +1,37 @@
+# Anonymous frozen explorer
+
+This is the separate, read-only example of one completed synthetic case. It serves a frozen export and nothing else: no live API, no account, no cookies, no writes and no model calls.
+
+| Path | What it serves |
+| --- | --- |
+| `GET /explore` | The explorer page. It also opens at `/`. |
+| `GET /showcase` | The same frozen case bundle as JSON. No live query, arbitrary ID, raw private evidence or model calls. |
+| `GET /styles.css`, `/app.js`, `/snapshot.js` | The page's own static files. |
+
+Only those paths exist. `GET /explore/` redirects to `/explore` with 308 and the same headers, with no cookie. Every other path returns 404, a malformed request target returns 400, and every method other than `GET` or `HEAD` returns 405, including on `/explore/`. The page loads only its own script and stylesheet files and sends no requests of its own. Its Content-Security-Policy defaults to same-origin, allowing only its own script and stylesheet, and blocks connections, forms, frames, images, fonts, media and workers. There is no form and no write control.
+
+## Frozen, redacted export
+
+`npm run explorer:export` runs one synthetic case through the real local API in manual mode, then writes `snapshot.json` and `snapshot.js` here. The exported bundle is built from an explicit allowlist of fields. Before writing, every live identifier (case, evidence, finding, action and handoff UUIDs, principals, lab, organization, source actor, approval record and billing references) is replaced with a stable explorer-only alias such as `operator-1`, `owner-1`, `ref-001` and `approval-record-1`. Free-text fields, including action request text, decision text, invoice names and bill numbers, supplier, and handoff notes, are passed through the same alias replacement. The exporter re-reads its own output and fails if a UUID, a live principal, a grant identifier, a `bpr-` reference, a `ticket-`/`approval-PI-` style live token, an email address, a URL or a hostname remains, using case-insensitive matching.
+
+The banner shows the export date in UTC. The bundle also carries the export timestamp and a `read_only` marker. Re-running the exporter updates the date, so commit the regenerated files when the case changes.
+
+## Run
+
+```sh
+npm run explorer:export
+npm run build
+node dist/apps/explorer/serve.js --port <free-loopback-port>
+```
+
+Open `http://127.0.0.1:<port>/explore`. The server binds `127.0.0.1` only, refuses reserved live-proof ports 3101 and 3102, and logs each request. Stop it with Ctrl+C. The files also work from any plain static file server that serves this directory, because the page reads `snapshot.js` with a script tag and nothing else.
+
+## Sections
+
+The rail routes are `#/explore`, `#/evidence`, `#/finding`, `#/actions` and `#/handoff`. `#/explore` opens with the approved frozen, redacted case, visibly dated, then observed behavior, why the record relates, what changed, business impact and the human decision. Actions shows each request waiting for a decision, the decision, the bounded native write and its readback, including the peer invoice check. Handoff shows the acknowledged shift handoff and final readback.
+
+All text is inserted as DOM text nodes, never as markup. Long identifiers wrap instead of hiding behind an ellipsis. No score appears anywhere.
+
+## Limits
+
+Synthetic fixture only. The same committed frozen snapshot and static files are served by the hosted ARES service at `https://ares.zoltra.io/explore` and `https://ares.zoltra.io/showcase`, with the same no-cookie, no-live-ID, method and Content-Security-Policy rules described above. No live lab, write route, account or model call is part of this explorer, and no released case is claimed.

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'none'">
+  <title>ARES hosted console</title>
+  <link rel="stylesheet" href="console.css">
+  <script src="console.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div id="signed-out" class="signed-out" hidden></div>
+  <div id="app" class="app" hidden>
+    <header class="top">
+      <a class="brand" href="#/shift" aria-label="ARES hosted console">
+        <span class="brand-mark" aria-hidden="true">A</span><span class="brand-rest">RES</span>
+        <span class="brand-sub">Hosted console</span>
+      </a>
+      <div class="top-right">
+        <button id="conversation-toggle" class="ghost" type="button" title="Open conversation overlay (Space + /)">Conversation</button>
+        <a class="ghost" href="/explore">Frozen explorer</a>
+        <a class="ghost" href="/showcase">Showcase</a>
+        <span id="who" class="who"></span>
+        <a id="sign-out" class="ghost" href="/auth/logout">Sign out</a>
+      </div>
+    </header>
+    <div class="shell">
+      <nav class="rail" aria-label="Main">
+        <a href="#/shift" data-nav="shift">Shift</a>
+        <a href="#/queue" data-nav="queue">Queue</a>
+        <a href="#/search" data-nav="search">Search</a>
+        <a href="#/coverage" data-nav="coverage">Coverage</a>
+        <a href="#/authority" data-nav="authority">Authority</a>
+        <a href="#/handoffs" data-nav="handoffs">Handoffs</a>
+        <a href="#/members" data-nav="members">Members</a>
+        <a href="#/profile" data-nav="profile">Profile</a>
+        <p id="rail-note" class="rail-note"></p>
+      </nav>
+      <main id="main" tabindex="-1" class="main">
+        <p id="notice" class="notice" role="status" hidden></p>
+        <div id="view" class="view"></div>
+      </main>
+    </div>
+  </div>
+  <noscript><p class="page">This console needs JavaScript to show the hosted shift.</p></noscript>
+</body>
+</html>

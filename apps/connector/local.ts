@@ -5,9 +5,14 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Value } from '@sinclair/typebox/value';
-import { ConnectorAck, ConnectorIdle, ConnectorUpload, isUtc } from '../../packages/contracts/v1.js';
-import { connectorSocketName, maxConnectorBytes, observationPath, privateConnectorDirectory, workClaimPath }
-  from './boundary.js';
+import { ConnectorAck, ConnectorUpload, isUtc } from '../../packages/contracts/v1.js';
+import {
+  ConnectorWorkResponse, WorkBeginInput, WorkBeginResponse, WorkReceiptAck, type ConnectorReceipt,
+} from '../../packages/contracts/connector-work.js';
+import {
+  connectorSocketName, maxConnectorBytes, observationPath, privateConnectorDirectory, workBeginPath,
+  workClaimPath, workReceiptPath,
+} from './boundary.js';
 
 const checkpointName = 'accepted.json';
 
@@ -61,9 +66,12 @@ export async function loopbackHttpsConnector(port: number, ca: Buffer, stateDire
 
 export function configuredHttpsConnector(origin: string, stateDirectory: string, token: string, ca?: Buffer) {
   const url = new URL(origin);
+  const railwayHost = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:up\.railway\.app|test)$/.test(url.hostname);
+  const hostedOrigin = url.hostname === 'ares.zoltra.io';
   if (origin !== url.origin || url.protocol !== 'https:' || url.port ||
-      !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:up\.railway\.app|test)$/.test(url.hostname) ||
-      (url.hostname.endsWith('.test') !== Boolean(ca?.length)))
+      !(railwayHost || hostedOrigin) ||
+      (railwayHost && url.hostname.endsWith('.test') !== Boolean(ca?.length)) ||
+      (hostedOrigin && Boolean(ca?.length)))
     throw new Error('Invalid R3 HTTPS origin');
   return connector(stateDirectory, token, {
     hostname: url.hostname, port: 443, ca, rejectUnauthorized: true,
@@ -73,9 +81,10 @@ export function configuredHttpsConnector(origin: string, stateDirectory: string,
 async function connector(stateDirectory: string, token: string, destination: RequestOptions,
   send: typeof httpsRequest) {
   await privateConnectorDirectory(stateDirectory);
-  function post(path: typeof observationPath | typeof workClaimPath, bytes: Buffer, signal?: AbortSignal) {
+  function call(method: 'POST' | 'PUT', path: string, body: unknown, signal?: AbortSignal) {
+    const bytes = Buffer.from(JSON.stringify(body));
     return new Promise<unknown>((resolve, reject) => {
-      const req = send({ ...destination, path, method: 'POST', agent: false, signal,
+      const req = send({ ...destination, path, method, agent: false, signal,
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
           'content-length': bytes.length } }, async (res) => {
         try {
@@ -111,7 +120,7 @@ async function connector(stateDirectory: string, token: string, destination: Req
         const previous = saved?.accepted_cursor ?? 0;
         if (upload.cursor !== previous && upload.cursor !== previous + 1)
           throw new Error('Connector checkpoint does not match source cursor');
-        const result = await post(observationPath, bytes, signal);
+        const result = await call('POST', observationPath, upload, signal);
         if (!Value.Check(ConnectorAck, result) || result.accepted_cursor !== upload.cursor)
           throw new Error('Invalid connector acknowledgment');
         const { ref: _ref, received_at, ...record } = result.observation;
@@ -125,8 +134,26 @@ async function connector(stateDirectory: string, token: string, destination: Req
       }
     },
     async poll(signal?: AbortSignal) {
-      const result = await post(workClaimPath, Buffer.from(JSON.stringify({ v: '1.0' })), signal);
-      if (!Value.Check(ConnectorIdle, result)) throw new Error('Unsupported connector work response');
+      const result = await call('POST', workClaimPath, { v: '1.0' }, signal);
+      if (!Value.Check(ConnectorWorkResponse, result)) throw new Error('Unsupported connector work response');
+      return result;
+    },
+    async begin(workId: string, attemptId: string, signal?: AbortSignal) {
+      if (!Value.Check(WorkBeginInput, { v: '1.0', attempt_id: attemptId }))
+        throw new Error('Invalid connector work begin');
+      const result = await call('POST', workBeginPath(workId), { v: '1.0', attempt_id: attemptId }, signal);
+      if (!Value.Check(WorkBeginResponse, result) || result.work_id !== workId || result.attempt_id !== attemptId)
+        throw new Error('Invalid connector work begin response');
+      return result;
+    },
+    async receipt(workId: string, receipt: ConnectorReceipt, signal?: AbortSignal) {
+      if (!Value.Check(WorkReceiptAck, {
+        v: '1.0', work_id: workId, attempt_id: receipt.attempt_id, completed: true, duplicate: false,
+      })) throw new Error('Invalid connector work identifier');
+      const result = await call('PUT', workReceiptPath(workId), receipt, signal);
+      if (!Value.Check(WorkReceiptAck, result) || result.work_id !== workId ||
+          result.attempt_id !== receipt.attempt_id || !result.completed)
+        throw new Error('Invalid connector receipt acknowledgment');
       return result;
     },
   };

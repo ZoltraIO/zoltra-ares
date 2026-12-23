@@ -1,0 +1,11 @@
+# Minimal local gateway for the P09 live proof: strips /api/ledger and proxies to the
+# pinned Formance Ledger v2 API. No audit publisher, no versions plugin, no external service.
+:80 {
+	handle_path /api/ledger* {
+		reverse_proxy ares-p09-formance-ledger:3068
+	}
+
+	handle /api/* {
+		respond "Bad Gateway" 502
+	}
+}

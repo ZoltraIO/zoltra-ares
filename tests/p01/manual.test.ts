@@ -26,7 +26,7 @@ test('P01 disposable PostgreSQL vertical', async (t) => disposableLab(async (sto
     await t.test('migration replay; immutable replay receipt and conflicting record refused', async () => {
       await migrate(pool);
       assert.deepEqual((await pool.query('SELECT version FROM schema_migrations ORDER BY version')).rows,
-        [{ version: 1 }, { version: 2 }]);
+        [{ version: 1 }, { version: 2 }, { version: 20 }, { version: 21 }, { version: 22 }, { version: 23 }]);
       assert.deepEqual(await store.ingest(connector, invoice('org-a', 18200)), a);
       await assert.rejects(store.ingest(connector, invoice('org-a', 18201)), { status: 409 });
       await assert.rejects(store.ingest(connector, invoice('org-c', 18200)), { status: 403 });
@@ -155,8 +155,11 @@ test('P01 disposable PostgreSQL vertical', async (t) => disposableLab(async (sto
       assert.ok(Value.Check(TurnDocument, result.body));
       assert.equal(result.body?.status, 'completed');
       if (result.body.status !== 'completed') assert.fail();
-      assert.deepEqual(result.body.outputs[0].evidence_refs, [a.ref]);
-      assert.deepEqual(result.body.outputs[0].subject, a.subject);
+      const output = result.body.outputs[0];
+      assert.equal(output?.type, 'finding');
+      if (!output || output.type !== 'finding') assert.fail();
+      assert.deepEqual(output.evidence_refs, [a.ref]);
+      assert.deepEqual(output.subject, a.subject);
       assert.deepEqual(neutral.handle('DELETE', lab, id), result);
       const next = { ...packet, turn_id: 'cancel-example' };
       assert.equal(neutral.handle('PUT', lab, next.turn_id, next).status, 202);

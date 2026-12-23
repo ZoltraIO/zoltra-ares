@@ -26,8 +26,8 @@ try {
     const { rows: [local] } = await pool.query<{ private_socket: boolean }>(
       "SELECT inet_server_addr() IS NULL AND current_setting('listen_addresses') = '' AS private_socket");
     if (input.role === 'receiver' && !local.private_socket) throw new ConfigError();
-    const { rows } = await pool.query('SELECT version FROM schema_migrations WHERE version IN (1,2)');
-    if (rows.length !== 2) throw new ConfigError();
+    const { rows } = await pool.query('SELECT version FROM schema_migrations WHERE version IN (1,2,20,21,22)');
+    if (rows.length !== 5) throw new ConfigError();
     if (!stop.signal.aborted) {
       const store = new Store(pool);
       const credentials = { token: input.token, scope };

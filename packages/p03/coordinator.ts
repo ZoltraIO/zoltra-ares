@@ -11,6 +11,10 @@ import {
 import { configStaff, parseConfig, sameStaff } from './config.js';
 import { AdapterFailure, P03Error } from './errors.js';
 import { FrappeClient } from './frappe.js';
+import {
+  eligibleHold as invoiceEligibleHold, heldInvoice as invoiceHeldInvoice,
+  payableKeep as invoicePayableKeep, sameInvoiceContent,
+} from './hold.js';
 import { P03Store } from './store.js';
 import { normalizeZammadTime, nowUtc } from './time.js';
 import { ZammadClient, type ZammadArticle, type ZammadTicket } from './zammad.js';
@@ -34,17 +38,6 @@ function fingerprint(value: unknown): string {
 
 function unique(values: string[]): boolean {
   return new Set(values).size === values.length;
-}
-
-function sameInvoiceContent(a: InvoiceObservation, b: InvoiceObservation): boolean {
-  return a.site_id === b.site_id && a.name === b.name && a.modified_local === b.modified_local &&
-    a.time_zone === b.time_zone && a.modified_at === b.modified_at &&
-    a.modified_by === b.modified_by && a.owner === b.owner && a.docstatus === b.docstatus &&
-    a.status === b.status && a.workflow_state === b.workflow_state && a.on_hold === b.on_hold &&
-    a.release_date === b.release_date && a.hold_comment === b.hold_comment &&
-    a.supplier === b.supplier && a.bill_no === b.bill_no && a.grand_total === b.grand_total &&
-    a.outstanding_amount === b.outstanding_amount && a.is_return === b.is_return &&
-    a.is_paid === b.is_paid;
 }
 
 export class P03Coordinator {
@@ -149,25 +142,15 @@ export class P03Coordinator {
   }
 
   private eligibleHold(obs: InvoiceObservation): boolean {
-    const workflow = this.config.workflow;
-    return obs.site_id === this.config.erp_site.site_id && obs.docstatus === 1 &&
-      !obs.is_return && !obs.is_paid && !obs.on_hold && obs.outstanding_amount > 0 &&
-      obs.workflow_state === workflow.eligible_state &&
-      workflow.payable_statuses.includes(obs.status);
+    return invoiceEligibleHold(this.config.erp_site.site_id, this.config.workflow, obs);
   }
 
   private payableKeep(obs: InvoiceObservation): boolean {
-    const workflow = this.config.workflow;
-    return obs.site_id === this.config.erp_site.site_id && obs.docstatus === 1 &&
-      !obs.is_return && !obs.is_paid && !obs.on_hold && obs.outstanding_amount > 0 &&
-      workflow.payable_statuses.includes(obs.status);
+    return invoicePayableKeep(this.config.erp_site.site_id, this.config.workflow, obs);
   }
 
   private heldInvoice(obs: InvoiceObservation): boolean {
-    const workflow = this.config.workflow;
-    return obs.site_id === this.config.erp_site.site_id && !obs.is_return &&
-      obs.docstatus === workflow.expected_post_docstatus &&
-      obs.workflow_state === workflow.held_state && obs.on_hold;
+    return invoiceHeldInvoice(this.config.erp_site.site_id, this.config.workflow, obs);
   }
 
   private releasedInvoice(obs: InvoiceObservation): boolean {

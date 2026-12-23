@@ -1,0 +1,2068 @@
+// Hosted ARES console and API (same-origin Fastify service).
+// Real WorkOS AuthKit identity, signed host-only session cookie, PostgreSQL
+// persistence, server-side role/membership checks and the frozen anonymous
+// explorer mounted at /explore and /showcase. No offline fixture is loaded here.
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type InjectOptions } from 'fastify';
+import { Type } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
+import type { Pool, PoolClient } from 'pg';
+import { ConnectorPoll, ConnectorUpload, Id, InvoiceDisputeRecord, isUtc } from '../../packages/contracts/v1.js';
+import type { InquiryTask } from '../../packages/contracts/p06.js';
+import { Inquiries, type InquiryChildAdapter } from '../../packages/p06/inquiries.js';
+import { LabFrameworkCoverage, LabFrameworkMappings } from '../../packages/p07/lab-coverage.js';
+import type { InvoiceObservation } from '../../packages/contracts/p03.js';
+import { ApprovalEvidence } from '../../packages/contracts/p08.js';
+import { ChatMessageView } from '../../packages/contracts/p10.js';
+import {
+  HoldReceipt, RecheckReceipt, ReplyReceipt, WorkBeginInput,
+} from '../../packages/contracts/connector-work.js';
+import { heldInvoice, payableKeep, sameInvoiceContent } from '../../packages/p03/hold.js';
+import { migrate, Rejection, Store, type ConnectorScope } from '../../packages/core/store.js';
+import { BoundedActions, type ConnectorDelivery, type ConnectorWorkInput } from '../../packages/p08/actions.js';
+import type { ApprovalSource } from '../../packages/p08/approval.js';
+import { ToolTurns } from '../../packages/p08/tool-turns.js';
+import { configStaff, parseConfig } from '../../packages/p03/config.js';
+import { migrateP03 } from '../../packages/p03/migrate.js';
+import { migrateP04 } from '../../packages/p04/migrate.js';
+import { migrateP06 } from '../../packages/p06/migrate.js';
+import { migrateP08 } from '../../packages/p08/migrate.js';
+import { migrateP09 } from '../../packages/p09/migrate.js';
+import { migrateP10 } from '../../packages/p10/migrate.js';
+import { DefenderBatches } from '../../packages/p06/batches.js';
+import { CaseLinks } from '../../packages/p06/links.js';
+import { DefenderTurns, type DefenderAdapter } from '../../packages/p06/turns.js';
+import { Intervene } from '../../packages/p10/intervene.js';
+import { EXPLORER_CSP } from '../explorer/serve.js';
+import { HttpDefenderAdapter } from './defender-http.js';
+import { manualApi } from './manual.js';
+import {
+  createIdentityRoute, type AuthKitProvider, type IdentityRecord, type SessionActor,
+  type VerifiedZoltraUser,
+} from './identity-route.js';
+
+export const HOSTED_LAB = 'copperline';
+export const HOSTED_CONNECTOR_ID = 'hosted-lab';
+export const HOSTED_CONTROLLED_CONNECTOR_ID = 'controlled-synthetic';
+// Explicit server-owned synthetic lab scope. Controlled ingest never mints a
+// connector scope from operator input; these pairs are seeded with the lab.
+export const HOSTED_CONTROLLED_SCOPES = [
+  { org_id: 'org-a', source: 'billing' },
+  { org_id: 'org-a', source: 'support' },
+  { org_id: 'org-a', source: 'erp' },
+  { org_id: 'org-b', source: 'billing' },
+  { org_id: 'org-b', source: 'support' },
+  { org_id: 'org-b', source: 'erp' },
+] as const;
+const ControlledObservationInput = Type.Object({
+  v: Type.Literal('1.0'),
+  basis: Type.Literal('controlled_synthetic'),
+  records: Type.Array(InvoiceDisputeRecord, { minItems: 1, maxItems: 60 }),
+}, { additionalProperties: false });
+
+// Read-only child adapter for hosted inquiries. With a configured defender the
+// child is deferred: each question becomes a durable defender message turn over
+// the case evidence packet (thread = inquiry id, message = question id), and
+// the worker records the validated read-only answer. Without a defender (and
+// for deterministic local tests) it reads the persisted observation bound to
+// the inquiry's case and summarizes only that record. It never writes, never
+// grants authority and never answers from any other case or source. Ambiguity
+// fails closed as a child error.
+function hostedInquiryChild(pool: Pool, labId: string, defenderTurns?: DefenderTurns): InquiryChildAdapter {
+  if (defenderTurns) {
+    return {
+      async run(): Promise<unknown> {
+        throw new Error('inquiry_child_deferred');
+      },
+      async submit(task: InquiryTask, context): Promise<void> {
+        await defenderTurns.createMessageTurn({
+          labId, caseId: task.case_id, threadId: task.inquiry_id,
+          analystId: context.analystId, messageId: task.question_id,
+          text: task.question, objectRef: null, evidenceRefs: task.case_refs,
+        });
+      },
+    };
+  }
+  return {
+    async run(task: InquiryTask): Promise<unknown> {
+      const { rows: [row] } = await pool.query<{
+        case_id: string; evidence_ref: string; org_id: string; source: string;
+        native_invoice_id: string; record: Record<string, unknown>;
+      }>(`
+        SELECT c.case_id::text AS case_id, c.evidence_ref::text AS evidence_ref,
+               c.org_id, c.source, c.native_invoice_id, o.record
+        FROM cases c
+        JOIN observations o ON o.lab_id=c.lab_id AND o.ref=c.evidence_ref
+        WHERE c.lab_id=$1 AND c.case_id::text=$2`, [labId, task.case_id]);
+      if (!row || row.case_id !== task.case_id) {
+        throw new Error('inquiry_case_missing');
+      }
+      if (!task.case_refs.includes(row.evidence_ref)) throw new Error('inquiry_case_missing');
+      const record = row.record as {
+        operation?: unknown; result?: unknown; actor?: unknown; actor_kind?: unknown;
+        occurred_at?: unknown; source_revision?: unknown; record_kind?: unknown;
+        facts?: Record<string, unknown>;
+      };
+      if (typeof record.operation !== 'string' || typeof record.result !== 'string' ||
+          typeof record.actor_kind !== 'string' || typeof record.occurred_at !== 'string') {
+        throw new Error('inquiry_case_record_invalid');
+      }
+      const facts = record.facts && typeof record.facts === 'object' && !Array.isArray(record.facts)
+        ? record.facts : {};
+      const factText = Object.entries(facts)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => `${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`)
+        .join('; ') || 'none';
+      const actor = typeof record.actor === 'string' ? record.actor : 'unknown';
+      const recordKind = typeof record.record_kind === 'string' ? record.record_kind : 'invoice_dispute';
+      const parts = [
+        `Read-only summary of the one persisted record bound to case evidence ${row.evidence_ref}.`,
+        `record_kind=${recordKind}; operation=${record.operation}; result=${record.result}.`,
+        `actor=${actor}; actor_kind=${record.actor_kind}; source_revision=${String(record.source_revision ?? 'unknown')}; occurred_at=${record.occurred_at}.`,
+        `subject=${row.org_id}/${row.source}/${row.native_invoice_id}.`,
+        `facts: ${factText}.`,
+        `Question ${task.question_id} is answered from this stored record only; no other source was read.`,
+      ];
+      let finding = parts.join(' ');
+      if ([...finding].length > 2000) finding = [...finding].slice(0, 2000).join('');
+      const uncertainty = 'Single persisted source record only; this read-only finding performs no external lookup, no independent verification beyond stored fields, and no write or authority action.';
+      return {
+        v: '1.0', lab_id: labId, inquiry_id: task.inquiry_id, question_id: task.question_id,
+        evidence_refs: [row.evidence_ref], finding, uncertainty,
+      };
+    },
+  };
+}
+export const HOSTED_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'none'";
+
+const ApprovalDecisionInput = Type.Object({
+  kind: Type.Literal('attest_source_readback'),
+  reason: Type.String({ minLength: 1, maxLength: 400, pattern: '\\S' }),
+  source_ref: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+}, { additionalProperties: false });
+
+const ApprovalDecision = Type.Object({
+  kind: Type.Literal('attest_source_readback'),
+  reason: Type.String({ minLength: 1, maxLength: 400, pattern: '\\S' }),
+  source_ref: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+  decided_by: Type.String({ minLength: 1, maxLength: 80 }),
+  decided_role: Type.Union([Type.Literal('operator'), Type.Literal('owner')]),
+  decided_at: Type.String({ minLength: 20, maxLength: 40 }),
+}, { additionalProperties: false });
+
+// Hosted approval evidence register. A record is only trusted when it is bound
+// to an explicit attested decision by a signed-in operator or owner; arbitrary
+// caller-provided evidence without that attribution is ignored.
+export class HostedApprovals implements ApprovalSource {
+  constructor(private readonly pool: Pool, private readonly labId: string) {}
+
+  async read(query: { org_id: string; invoice_name: string }): Promise<ApprovalEvidence | null> {
+    const { rows: [row] } = await this.pool.query<{ evidence: unknown; decision: unknown }>(`
+      SELECT a.evidence, a.decision FROM hosted_approvals a
+      JOIN memberships m ON m.lab_id=a.lab_id AND m.principal_id=a.recorded_by
+        AND m.revoked_at IS NULL AND m.role IN ('operator','owner')
+      WHERE a.lab_id=$1 AND a.org_id=$2 AND a.invoice_name=$3
+        AND a.decision IS NOT NULL
+        AND a.recorded_by = a.decision->>'decided_by'
+        AND (a.decision->>'decided_role') IN ('operator','owner')
+      ORDER BY a.recorded_at DESC, a.approval_ref DESC LIMIT 1`,
+    [this.labId, query.org_id, query.invoice_name]);
+    if (!row) return null;
+    if (!Value.Check(ApprovalEvidence, row.evidence) || !Value.Check(ApprovalDecision, row.decision)) return null;
+    return row.evidence;
+  }
+}
+
+function connectorWorkRow(work: ConnectorWorkInput): Record<string, unknown> {
+  switch (work.kind) {
+    case 'invoice.hold':
+      return {
+        v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, kind: 'invoice.hold',
+        action_id: work.action_id, case_id: work.case_id, org_id: work.org_id,
+        target_ref: work.target_ref, invoice_name: work.invoice_name,
+        expected_revision: work.expected_revision, peer_ref: work.peer_ref, peer_name: work.peer_name,
+        approval_ref: work.approval_ref, approval_revision: work.approval_revision,
+        request_id: work.request_id,
+      };
+    case 'invoice.recheck':
+      return {
+        v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, kind: 'invoice.recheck',
+        action_id: work.action_id, org_id: work.org_id, invoice_name: work.invoice_name,
+        peer_ref: work.peer_ref, peer_name: work.peer_name, expected_state: 'held',
+      };
+    case 'ticket.reply':
+      return {
+        v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, kind: 'ticket.reply',
+        action_id: work.action_id, case_id: work.case_id, org_id: work.org_id,
+        ticket_id: work.ticket_id, body: work.body,
+      };
+  }
+}
+
+// Shared hosted connector queue delivery for the web and worker processes.
+// BoundedActions queues typed work inside its own transaction; this inserts
+// the payload row without making any native call from the hosted process.
+export function hostedConnectorDelivery(labId: string): ConnectorDelivery {
+  return {
+    async enqueue(db: PoolClient, work: ConnectorWorkInput): Promise<void> {
+      const payload = connectorWorkRow(work);
+      await db.query(`
+        INSERT INTO hosted_connector_work(
+          work_id, lab_id, kind, action_id, case_id, attempt_id, status, payload)
+        VALUES ($1,$2,$3,$4,$5::uuid,$6,'queued',$7::jsonb)
+        ON CONFLICT (work_id) DO NOTHING`, [
+        work.work_id, labId, work.kind, work.action_id,
+        work.kind === 'invoice.recheck' ? null : work.case_id, work.attempt_id, JSON.stringify(payload),
+      ]);
+    },
+  };
+}
+
+// Scheduled next-transition check for confirmed holds: when the stored recheck
+// deadline is due, queue one independent billing-reader recheck for the lab
+// connector. The deterministic work id makes repeated claims safe; no new
+// native write is ever queued here. Shared by the hosted connector claim route
+// and the durable worker tick.
+export async function enqueueHostedDueRechecks(
+  pool: Pool, labId: string, nowMs: () => number = () => Date.now(),
+): Promise<number> {
+  const now = nowMs();
+  const { rows } = await pool.query<{
+    action_id: string; case_id: string; next_at: string | null;
+    target_ref: string | null; peer_ref: string | null;
+    target_name: string | null; capability: string | null;
+  }>(`
+    SELECT a.action_id, a.case_id::text AS case_id,
+           a.view->'recheck'->>'next_at' AS next_at,
+           a.view->'request'->>'target_ref' AS target_ref,
+           a.view->'request'->>'peer_ref' AS peer_ref,
+           a.view->'request'->'target_names'->>0 AS target_name,
+           a.view->'request'->>'capability' AS capability
+    FROM p08_actions a
+    WHERE a.lab_id=$1 AND a.capability='bill.hold' AND a.status='executed'`, [labId]);
+  let enqueued = 0;
+  for (const row of rows) {
+    if (!row.next_at || !isUtc(row.next_at) || Date.parse(row.next_at) > now) continue;
+    if (row.capability !== 'bill.hold' || !row.target_ref || !row.peer_ref || !row.target_name) continue;
+    const target = /^([a-z0-9][a-z0-9_-]{0,63}):ap:([A-Za-z0-9][A-Za-z0-9_.-]{0,139})$/.exec(row.target_ref);
+    const peer = /^([a-z0-9][a-z0-9_-]{0,63}):ap:([A-Za-z0-9][A-Za-z0-9_.-]{0,139})$/.exec(row.peer_ref);
+    if (!target || !peer || target[2] !== row.target_name) continue;
+    const { rows: [active] } = await pool.query(`
+      SELECT 1 FROM hosted_connector_work
+      WHERE lab_id=$1 AND action_id=$2 AND kind='invoice.recheck'
+        AND status IN ('queued','claimed','begun') LIMIT 1`, [labId, row.action_id]);
+    if (active) continue;
+    const workId = `work-recheck-${createHash('sha256')
+      .update(`${row.action_id}:${row.next_at}`).digest('hex').slice(0, 24)}`;
+    const attemptId = `att-${randomUUID()}`;
+    const payload = connectorWorkRow({
+      kind: 'invoice.recheck', work_id: workId, attempt_id: attemptId, lab_id: labId,
+      action_id: row.action_id, org_id: target[1]!, invoice_name: row.target_name,
+      peer_ref: row.peer_ref, peer_name: peer[2]!, expected_state: 'held',
+    });
+    const inserted = await pool.query(`
+      INSERT INTO hosted_connector_work(
+        work_id, lab_id, kind, action_id, case_id, attempt_id, status, payload)
+      VALUES ($1,$2,'invoice.recheck',$3,null,$4,'queued',$5::jsonb)
+      ON CONFLICT (work_id) DO NOTHING`, [
+      workId, labId, row.action_id, attemptId, JSON.stringify(payload),
+    ]);
+    if (inserted.rowCount) enqueued += 1;
+  }
+  return enqueued;
+}
+
+// WorkOS AuthKit logout ends the shared WorkOS session and returns the browser
+// to the ARES frozen explorer. The matching logout URI is registered on the
+// ARES AuthKit application; without it WorkOS falls back to its own default.
+export function workosLogoutTarget(publicOrigin: string, sessionId: string | null): string {
+  const returnTo = `${publicOrigin.replace(/\/+$/, '')}/explore`;
+  if (!sessionId) return returnTo;
+  const url = new URL('https://api.workos.com/user_management/sessions/logout');
+  url.searchParams.set('session_id', sessionId);
+  url.searchParams.set('return_to', returnTo);
+  return url.toString();
+}
+
+const REPO_ROOT = new URL('../../../', import.meta.url);
+const WEB_DIR = new URL('apps/web/', REPO_ROOT);
+const WEB_HOSTED_DIR = new URL('apps/web-hosted/', REPO_ROOT);
+const EXPLORER_DIR = new URL('apps/explorer/', REPO_ROOT);
+
+type ProfileRow = {
+  principal_id: string;
+  given_name: string | null;
+  family_name: string | null;
+  display_name: string | null;
+};
+
+type HostedRole = SessionActor['role'];
+
+export function defaultDisplayName(givenName: string | null | undefined, familyName: string | null | undefined, principalId: string): string {
+  const clean = (value: string | null | undefined) => {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!trimmed || /@/.test(trimmed) || /^user_/i.test(trimmed) || /^https?:\/\//i.test(trimmed)) return '';
+    return [...trimmed].slice(0, 60).join('');
+  };
+  const given = clean(givenName);
+  const family = clean(familyName);
+  if (given && family) return `${given} ${[...family][0]!.toUpperCase()}`;
+  if (given) return given;
+  if (family) return family;
+  const suffix = principalId.replace(/^analyst-/, '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase();
+  return suffix ? `Analyst ${suffix}` : 'Analyst';
+}
+
+function fallbackMemberLabel(principalId: string): string {
+  if (principalId === 'admin') return 'Lab owner';
+  if (principalId === 'analyst') return 'Analyst';
+  if (principalId === 'viewer') return 'Viewer';
+  return defaultDisplayName(null, null, principalId);
+}
+
+function profileLabel(principalId: string, row: ProfileRow | undefined): string {
+  if (!row) return fallbackMemberLabel(principalId);
+  if (row.display_name) return row.display_name;
+  return defaultDisplayName(row.given_name, row.family_name, principalId);
+}
+
+function namesFromUser(user: VerifiedZoltraUser): { given: string | null; family: string | null } {
+  const safe = (value: unknown) => {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!trimmed || /@/.test(trimmed) || /^user_/i.test(trimmed) || /^https?:\/\//i.test(trimmed)) return null;
+    return [...trimmed].slice(0, 120).join('');
+  };
+  const direct = { given: safe(user.givenName), family: safe(user.familyName) };
+  if (direct.given || direct.family) return direct;
+  if (typeof user.name === 'string' && user.name.trim()) {
+    const parts = user.name.trim().split(/\s+/);
+    if (parts.length === 1) return { given: safe(parts[0]), family: null };
+    return { given: safe(parts.slice(0, -1).join(' ')), family: safe(parts.at(-1)) };
+  }
+  return { given: null, family: null };
+}
+
+function parseCookies(header: string | undefined): Map<string, string> {
+  const cookies = new Map<string, string>();
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=');
+    if (index === -1) continue;
+    const name = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (name && !cookies.has(name)) cookies.set(name, value);
+  }
+  return cookies;
+}
+
+export async function ensureHostedSchema(pool: Pool): Promise<void> {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    await db.query('SELECT pg_advisory_xact_lock(7130042002)');
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS hosted_profiles (
+        lab_id text NOT NULL REFERENCES labs(id),
+        principal_id text NOT NULL,
+        given_name text,
+        family_name text,
+        display_name text,
+        updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        PRIMARY KEY (lab_id, principal_id),
+        FOREIGN KEY (lab_id, principal_id) REFERENCES memberships(lab_id, principal_id)
+      );
+      CREATE TABLE IF NOT EXISTS hosted_views (
+        lab_id text NOT NULL,
+        principal_id text NOT NULL,
+        view_id text NOT NULL,
+        name text NOT NULL,
+        filters jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        PRIMARY KEY (lab_id, principal_id, view_id),
+        FOREIGN KEY (lab_id, principal_id) REFERENCES memberships(lab_id, principal_id)
+      );
+      CREATE TABLE IF NOT EXISTS hosted_approvals (
+        lab_id text NOT NULL,
+        approval_ref text NOT NULL,
+        org_id text NOT NULL,
+        invoice_name text NOT NULL,
+        evidence jsonb NOT NULL,
+        decision jsonb,
+        recorded_by text NOT NULL,
+        recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        PRIMARY KEY (lab_id, approval_ref)
+      );
+      ALTER TABLE hosted_approvals ADD COLUMN IF NOT EXISTS decision jsonb;
+      CREATE INDEX IF NOT EXISTS hosted_approvals_target_idx
+        ON hosted_approvals (lab_id, org_id, invoice_name, recorded_at DESC);
+      CREATE TABLE IF NOT EXISTS hosted_connector_work (
+        work_id text PRIMARY KEY,
+        lab_id text NOT NULL,
+        kind text NOT NULL,
+        action_id text NOT NULL,
+        case_id uuid,
+        attempt_id text NOT NULL,
+        status text NOT NULL CHECK (status IN ('queued','claimed','begun','completed')),
+        payload jsonb NOT NULL,
+        receipt jsonb,
+        claimed_at timestamptz,
+        begun_at timestamptz,
+        completed_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      );
+      CREATE INDEX IF NOT EXISTS hosted_connector_work_lab_status_idx
+        ON hosted_connector_work (lab_id, status, created_at)`);
+    await db.query('COMMIT');
+  } catch (error) {
+    try { await db.query('ROLLBACK'); } catch { /* original error wins */ }
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
+export async function applyHostedMigrations(pool: Pool): Promise<number[]> {
+  await migrate(pool);
+  await migrateP03(pool);
+  await migrateP04(pool);
+  await migrateP06(pool);
+  await migrateP08(pool);
+  await migrateP09(pool);
+  await migrateP10(pool);
+  await ensureHostedSchema(pool);
+  const { rows } = await pool.query<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version');
+  return rows.map((row) => row.version);
+}
+
+function seedRecord(nativeId: string, invoiceId: string, amount: number, occurredAt: string, org: string) {
+  return {
+    v: '1.0' as const,
+    subject: { org_id: org, source: 'billing', native_invoice_id: invoiceId },
+    native_id: nativeId,
+    source_revision: 1,
+    occurred_at: occurredAt,
+    actor: 'billing-clerk',
+    actor_kind: 'human' as const,
+    operation: 'invoice.dispute.recorded',
+    result: 'recorded',
+    facts: { invoice_number: invoiceId, amount_minor: amount, currency: 'USD' },
+  };
+}
+
+export async function seedHostedLab(pool: Pool, labId: string): Promise<void> {
+  await pool.query('INSERT INTO labs (id) VALUES ($1) ON CONFLICT DO NOTHING', [labId]);
+  await pool.query(`
+    INSERT INTO memberships (lab_id, principal_id, role) VALUES
+      ($1,'admin','owner'), ($1,'analyst','operator'), ($1,'viewer','viewer')
+    ON CONFLICT (lab_id, principal_id) DO NOTHING`, [labId]);
+  await pool.query(`
+    INSERT INTO connector_scopes (lab_id, connector_id, org_id, source) VALUES
+      ($1,$2,'org-a','billing'), ($1,$2,'org-b','billing')
+    ON CONFLICT (lab_id, connector_id, org_id, source) DO NOTHING`,
+  [labId, HOSTED_CONNECTOR_ID]);
+  await pool.query(`
+    INSERT INTO connector_scopes (lab_id, connector_id, org_id, source)
+    SELECT $1, $2, org_id, source
+    FROM unnest($3::text[], $4::text[]) AS seeded(org_id, source)
+    ON CONFLICT (lab_id, connector_id, org_id, source) DO NOTHING`,
+  [labId, HOSTED_CONTROLLED_CONNECTOR_ID,
+    HOSTED_CONTROLLED_SCOPES.map((scope) => scope.org_id),
+    HOSTED_CONTROLLED_SCOPES.map((scope) => scope.source)]);
+  const store = new Store(pool);
+  const identity = { labId, connectorId: HOSTED_CONNECTOR_ID };
+  await store.ingest(identity, seedRecord('ticket-hosted-0001', 'PI-HOSTED-0001', 184500, '2026-12-22T08:15:00.000Z', 'org-a'));
+  await store.ingest(identity, seedRecord('ticket-hosted-0002', 'PI-HOSTED-0002', 92750, '2026-12-22T09:05:00.000Z', 'org-b'));
+}
+
+export type HostedAppOptions = {
+  pool: Pool;
+  provider: AuthKitProvider;
+  sessionSecret: string;
+  labId?: string;
+  redirectUri: string;
+  nowMs?: () => number;
+  providerLogoutUrl?: (sessionId: string | null) => string;
+  signOutReturnTo?: string;
+  seed?: boolean;
+  migrations?: boolean;
+  // Server-side deployment configuration only. The browser never receives the
+  // defender origin/token or the connector ingest token.
+  defender?: { origin: string; token: string; timeoutMs?: number; fetchImpl?: typeof fetch };
+  connectorToken?: string;
+  // Verified P03/P08 site configuration used for approval checks and
+  // connector-delivered hold effects. No native ERP/Zammad call is made from
+  // the hosted service; the Copperline connector executes typed work.
+  p03Config?: unknown;
+};
+
+type ObserveJoinRow = {
+  ref: string; record: Record<string, unknown>; received_at: Date;
+  org_id: string; source: string; native_invoice_id: string;
+};
+
+function observeRow(row: ObserveJoinRow) {
+  return {
+    ...row.record,
+    ref: row.ref,
+    org_id: row.org_id,
+    source: row.source,
+    native_invoice_id: row.native_invoice_id,
+    received_at: row.received_at.toISOString(),
+  };
+}
+
+function validViewFilters(value: unknown): value is Record<string, string | number | boolean | null | string[]> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > 12) return false;
+  for (const [key, item] of entries) {
+    if (!/^[a-z][a-z0-9_]{0,31}$/.test(key)) return false;
+    if (typeof item === 'string') {
+      if ([...item].length > 120) return false;
+    } else if (typeof item === 'number') {
+      if (!Number.isFinite(item)) return false;
+    } else if (typeof item === 'boolean' || item === null) {
+      // primitive filter values only
+    } else if (Array.isArray(item)) {
+      if (item.length > 20 || item.some((entry) => typeof entry !== 'string' || [...entry].length > 120)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validDisplayName(value: string): boolean {
+  if ([...value].length < 1 || [...value].length > 80) return false;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
+  if (/@/.test(value)) return false; // rejects email-like values and WorkOS user IDs containing no @ too below
+  if (/^user_/i.test(value)) return false;
+  if (/^https?:\/\//i.test(value) || /^www\./i.test(value)) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return false;
+  return true;
+}
+
+type ChangeCursor = { t: string; c: string; r: number };
+
+function encodeCursor(row: { recorded_at: Date; case_id: string; revision: number }): string {
+  return Buffer.from(JSON.stringify({ t: row.recorded_at.toISOString(), c: row.case_id, r: row.revision } satisfies ChangeCursor), 'utf8')
+    .toString('base64url');
+}
+
+function decodeCursor(value: unknown): ChangeCursor | null {
+  if (typeof value !== 'string' || !value || value.length > 400) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as Partial<ChangeCursor>;
+    if (typeof parsed.t !== 'string' || !Number.isFinite(Date.parse(parsed.t)) || typeof parsed.c !== 'string' ||
+        !Number.isInteger(parsed.r)) return null;
+    return parsed as ChangeCursor;
+  } catch { return null; }
+}
+
+export async function createHostedApp(options: HostedAppOptions) {
+  const labId = options.labId ?? HOSTED_LAB;
+  const nowMs = options.nowMs ?? (() => Date.now());
+  if (options.migrations !== false) await applyHostedMigrations(options.pool);
+  if (options.seed !== false) await seedHostedLab(options.pool, labId);
+  const store = new Store(options.pool);
+  const hostedNow = () => new Date(nowMs()).toISOString();
+  const intervene = new Intervene({ pool: options.pool, now: hostedNow });
+  const defenderAdapter: DefenderAdapter | undefined = options.defender
+    ? new HttpDefenderAdapter(options.defender) : undefined;
+  const defenderTurns = new DefenderTurns({
+    pool: options.pool, ...(defenderAdapter ? { adapter: defenderAdapter } : {}),
+    commanderId: 'lab-defender', contextId: 'copperline-lab',
+  });
+  const defenderBatches = new DefenderBatches({
+    pool: options.pool, turns: defenderTurns, labId,
+    commanderId: 'lab-defender', contextId: 'copperline-lab',
+  });
+  const caseLinks = new CaseLinks({ pool: options.pool });
+  const inquiries = new Inquiries({
+    pool: options.pool, aresLabId: labId,
+    child: hostedInquiryChild(options.pool, labId, options.defender ? defenderTurns : undefined),
+    now: hostedNow,
+  });
+  const frameworkMappings = new LabFrameworkMappings({ pool: options.pool, labId });
+  const frameworkCoverage = new LabFrameworkCoverage({ pool: options.pool, labId });
+  const connectorScope: ConnectorScope = Object.freeze({
+    labId, connectorId: HOSTED_CONNECTOR_ID, orgId: 'org-a', source: 'billing',
+  });
+  const hostedApprovals = new HostedApprovals(options.pool, labId);
+  const p03Config = options.p03Config ? parseConfig(options.p03Config) : undefined;
+  let boundedActions: BoundedActions | undefined;
+  if (options.p03Config) {
+    boundedActions = new BoundedActions({
+      pool: options.pool, config: options.p03Config, now: hostedNow,
+      // Connector mode never calls native ERP or Zammad from the hosted process.
+      credentials: { zammadToken: () => undefined, erpToken: () => undefined },
+      approvals: hostedApprovals,
+      connector: hostedConnectorDelivery(labId),
+    });
+  }
+  const toolTurns = boundedActions ? new ToolTurns({
+    pool: options.pool, actions: boundedActions, now: hostedNow,
+    ...(defenderAdapter ? { adapter: defenderAdapter } : {}),
+  }) : undefined;
+
+  // Derive confirmation for a connector-delivered hold from the validated
+  // action readback result: the target outcome, attribution, unchanged
+  // outstanding amount, hold predicate and payable peer readback. Raw on_hold
+  // booleans or a receipt alone never establish confirmation.
+  function actionReadbackConfirmed(actionStatus: string, view: Record<string, unknown>): boolean {
+    if (!p03Config || actionStatus !== 'executed') return false;
+    const workflow = p03Config.workflow;
+    const siteId = p03Config.erp_site.site_id;
+    const financeId = configStaff(p03Config, 'finance').erp_account?.erp_user_id;
+    const v = view as {
+      recheck?: { last_result?: string } | null;
+      request?: { target_names?: string[]; peer_ref?: string };
+      targets?: Array<{ invoice_name?: string; outcome?: string; after?: InvoiceObservation | null }>;
+      protection?: {
+        targets?: Array<{
+          invoice_name?: string; held?: boolean; outstanding_unchanged?: boolean;
+          attributed_to_actor?: boolean; readback?: InvoiceObservation;
+        }>;
+        peer_readback?: InvoiceObservation | null;
+        peer_unpaid_payable?: boolean;
+      } | null;
+    };
+    if (v.recheck?.last_result !== 'held') return false;
+    const request = v.request;
+    if (!request || !Array.isArray(request.target_names) || request.target_names.length !== 1) return false;
+    const targetName = request.target_names[0]!;
+    const peerName = typeof request.peer_ref === 'string' && request.peer_ref.includes(':ap:')
+      ? request.peer_ref.slice(request.peer_ref.indexOf(':ap:') + 4) : null;
+    if (!peerName) return false;
+    const target = (v.targets ?? []).find((item) => item.invoice_name === targetName);
+    const protection = v.protection;
+    const protTarget = (protection?.targets ?? []).find((item) => item.invoice_name === targetName);
+    if (!target || (target.outcome !== 'held' && target.outcome !== 'held_from_readback') || !target.after) return false;
+    if (!protTarget || protTarget.held !== true || protTarget.attributed_to_actor !== true ||
+        protTarget.outstanding_unchanged !== true || !protTarget.readback) return false;
+    if (protTarget.readback.modified_by !== financeId) return false;
+    if (!heldInvoice(siteId, workflow, protTarget.readback)) return false;
+    if (!sameInvoiceContent(protTarget.readback, target.after)) return false;
+    if (protection?.peer_unpaid_payable !== true || !protection.peer_readback) return false;
+    if (protection.peer_readback.name !== peerName) return false;
+    if (!payableKeep(siteId, workflow, protection.peer_readback)) return false;
+    return true;
+  }
+
+  function independentRecheckConfirmed(
+    actionStatus: string, view: Record<string, unknown>,
+    work: { work_id?: string; attempt_id?: string; status?: string } | null,
+    receipt: RecheckReceipt | null,
+  ): boolean {
+    if (!p03Config || !receipt || !work) return false;
+    const workflow = p03Config.workflow;
+    const siteId = p03Config.erp_site.site_id;
+    const billingId = configStaff(p03Config, 'billing').erp_account?.erp_user_id;
+    if (!actionReadbackConfirmed(actionStatus, view)) return false;
+    if (work.status !== 'completed') return false;
+    if (receipt.work_id !== work.work_id || receipt.attempt_id !== work.attempt_id) return false;
+    if (receipt.outcome !== 'checked' || receipt.reader_user_id !== billingId) return false;
+    if (!receipt.invoice || !receipt.peer) return false;
+    const v = view as {
+      request?: { target_names?: string[]; peer_ref?: string };
+      targets?: Array<{ invoice_name?: string; after?: InvoiceObservation | null }>;
+      protection?: {
+        targets?: Array<{ invoice_name?: string; readback?: InvoiceObservation }>;
+        peer_readback?: InvoiceObservation | null;
+      } | null;
+    };
+    const targetName = v.request?.target_names?.[0];
+    const peerName = typeof v.request?.peer_ref === 'string' && v.request.peer_ref.includes(':ap:')
+      ? v.request.peer_ref.slice(v.request.peer_ref.indexOf(':ap:') + 4) : null;
+    if (!targetName || !peerName) return false;
+    if (receipt.invoice.name !== targetName || receipt.peer.name !== peerName) return false;
+    if (!heldInvoice(siteId, workflow, receipt.invoice)) return false;
+    if (!payableKeep(siteId, workflow, receipt.peer)) return false;
+    const target = (v.targets ?? []).find((item) => item.invoice_name === targetName);
+    const protTarget = (v.protection?.targets ?? []).find((item) => item.invoice_name === targetName);
+    if (!target?.after || !protTarget?.readback) return false;
+    if (!sameInvoiceContent(protTarget.readback, receipt.invoice)) return false;
+    if (!sameInvoiceContent(target.after, receipt.invoice)) return false;
+    const peerReadback = v.protection?.peer_readback;
+    if (!peerReadback || !sameInvoiceContent(peerReadback, receipt.peer)) return false;
+    return true;
+  }
+
+  async function enqueueDueRechecks(): Promise<void> {
+    if (!p03Config || !boundedActions) return;
+    await enqueueHostedDueRechecks(options.pool, labId, nowMs);
+  }
+
+  async function caseTicketId(lab: string, caseId: string): Promise<number | null> {
+    const { rows: [row] } = await options.pool.query<{ native_id: string }>(`
+      SELECT o.native_id FROM cases c
+      JOIN observations o ON o.lab_id=c.lab_id AND o.ref=c.evidence_ref
+      WHERE c.lab_id=$1 AND c.case_id=$2::uuid`, [lab, caseId]);
+    const match = row ? /^ticket-(\d+)$/.exec(row.native_id) : null;
+    return match ? Number(match[1]) : null;
+  }
+
+  async function caseOrgId(lab: string, caseId: string): Promise<string | null> {
+    const { rows: [row] } = await options.pool.query<{ org_id: string }>(
+      'SELECT org_id FROM cases WHERE lab_id=$1 AND case_id=$2::uuid', [lab, caseId]);
+    return row?.org_id ?? null;
+  }
+
+  async function upsertIdentityProfile(user: VerifiedZoltraUser, identity: IdentityRecord): Promise<void> {
+    const { given, family } = namesFromUser(user);
+    await options.pool.query(`
+      INSERT INTO hosted_profiles (lab_id, principal_id, given_name, family_name)
+      VALUES ($1,$2,$3,$4)
+      ON CONFLICT (lab_id, principal_id) DO UPDATE SET
+        given_name = COALESCE(EXCLUDED.given_name, hosted_profiles.given_name),
+        family_name = COALESCE(EXCLUDED.family_name, hosted_profiles.family_name),
+        updated_at = clock_timestamp()`,
+    [identity.labId, identity.principalId, given, family]);
+  }
+
+  const identity = createIdentityRoute({
+    pool: options.pool, provider: options.provider, labId,
+    redirectUri: options.redirectUri, nowMs,
+    sessionSecret: options.sessionSecret,
+    ...(options.providerLogoutUrl ? { providerLogoutUrl: options.providerLogoutUrl } : {}),
+    ...(options.signOutReturnTo ? { signOutReturnTo: options.signOutReturnTo } : {}),
+    onIdentityResolved: upsertIdentityProfile,
+  });
+
+  const app = Fastify({ ajv: { customOptions: { removeAdditional: false, coerceTypes: false } } });
+  const actorApis = new Map<string, ReturnType<typeof manualApi>>();
+
+  function actorApi(actor: SessionActor) {
+    const key = `${actor.labId}:${actor.principalId}`;
+    let api = actorApis.get(key);
+    if (!api) {
+      // Wired: defender turns/batches (real configured defender origin or honest
+      // manual status), cross-case links, P10 intervene/findings/handoffs,
+      // P11 inquiries (deterministic read-only case-record child or deferred
+      // defender message turns), bounded actions plus named defender tool turns
+      // when P03/P08 config is present, and live framework mappings/coverage
+      // over normal persisted lab ingress observations.
+      // Left unavailable (503) until composed business systems exist in the lab:
+      // job chains, staff questions, payment bridge.
+      api = manualApi(
+        store, { labId: actor.labId, principalId: actor.principalId },
+        defenderTurns, caseLinks, undefined, undefined, boundedActions, toolTurns, undefined,
+        frameworkMappings, frameworkCoverage,
+        intervene, inquiries, defenderBatches,
+      );
+      actorApis.set(key, api);
+    }
+    return api;
+  }
+
+  async function activeActor(req: FastifyRequest): Promise<SessionActor | null> {
+    return identity.resolveActor(req.headers.cookie);
+  }
+
+  async function requireActor(req: FastifyRequest, reply: FastifyReply): Promise<SessionActor | null> {
+    const actor = await activeActor(req);
+    if (!actor) {
+      reply.code(401).header('Cache-Control', 'no-store').send({ error: 'no_session' });
+      return null;
+    }
+    return actor;
+  }
+
+  async function profileRow(lab: string, principalId: string): Promise<ProfileRow | undefined> {
+    const { rows: [row] } = await options.pool.query<ProfileRow>(`
+      SELECT principal_id, given_name, family_name, display_name
+      FROM hosted_profiles WHERE lab_id=$1 AND principal_id=$2`, [lab, principalId]);
+    return row;
+  }
+
+  async function labelsFor(lab: string, principalIds: string[]): Promise<Record<string, string>> {
+    const unique = [...new Set(principalIds.filter((id) => typeof id === 'string' && id))];
+    const labels: Record<string, string> = {};
+    if (!unique.length) return labels;
+    const { rows } = await options.pool.query<ProfileRow>(`
+      SELECT m.principal_id, p.given_name, p.family_name, p.display_name
+      FROM memberships m
+      LEFT JOIN hosted_profiles p ON p.lab_id=m.lab_id AND p.principal_id=m.principal_id
+      WHERE m.lab_id=$1 AND m.principal_id = ANY($2::text[])`, [lab, unique]);
+    const byId = new Map(rows.map((row) => [row.principal_id, row]));
+    for (const id of unique) labels[id] = profileLabel(id, byId.get(id));
+    return labels;
+  }
+
+  function profileView(actor: SessionActor, row: ProfileRow | undefined) {
+    const role = actor.role;
+    return {
+      v: '1.0' as const,
+      lab_id: actor.labId,
+      principal_id: actor.principalId,
+      role,
+      defender_mode: 'manual' as const,
+      display_name: profileLabel(actor.principalId, row),
+      display_name_override: row?.display_name ?? null,
+      can_manage_membership: role === 'owner',
+      can_write: role !== 'viewer',
+    };
+  }
+
+  async function proxyTo(target: ReturnType<typeof manualApi>, req: FastifyRequest, reply: FastifyReply) {
+    const headers: Record<string, string> = {};
+    if (req.headers['content-type']) headers['content-type'] = String(req.headers['content-type']);
+    const payload = req.body === undefined || req.body === null ? undefined
+      : typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+    const response = await target.inject({
+      method: req.method as InjectOptions['method'],
+      url: req.url,
+      headers,
+      payload,
+    });
+    reply.code(response.statusCode).header('Cache-Control', 'no-store');
+    for (const [key, value] of Object.entries(response.headers)) {
+      if (key.toLowerCase() === 'set-cookie' || value === undefined) continue;
+      reply.header(key, value as string | string[]);
+    }
+    return reply.send(response.rawPayload);
+  }
+
+  async function proxyIdentity(req: FastifyRequest, reply: FastifyReply) {
+    const headers: Record<string, string> = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value === undefined || key === 'host' || key === 'content-length') continue;
+      headers[key] = Array.isArray(value) ? value.join(', ') : String(value);
+    }
+    const payload = req.body === undefined || req.body === null ? undefined
+      : typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+    const response = await identity.inject({
+      method: req.method as InjectOptions['method'],
+      url: req.url,
+      headers,
+      payload,
+    });
+    reply.code(response.statusCode).header('Cache-Control', 'no-store');
+    for (const [key, value] of Object.entries(response.headers)) {
+      if (value === undefined) continue;
+      if (key.toLowerCase() === 'set-cookie') {
+        const cookies = Array.isArray(value) ? value : [value];
+        reply.header('set-cookie', cookies.map(String));
+      } else {
+        reply.header(key, value as string | string[]);
+      }
+    }
+    return reply.send(response.rawPayload);
+  }
+
+  // ---------- Identity routes ----------
+  app.all('/auth/*', async (req, reply) => proxyIdentity(req, reply));
+  app.all('/api/v1/session', async (req, reply) => proxyIdentity(req, reply));
+
+  // ---------- Hosted profile ----------
+  app.get('/api/v1/me', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const row = await profileRow(actor.labId, actor.principalId);
+    return reply.header('Cache-Control', 'no-store').send(profileView(actor, row));
+  });
+
+  app.patch('/api/v1/me', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (actor.role === 'viewer') return reply.code(403).send({ error: 'membership_required' });
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return reply.code(422).send({ error: 'invalid_profile_update' });
+    }
+    const keys = Object.keys(body as Record<string, unknown>);
+    if (keys.length !== 1 || keys[0] !== 'display_name') {
+      return reply.code(422).send({ error: 'invalid_profile_update' });
+    }
+    const value = (body as Record<string, unknown>).display_name;
+    if (value === null) {
+      await options.pool.query(`
+        INSERT INTO hosted_profiles (lab_id, principal_id, display_name)
+        VALUES ($1,$2,NULL)
+        ON CONFLICT (lab_id, principal_id) DO UPDATE SET display_name=NULL, updated_at=clock_timestamp()`,
+      [actor.labId, actor.principalId]);
+      const row = await profileRow(actor.labId, actor.principalId);
+      return reply.code(200).send(profileView(actor, row));
+    }
+    if (typeof value !== 'string') return reply.code(422).send({ error: 'invalid_display_name' });
+    const trimmed = value.trim();
+    if (!validDisplayName(trimmed)) return reply.code(422).send({ error: 'invalid_display_name' });
+    const { rows: [binding] } = await options.pool.query<{ email: string }>(
+      'SELECT email FROM identity_bindings WHERE lab_id=$1 AND principal_id=$2',
+      [actor.labId, actor.principalId]);
+    if (binding && binding.email.trim().toLowerCase() === trimmed.toLowerCase()) {
+      return reply.code(422).send({ error: 'invalid_display_name' });
+    }
+    await options.pool.query(`
+      INSERT INTO hosted_profiles (lab_id, principal_id, display_name)
+      VALUES ($1,$2,$3)
+      ON CONFLICT (lab_id, principal_id) DO UPDATE SET display_name=EXCLUDED.display_name, updated_at=clock_timestamp()`,
+    [actor.labId, actor.principalId, trimmed]);
+    const row = await profileRow(actor.labId, actor.principalId);
+    return reply.code(200).send(profileView(actor, row));
+  });
+
+  // ---------- Defender chat replies (durable message turn) ----------
+  // The analyst message is stored once in the private thread, then queued as a
+  // durable defender message turn scoped to that case's evidence. The worker
+  // advances it and writes the defender reply into the same thread; this route
+  // returns the analyst message immediately and grants no approval or write.
+  app.post('/api/v1/conversations/messages', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (actor.role === 'viewer') return reply.code(403).send({ error: 'membership_required' });
+    const target = actorApi(actor);
+    const headers: Record<string, string> = {};
+    if (req.headers['content-type']) headers['content-type'] = String(req.headers['content-type']);
+    const payload = req.body === undefined || req.body === null ? undefined
+      : typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+    const response = await target.inject({
+      method: 'POST', url: '/api/v1/conversations/messages', headers, payload,
+    });
+    if (response.statusCode !== 200) {
+      reply.code(response.statusCode);
+      for (const [key, value] of Object.entries(response.headers)) {
+        if (key.toLowerCase() === 'set-cookie' || value === undefined) continue;
+        reply.header(key, value as string | string[]);
+      }
+      return reply.send(response.rawPayload);
+    }
+    const message = response.json<unknown>();
+    if (!Value.Check(ChatMessageView, message)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    try {
+      const { rows: [caseRow] } = await options.pool.query<{ evidence_ref: string }>(
+        'SELECT evidence_ref::text AS evidence_ref FROM cases WHERE lab_id=$1 AND case_id::text=$2',
+        [actor.labId, message.case_id]);
+      const refs = caseRow ? [caseRow.evidence_ref] : [];
+      if (caseRow && message.object_ref && message.object_ref !== caseRow.evidence_ref) {
+        const { rows: [objectRow] } = await options.pool.query(`
+          SELECT 1 FROM observations o
+          JOIN cases c ON c.lab_id=o.lab_id AND c.case_id::text=$2
+          WHERE o.lab_id=$1 AND o.ref::text=$3
+            AND o.org_id=c.org_id AND o.source=c.source AND o.native_invoice_id=c.native_invoice_id`,
+        [actor.labId, message.case_id, message.object_ref]);
+        if (objectRow) refs.push(message.object_ref);
+      }
+      if (refs.length) {
+        await defenderTurns.createMessageTurn({
+          labId: actor.labId, caseId: message.case_id, threadId: message.thread_case_id,
+          analystId: actor.principalId, messageId: message.message_id, text: message.body,
+          objectRef: message.object_ref, evidenceRefs: refs,
+        });
+      }
+    } catch (error) {
+      return rejectionReply(reply, error);
+    }
+    return reply.send(message);
+  });
+
+  // ---------- Scoped lab connector protocol (P02) ----------
+  // The Copperline-side connector authenticates with its own scoped bearer
+  // token; no session cookie is accepted here and the token never reaches the
+  // browser. Uploads reuse the observation cursor/duplicate contract. Work
+  // items are typed reads, one authorized effect or a customer reply; begin
+  // rechecks authority immediately before the connector mutates anything.
+  function connectorAuthorized(req: FastifyRequest, reply: FastifyReply): boolean {
+    const match = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/i.exec(req.headers.authorization ?? '');
+    if (!match) {
+      reply.header('www-authenticate', 'Bearer').code(401)
+        .header('Cache-Control', 'no-store').send({ error: 'connector_auth' });
+      return false;
+    }
+    if (!options.connectorToken) {
+      reply.code(503).header('Cache-Control', 'no-store').send({ error: 'connector_unavailable' });
+      return false;
+    }
+    const expected = Buffer.from(options.connectorToken, 'utf8');
+    const given = Buffer.from(match[1] ?? '', 'utf8');
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+      reply.header('www-authenticate', 'Bearer').code(401)
+        .header('Cache-Control', 'no-store').send({ error: 'connector_auth' });
+      return false;
+    }
+    return true;
+  }
+
+  function rejectionReply(reply: FastifyReply, error: unknown) {
+    if (error instanceof Rejection) {
+      return reply.code(error.status).header('Cache-Control', 'no-store').send({ error: error.code });
+    }
+    throw error;
+  }
+
+  type WorkRow = {
+    work_id: string; kind: string; action_id: string; attempt_id: string; status: string;
+    payload: Record<string, unknown>; receipt: Record<string, unknown> | null; case_id: string | null;
+  };
+
+  app.post('/api/v1/lab/observations', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!connectorAuthorized(req, reply)) return;
+    if (!Value.Check(ConnectorUpload, req.body)) {
+      return reply.code(422).send({ error: 'invalid_connector_upload' });
+    }
+    try {
+      return await store.acceptObservation(connectorScope, req.body);
+    } catch (error) {
+      return rejectionReply(reply, error);
+    }
+  });
+
+  app.post('/api/v1/lab/work/claim', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!connectorAuthorized(req, reply)) return;
+    if (!Value.Check(ConnectorPoll, req.body)) return reply.code(422).send({ error: 'invalid_connector_poll' });
+    try {
+      await store.checkConnector(connectorScope);
+      await enqueueDueRechecks();
+      const db = await options.pool.connect();
+      try {
+        await db.query('BEGIN');
+        // Re-deliver the one in-flight item so a lost claim reply stays safe.
+        const { rows: [inflight] } = await db.query<WorkRow>(`
+          SELECT work_id, kind, action_id, attempt_id, status, payload, receipt, case_id::text AS case_id
+          FROM hosted_connector_work
+          WHERE lab_id=$1 AND status IN ('claimed','begun')
+          ORDER BY updated_at, work_id LIMIT 1 FOR UPDATE`, [labId]);
+        if (inflight) {
+          await db.query('COMMIT');
+          return { v: '1.0', work: inflight.payload };
+        }
+        const { rows: [next] } = await db.query<WorkRow>(`
+          SELECT work_id, kind, action_id, attempt_id, status, payload, receipt, case_id::text AS case_id
+          FROM hosted_connector_work
+          WHERE lab_id=$1 AND status='queued'
+          ORDER BY created_at, work_id LIMIT 1 FOR UPDATE SKIP LOCKED`, [labId]);
+        if (!next) {
+          await db.query('COMMIT');
+          return { v: '1.0', work: null };
+        }
+        await db.query(`UPDATE hosted_connector_work SET status='claimed', claimed_at=clock_timestamp(),
+          updated_at=clock_timestamp() WHERE work_id=$1`, [next.work_id]);
+        await db.query('COMMIT');
+        return { v: '1.0', work: next.payload };
+      } catch (error) {
+        try { await db.query('ROLLBACK'); } catch { /* original error wins */ }
+        throw error;
+      } finally { db.release(); }
+    } catch (error) {
+      return rejectionReply(reply, error);
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/v1/lab/work/:id/begin', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!connectorAuthorized(req, reply)) return;
+    if (!Value.Check(WorkBeginInput, req.body)) return reply.code(422).send({ error: 'invalid_work_begin' });
+    try {
+      await store.checkConnector(connectorScope);
+      const { rows: [work] } = await options.pool.query<WorkRow>(`
+        SELECT work_id, kind, action_id, attempt_id, status, payload, receipt, case_id::text AS case_id
+        FROM hosted_connector_work WHERE lab_id=$1 AND work_id=$2`, [labId, req.params.id]);
+      if (!work) return reply.code(404).send({ error: 'work_not_found' });
+      if (work.attempt_id !== req.body.attempt_id) return reply.code(409).send({ error: 'work_attempt_mismatch' });
+      const checkedAt = new Date(nowMs()).toISOString();
+      if (work.status === 'completed') {
+        return { v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, authorized: false,
+          checked_at: checkedAt, reason: 'work_already_completed' };
+      }
+      let authorized = work.status === 'claimed' || work.status === 'begun';
+      let reason: string | null = authorized ? null : 'work_not_claimed';
+      if (authorized && work.kind === 'invoice.hold') {
+        const payload = work.payload as {
+          approval_ref?: string; approval_revision?: string; org_id?: string; invoice_name?: string;
+        };
+        const { rows: [action] } = await options.pool.query<{ status: string; view: { reason: string | null } }>(
+          'SELECT status, view FROM p08_actions WHERE lab_id=$1 AND action_id=$2', [labId, work.action_id]);
+        const approval = payload.org_id && payload.invoice_name
+          ? await hostedApprovals.read({ org_id: payload.org_id, invoice_name: payload.invoice_name }) : null;
+        const approvalOk = approval !== null && approval.source_health === 'healthy' &&
+          !approval.protected_label && !approval.owner_ambiguous &&
+          approval.approval_ref === payload.approval_ref &&
+          approval.invoice_revision === payload.approval_revision;
+        if (!action || action.status !== 'dispatching' || action.view.reason !== 'effect_queued' || !approvalOk) {
+          authorized = false;
+          reason = 'authority_changed';
+        }
+      } else if (authorized && work.kind === 'invoice.recheck') {
+        const { rows: [action] } = await options.pool.query<{ status: string }>(
+          'SELECT status FROM p08_actions WHERE lab_id=$1 AND action_id=$2', [labId, work.action_id]);
+        if (!action || action.status !== 'executed') {
+          authorized = false;
+          reason = 'authority_changed';
+        }
+      } else if (authorized && work.kind === 'ticket.reply') {
+        // A customer reply that promises payment protection is authorized only
+        // after the action readback and the distinct billing-reader recheck
+        // both confirm the hold and the unaffected peer, and only for the exact
+        // ticket tied to this case and organization.
+        const { rows: [action] } = await options.pool.query<{ status: string; view: Record<string, unknown> }>(
+          'SELECT status, view FROM p08_actions WHERE lab_id=$1 AND action_id=$2', [labId, work.action_id]);
+        const { rows: [recheckWork] } = await options.pool.query<{
+          work_id: string; attempt_id: string; status: string; receipt: unknown;
+        }>(`SELECT work_id, attempt_id, status, receipt FROM hosted_connector_work
+            WHERE lab_id=$1 AND action_id=$2 AND kind='invoice.recheck'
+            ORDER BY created_at DESC, work_id DESC LIMIT 1`, [labId, work.action_id]);
+        const recheckReceipt = recheckWork?.receipt && Value.Check(RecheckReceipt, recheckWork.receipt)
+          ? recheckWork.receipt as RecheckReceipt : null;
+        const confirmed = action !== undefined &&
+          independentRecheckConfirmed(action.status, action.view, recheckWork ?? null, recheckReceipt);
+        const payload = work.payload as { ticket_id?: unknown; case_id?: unknown; org_id?: unknown };
+        const ticketId = work.case_id ? await caseTicketId(labId, work.case_id) : null;
+        const orgId = work.case_id ? await caseOrgId(labId, work.case_id) : null;
+        const ticketMatches = ticketId !== null && payload.ticket_id === ticketId &&
+          payload.case_id === work.case_id && payload.org_id === orgId;
+        if (!confirmed || !ticketMatches) {
+          authorized = false;
+          reason = 'authority_changed';
+        }
+      } else if (authorized) {
+        authorized = false;
+        reason = 'authority_changed';
+      }
+      if (authorized) {
+        await options.pool.query(`UPDATE hosted_connector_work SET status='begun',
+          begun_at=COALESCE(begun_at, clock_timestamp()), updated_at=clock_timestamp()
+          WHERE work_id=$1`, [work.work_id]);
+      }
+      return { v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, authorized, checked_at: checkedAt, reason };
+    } catch (error) {
+      return rejectionReply(reply, error);
+    }
+  });
+
+  app.put<{ Params: { id: string } }>('/api/v1/lab/work/:id/receipt', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!connectorAuthorized(req, reply)) return;
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return reply.code(422).send({ error: 'invalid_work_receipt' });
+    }
+    try {
+      await store.checkConnector(connectorScope);
+      const receipt = body as Record<string, unknown>;
+      const { rows: [work] } = await options.pool.query<WorkRow>(`
+        SELECT work_id, kind, action_id, attempt_id, status, payload, receipt, case_id::text AS case_id
+        FROM hosted_connector_work WHERE lab_id=$1 AND work_id=$2`, [labId, req.params.id]);
+      if (!work) return reply.code(404).send({ error: 'work_not_found' });
+      if (receipt.work_id !== work.work_id) return reply.code(409).send({ error: 'work_id_mismatch' });
+      if (receipt.attempt_id !== work.attempt_id) return reply.code(409).send({ error: 'work_attempt_mismatch' });
+      if (receipt.kind !== work.kind) return reply.code(422).send({ error: 'invalid_work_receipt' });
+      const valid = work.kind === 'invoice.hold' ? Value.Check(HoldReceipt, receipt)
+        : work.kind === 'invoice.recheck' ? Value.Check(RecheckReceipt, receipt)
+          : Value.Check(ReplyReceipt, receipt);
+      if (!valid) return reply.code(422).send({ error: 'invalid_work_receipt' });
+      if (work.kind === 'ticket.reply') {
+        const replyReceipt = receipt as unknown as ReplyReceipt;
+        const payload = work.payload as { ticket_id?: unknown; case_id?: unknown; org_id?: unknown; body?: unknown };
+        const queuedTicket = typeof payload.ticket_id === 'number' ? payload.ticket_id : null;
+        const caseTicket = work.case_id ? await caseTicketId(labId, work.case_id) : null;
+        const caseOrg = work.case_id ? await caseOrgId(labId, work.case_id) : null;
+        const ticketMatches = queuedTicket !== null && caseTicket === queuedTicket &&
+          payload.case_id === work.case_id && payload.org_id === caseOrg &&
+          (replyReceipt.ticket_id === null ? replyReceipt.outcome !== 'replied' : replyReceipt.ticket_id === queuedTicket);
+        const replyMatches = replyReceipt.outcome !== 'replied' ||
+          (replyReceipt.reply_article !== null && replyReceipt.reply_article.body === payload.body);
+        if (!ticketMatches || !replyMatches) {
+          return reply.code(409).send({ error: 'work_ticket_mismatch' });
+        }
+      }
+      if (work.kind === 'invoice.recheck') {
+        const recheck = receipt as unknown as RecheckReceipt;
+        const payload = work.payload as { invoice_name?: unknown; peer_name?: unknown };
+        if (recheck.outcome === 'checked' &&
+            (recheck.invoice === null || recheck.peer === null ||
+             recheck.invoice.name !== payload.invoice_name || recheck.peer.name !== payload.peer_name)) {
+          return reply.code(409).send({ error: 'work_target_mismatch' });
+        }
+      }
+      if (work.kind === 'invoice.hold') {
+        const hold = receipt as unknown as HoldReceipt;
+        const payload = work.payload as { invoice_name?: unknown; peer_name?: unknown };
+        if (hold.outcome === 'applied' &&
+            (hold.after === null || hold.peer_after === null ||
+             hold.after.name !== payload.invoice_name || hold.peer_after.name !== payload.peer_name)) {
+          return reply.code(409).send({ error: 'work_target_mismatch' });
+        }
+      }
+      if (work.status === 'completed') {
+        if (isDeepStrictEqual(work.receipt, receipt)) {
+          return { v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, completed: true, duplicate: true };
+        }
+        return reply.code(409).send({ error: 'work_receipt_conflict' });
+      }
+      if (work.status !== 'begun') return reply.code(409).send({ error: 'work_not_begun' });
+      if (work.kind === 'invoice.hold') {
+        if (!boundedActions) return reply.code(503).send({ error: 'bounded_actions_unavailable' });
+        await boundedActions.completeRemoteEffect(labId, work.action_id,
+          receipt as unknown as Parameters<BoundedActions['completeRemoteEffect']>[2]);
+      } else if (work.kind === 'invoice.recheck') {
+        if (!boundedActions) return reply.code(503).send({ error: 'bounded_actions_unavailable' });
+        await boundedActions.completeRemoteRecheck(labId, work.action_id,
+          receipt as unknown as Parameters<BoundedActions['completeRemoteRecheck']>[2]);
+      }
+      const saved = await options.pool.query(`UPDATE hosted_connector_work
+        SET status='completed', receipt=$2::jsonb, completed_at=clock_timestamp(), updated_at=clock_timestamp()
+        WHERE work_id=$1 AND status='begun'`, [work.work_id, JSON.stringify(receipt)]);
+      if (!saved.rowCount) return reply.code(409).send({ error: 'work_not_begun' });
+      return { v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, completed: true, duplicate: false };
+    } catch (error) {
+      return rejectionReply(reply, error);
+    }
+  });
+
+  // ---------- Hosted approval evidence register ----------
+  app.get('/api/v1/approvals', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const { rows } = await options.pool.query<{
+      approval_ref: string; org_id: string; invoice_name: string; evidence: ApprovalEvidence;
+      decision: unknown; recorded_by: string; recorded_at: Date;
+    }>(`
+      SELECT approval_ref, org_id, invoice_name, evidence, decision, recorded_by, recorded_at
+      FROM hosted_approvals WHERE lab_id=$1 ORDER BY recorded_at DESC, approval_ref DESC LIMIT 100`,
+    [actor.labId]);
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId,
+      approvals: rows.map((row) => ({
+        approval_ref: row.approval_ref, org_id: row.org_id, invoice_name: row.invoice_name,
+        recorded_by: row.recorded_by, recorded_at: row.recorded_at.toISOString(),
+        decision: row.decision && Value.Check(ApprovalDecision, row.decision) ? row.decision : null,
+        evidence: row.evidence,
+      })),
+    });
+  });
+
+  app.post('/api/v1/approvals', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (actor.role !== 'operator' && actor.role !== 'owner') {
+      return reply.code(403).send({ error: 'membership_required' });
+    }
+    const body = req.body as { v?: unknown; approval?: unknown; decision?: unknown } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.v !== '1.0' ||
+        !Value.Check(ApprovalEvidence, body.approval) || !Value.Check(ApprovalDecisionInput, body.decision)) {
+      return reply.code(422).send({ error: 'invalid_approval_evidence' });
+    }
+    const approval = body.approval;
+    const decisionInput = body.decision;
+    const decision = {
+      kind: decisionInput.kind,
+      reason: decisionInput.reason.trim(),
+      source_ref: decisionInput.source_ref.trim(),
+      decided_by: actor.principalId,
+      decided_role: actor.role,
+      decided_at: new Date(nowMs()).toISOString(),
+    };
+    if (!decision.reason || !decision.source_ref) {
+      return reply.code(422).send({ error: 'invalid_approval_evidence' });
+    }
+    await options.pool.query(`
+      INSERT INTO hosted_approvals(
+        lab_id, approval_ref, org_id, invoice_name, evidence, decision, recorded_by, recorded_at)
+      VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,clock_timestamp())
+      ON CONFLICT (lab_id, approval_ref) DO UPDATE SET
+        org_id=EXCLUDED.org_id, invoice_name=EXCLUDED.invoice_name, evidence=EXCLUDED.evidence,
+        decision=EXCLUDED.decision, recorded_by=EXCLUDED.recorded_by, recorded_at=clock_timestamp()`,
+    [actor.labId, approval.approval_ref, approval.org_id, approval.invoice_name,
+      JSON.stringify(approval), JSON.stringify(decision), actor.principalId]);
+    return reply.code(201).send({
+      v: '1.0', lab_id: actor.labId, approval_ref: approval.approval_ref, recorded: true,
+      decision,
+    });
+  });
+
+  // ---------- Hosted shift, queue, case labels, changes, search ----------
+  type CaseRow = {
+    case_id: string; revision: number; owner: string; status: 'open' | 'resolved';
+    org_id: string; source: string; native_invoice_id: string; evidence_ref: string; opened_at: Date;
+  };
+
+  async function caseRows(lab: string, where = '', params: unknown[] = []): Promise<CaseRow[]> {
+    const { rows } = await options.pool.query<CaseRow>(`
+      SELECT c.case_id::text AS case_id, c.revision, c.owner, c.status, c.org_id, c.source,
+             c.native_invoice_id, c.evidence_ref::text AS evidence_ref,
+             COALESCE((SELECT min(h.recorded_at) FROM case_changes h
+                       WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id), clock_timestamp()) AS opened_at
+      FROM cases c WHERE c.lab_id=$1 ${where}
+      ORDER BY opened_at, c.case_id`, [lab, ...params]);
+    return rows;
+  }
+
+  function caseView(row: CaseRow) {
+    return {
+      case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
+      scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
+      evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
+      opened_at: row.opened_at.toISOString(),
+    };
+  }
+
+  // Derive the current business obligation for each case strictly from
+  // persisted lab evidence, defender results, P08 actions and connector work
+  // receipts. Nothing here is a fixture result or a synthesized success.
+  async function obligationsFor(lab: string, onlyCaseId?: string) {
+    const cases = onlyCaseId
+      ? await caseRows(lab, 'AND c.case_id::text=$2', [onlyCaseId])
+      : await caseRows(lab);
+    if (!cases.length) return [];
+    const ownerLabels = await labelsFor(lab, cases.map((row) => row.owner));
+    const { rows: turnRows } = await options.pool.query<{
+      turn_id: string;
+      packet: { commander_id?: string } | null;
+      result: { recorded_at?: string; outputs?: Array<Record<string, unknown>> } | null;
+    }>(`
+      SELECT turn_id, packet, result FROM p06_defender_turns
+      WHERE lab_id=$1 AND result IS NOT NULL
+      ORDER BY (result->>'recorded_at')::timestamptz DESC NULLS LAST, turn_id DESC LIMIT 50`, [lab]);
+
+    const obligations: Array<Record<string, unknown>> = [];
+    for (const caseRow of cases) {
+      const { rows: [obs] } = await options.pool.query<{
+        ref: string; native_id: string; record: Record<string, unknown>; received_at: Date;
+      }>(`SELECT ref::text AS ref, native_id, record, received_at FROM observations
+          WHERE lab_id=$1 AND ref=$2`, [lab, caseRow.evidence_ref]);
+      const defenderFindings = [];
+      for (const turn of turnRows) {
+        const outputs = Array.isArray(turn.result?.outputs) ? turn.result.outputs : [];
+        const matching = outputs.filter((output) => {
+          const refs = Array.isArray(output.evidence_refs) ? output.evidence_refs : [];
+          const subject = (output.subject ?? {}) as { org_id?: string; native_invoice_id?: string };
+          return refs.includes(caseRow.evidence_ref) ||
+            (subject.org_id === caseRow.org_id && subject.native_invoice_id === caseRow.native_invoice_id);
+        });
+        if (matching.length) {
+          defenderFindings.push({
+            turn_id: turn.turn_id,
+            defender_id: turn.packet?.commander_id ?? 'lab-defender',
+            defender_label: 'Lab defender',
+            recorded_at: turn.result?.recorded_at ?? null,
+            outputs: matching,
+          });
+        }
+      }
+      const { rows: actionRows } = await options.pool.query<{
+        action_id: string; status: string; view: Record<string, unknown>; created_at: Date; updated_at: Date;
+      }>(`
+        SELECT action_id, status, view, created_at, updated_at FROM p08_actions
+        WHERE lab_id=$1 AND case_id=$2::uuid ORDER BY created_at, action_id`, [lab, caseRow.case_id]);
+      const actionIds = actionRows.map((row) => row.action_id);
+      const { rows: works } = await options.pool.query<{
+        work_id: string; kind: string; action_id: string; case_id: string | null; attempt_id: string;
+        status: string; payload: Record<string, unknown>; receipt: Record<string, unknown> | null;
+        claimed_at: Date | null; begun_at: Date | null; completed_at: Date | null; created_at: Date;
+      }>(`
+        SELECT work_id, kind, action_id, case_id::text AS case_id, attempt_id, status, payload, receipt,
+               claimed_at, begun_at, completed_at, created_at
+        FROM hosted_connector_work
+        WHERE lab_id=$1 AND (action_id = ANY($2::text[]) OR case_id=$3::uuid)
+        ORDER BY created_at, work_id`, [lab, actionIds, caseRow.case_id]);
+      const actions: Array<Record<string, unknown>> = actionRows.map((row) => ({
+        ...row.view,
+        action_id: row.action_id,
+        status: row.status,
+        created_at: row.created_at.toISOString(),
+        updated_at: row.updated_at.toISOString(),
+      }));
+      const primary = (actions.find((item) => {
+        const request = item.request as { capability?: string } | undefined;
+        return request?.capability === 'bill.hold';
+      }) ?? actions.at(-1) ?? null) as (Record<string, unknown> & {
+        action_id?: string; status?: string; reason?: string | null;
+        targets?: Array<Record<string, unknown>>; request?: Record<string, unknown>;
+        decision?: Record<string, unknown> | null; authorization?: Record<string, unknown> | null;
+        requested?: Record<string, unknown> | null; refused?: Record<string, unknown> | null;
+        protection?: Record<string, unknown> | null; impact?: Record<string, unknown> | null;
+        recheck?: Record<string, unknown> | null;
+      }) | null;
+      const holdWork = works.find((item) => item.kind === 'invoice.hold') ?? null;
+      // The latest recheck is the current independent readback: an earlier
+      // confirmation cannot mask a later lapse.
+      const recheckWork = works.filter((item) => item.kind === 'invoice.recheck').at(-1) ?? null;
+      const replyWork = works.find((item) => item.kind === 'ticket.reply') ?? null;
+      const { rows: notificationRows } = actionIds.length
+        ? await options.pool.query<{
+            notification_id: string; action_id: string; kind: string; payload: Record<string, unknown>;
+            recorded_at: Date;
+          }>(`
+            SELECT notification_id::text AS notification_id, action_id, kind, payload, recorded_at
+            FROM p08_owner_notifications
+            WHERE lab_id=$1 AND action_id = ANY($2::text[])
+            ORDER BY recorded_at, notification_id`, [lab, actionIds])
+        : { rows: [] };
+      const { rows: recheckRunRows } = actionIds.length
+        ? await options.pool.query<{
+            run_id: string; action_id: string; trigger: string; notification_id: string | null;
+            recorded_at: Date;
+          }>(`
+            SELECT run_id, action_id, trigger, notification_id::text AS notification_id, recorded_at
+            FROM p08_recheck_runs
+            WHERE lab_id=$1 AND action_id = ANY($2::text[])
+            ORDER BY recorded_at, run_id`, [lab, actionIds])
+        : { rows: [] };
+      const holdReceipt = holdWork?.receipt && Value.Check(HoldReceipt, holdWork.receipt)
+        ? holdWork.receipt as HoldReceipt : null;
+      const recheckReceipt = recheckWork?.receipt && Value.Check(RecheckReceipt, recheckWork.receipt)
+        ? recheckWork.receipt as RecheckReceipt : null;
+      const replyReceipt = replyWork?.receipt && Value.Check(ReplyReceipt, replyWork.receipt)
+        ? replyWork.receipt as ReplyReceipt : null;
+      const target = (primary?.targets ?? []).find((item) => item.invoice_name === caseRow.native_invoice_id)
+        ?? (primary?.targets?.[0] ?? null);
+      const support = p03Config ? configStaff(p03Config, 'support') : undefined;
+      const replyPayload = replyWork?.payload ?? {};
+      const replyBody = typeof replyPayload.body === 'string' ? replyPayload.body : null;
+      const queuedTicket = typeof replyPayload.ticket_id === 'number' ? replyPayload.ticket_id : null;
+      const nativeTicket = /^ticket-(\d+)$/.exec(obs?.native_id ?? '');
+      const caseTicket = nativeTicket ? Number(nativeTicket[1]) : null;
+      const replyVerified = Boolean(support && replyWork && replyReceipt &&
+        replyWork.status === 'completed' && replyReceipt.outcome === 'replied' && replyReceipt.acted_by &&
+        replyReceipt.acted_by.zammad_user_id === support.zammad_user_id &&
+        replyReceipt.acted_by.login === support.zammad_login &&
+        queuedTicket !== null && caseTicket !== null && queuedTicket === caseTicket &&
+        replyReceipt.ticket_id === queuedTicket &&
+        replyPayload.case_id === caseRow.case_id && replyPayload.org_id === caseRow.org_id &&
+        replyWork.case_id === caseRow.case_id &&
+        replyReceipt.reply_article && replyReceipt.reply_article.internal === false &&
+        replyReceipt.reply_article.author_id === support.zammad_user_id &&
+        replyReceipt.reply_article.sender === 'Agent' &&
+        replyReceipt.reply_article.body === replyBody);
+      const independentConfirmed = independentRecheckConfirmed(
+        typeof primary?.status === 'string' ? primary.status : '', primary ?? {},
+        recheckWork ? { work_id: recheckWork.work_id, attempt_id: recheckWork.attempt_id, status: recheckWork.status } : null,
+        recheckReceipt);
+      const stamps = [
+        ...works.map((item) => item.completed_at ?? item.begun_at ?? item.claimed_at ?? item.created_at),
+        ...actionRows.map((row) => row.updated_at),
+      ].filter((value): value is Date => value instanceof Date);
+      obligations.push({
+        obligation_id: `obl-${caseRow.case_id}`,
+        case_id: caseRow.case_id,
+        case_status: caseRow.status,
+        case_revision: caseRow.revision,
+        owner: caseRow.owner,
+        owner_display_name: ownerLabels[caseRow.owner] ?? fallbackMemberLabel(caseRow.owner),
+        org_id: caseRow.org_id,
+        source: caseRow.source,
+        native_invoice_id: caseRow.native_invoice_id,
+        opened_at: caseRow.opened_at.toISOString(),
+        observation: obs ? {
+          ref: obs.ref, native_id: obs.native_id, record: obs.record,
+          received_at: obs.received_at.toISOString(),
+        } : null,
+        defender_findings: defenderFindings,
+        actions,
+        primary_action_id: primary?.action_id ?? null,
+        decision: primary ? {
+          requested: primary.requested ?? null,
+          state: primary.decision?.state ?? null,
+          principal_id: primary.decision?.principal_id ?? null,
+          reason: primary.decision?.reason ?? null,
+          recorded_at: primary.decision?.recorded_at ?? null,
+          authorization: primary.authorization ?? null,
+        } : null,
+        effect: primary ? {
+          status: primary.status ?? null,
+          reason: primary.reason ?? null,
+          target_outcome: target?.outcome ?? null,
+          workflow_action: target?.workflow_action ?? null,
+          invoice_before: holdReceipt?.before ?? target?.before ?? null,
+          invoice_after: holdReceipt?.after ?? target?.after ?? null,
+          erp_user_id: holdReceipt?.erp_user_id ?? null,
+          finished_at: holdReceipt?.finished_at ?? null,
+          refused: primary.refused ?? null,
+          protection: primary.protection ?? null,
+          impact: primary.impact ?? null,
+        } : null,
+        peer: (primary || holdReceipt) ? {
+          ref: primary?.request?.peer_ref ?? null,
+          name: holdReceipt?.peer_after?.name ?? holdReceipt?.peer_before?.name ?? null,
+          before: holdReceipt?.peer_before ?? null,
+          after: holdReceipt?.peer_after ?? null,
+          unpaid_payable: Boolean(primary?.protection?.peer_unpaid_payable),
+        } : null,
+        owner_notifications: notificationRows.map((item) => ({
+          notification_id: item.notification_id, action_id: item.action_id, kind: item.kind,
+          payload: item.payload, recorded_at: item.recorded_at.toISOString(),
+        })),
+        recheck: {
+          recorded: primary?.recheck ?? null,
+          runs: recheckRunRows.map((item) => ({
+            run_id: item.run_id, action_id: item.action_id, trigger: item.trigger,
+            notification_id: item.notification_id, recorded_at: item.recorded_at.toISOString(),
+          })),
+          independent: recheckReceipt ? {
+            work_id: recheckWork?.work_id ?? null,
+            status: recheckWork?.status ?? null,
+            outcome: recheckReceipt.outcome,
+            detail: recheckReceipt.detail,
+            reader_user_id: recheckReceipt.reader_user_id,
+            invoice: recheckReceipt.invoice,
+            peer: recheckReceipt.peer,
+            finished_at: recheckReceipt.finished_at,
+            confirmed: independentConfirmed,
+          } : null,
+        },
+        response: {
+          work_id: replyWork?.work_id ?? null,
+          status: replyWork?.status ?? null,
+          attempt_id: replyWork?.attempt_id ?? null,
+          ticket_id: replyReceipt?.ticket_id ?? (typeof replyWork?.payload?.ticket_id === 'number' ? replyWork.payload.ticket_id : null),
+          outcome: replyReceipt?.outcome ?? null,
+          detail: replyReceipt?.detail ?? null,
+          acted_by: replyReceipt?.acted_by ?? null,
+          reply_article: replyReceipt?.reply_article ?? null,
+          body: replyBody,
+          verified: replyVerified,
+          finished_at: replyReceipt?.finished_at ?? null,
+        },
+        work_items: works.map((item) => ({
+          work_id: item.work_id, kind: item.kind, action_id: item.action_id, attempt_id: item.attempt_id,
+          status: item.status,
+          claimed_at: item.claimed_at ? item.claimed_at.toISOString() : null,
+          begun_at: item.begun_at ? item.begun_at.toISOString() : null,
+          completed_at: item.completed_at ? item.completed_at.toISOString() : null,
+          created_at: item.created_at.toISOString(),
+        })),
+        updated_at: (stamps.length ? new Date(Math.max(...stamps.map((date) => date.valueOf()))) : new Date(nowMs())).toISOString(),
+      });
+    }
+    return obligations;
+  }
+
+  app.get('/api/v1/obligations', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const query = req.query as { case_id?: string };
+    const caseId = typeof query.case_id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(query.case_id)
+      ? query.case_id : undefined;
+    const obligations = await obligationsFor(actor.labId, caseId);
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId, obligations,
+    });
+  });
+
+  app.get('/api/v1/shift', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const cases = await caseRows(actor.labId);
+    const { rows: unclaimed } = await options.pool.query<{
+      ref: string; org_id: string; source: string; native_invoice_id: string; native_id: string;
+      record: Record<string, unknown>; received_at: Date;
+    }>(`
+      SELECT o.ref, o.org_id, o.source, o.native_invoice_id, o.native_id, o.record, o.received_at
+      FROM observations o
+      WHERE o.lab_id=$1 AND NOT EXISTS (
+        SELECT 1 FROM cases c WHERE c.lab_id=o.lab_id AND c.evidence_ref=o.ref
+      )
+      ORDER BY o.received_at DESC, o.ref LIMIT 20`, [actor.labId]);
+    const { rows: changeRows } = await options.pool.query<{
+      case_id: string; revision: number; principal_id: string; change: Record<string, unknown>; recorded_at: Date;
+    }>(`
+      SELECT h.case_id::text AS case_id, h.revision, h.principal_id, h.change, h.recorded_at
+      FROM case_changes h WHERE h.lab_id=$1
+      ORDER BY h.recorded_at DESC, h.case_id DESC, h.revision DESC LIMIT 20`, [actor.labId]);
+    const labels = await labelsFor(actor.labId, [
+      ...cases.map((row) => row.owner),
+      ...changeRows.map((row) => row.principal_id),
+    ]);
+    labels[actor.principalId] = profileLabel(actor.principalId, await profileRow(actor.labId, actor.principalId));
+    const { rows: defenderRows } = await options.pool.query<{
+      turn_id: string;
+      result: { state?: string; recorded_at?: string; outputs?: unknown[] } | null;
+      packet: { commander_id?: string } | null;
+    }>(`
+      SELECT t.turn_id, t.result, t.packet
+      FROM p06_defender_turns t
+      WHERE t.lab_id=$1 AND t.result IS NOT NULL AND t.packet->>'kind'='observe'
+      ORDER BY (t.result->>'recorded_at')::timestamptz DESC NULLS LAST, t.turn_id DESC
+      LIMIT 20`, [actor.labId]);
+    const defenderStatus = await defenderTurns.status(actor);
+    const last = changeRows[0];
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0',
+      lab_id: actor.labId,
+      generated_at: new Date(nowMs()).toISOString(),
+      cursor: last ? encodeCursor({ recorded_at: last.recorded_at, case_id: last.case_id, revision: last.revision }) : null,
+      cases: cases.map(caseView),
+      unclaimed: unclaimed.map((row) => ({
+        ref: row.ref, org_id: row.org_id, source: row.source,
+        native_invoice_id: row.native_invoice_id, native_id: row.native_id,
+        record: row.record, received_at: row.received_at.toISOString(),
+      })),
+      recent_changes: changeRows.map((row) => ({
+        case_id: row.case_id, revision: row.revision, principal_id: row.principal_id,
+        principal_label: labels[row.principal_id] ?? fallbackMemberLabel(row.principal_id),
+        change: row.change, recorded_at: row.recorded_at.toISOString(),
+      })),
+      defender: {
+        status: defenderStatus,
+        results: defenderRows.map((row) => {
+          const outputs = Array.isArray(row.result?.outputs) ? row.result.outputs : [];
+          const refs = new Set<string>();
+          for (const output of outputs) {
+            const list = (output as { evidence_refs?: unknown }).evidence_refs;
+            if (Array.isArray(list)) for (const ref of list) if (typeof ref === 'string') refs.add(ref);
+          }
+          return {
+            turn_id: row.turn_id,
+            defender_id: row.packet?.commander_id ?? 'lab-defender',
+            defender_label: 'Lab defender',
+            recorded_at: row.result?.recorded_at ?? null,
+            state: row.result?.state ?? null,
+            evidence_refs: [...refs],
+            outputs,
+          };
+        }),
+      },
+      obligations: await obligationsFor(actor.labId),
+      labels,
+    });
+  });
+
+  app.get('/api/v1/queue', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const query = req.query as { view?: string };
+    const view = ['open', 'mine', 'unassigned', 'resolved'].includes(query.view ?? '') ? query.view! : 'open';
+    const where = view === 'resolved' ? "AND c.status='resolved'"
+      : view === 'mine' ? "AND c.status='open' AND c.owner=$2"
+        : view === 'unassigned' ? "AND c.status='open' AND c.owner='admin'"
+          : "AND c.status='open'";
+    const params = view === 'mine' ? [actor.principalId] : [];
+    const rows = await caseRows(actor.labId, where, params);
+    const labels = await labelsFor(actor.labId, rows.map((row) => row.owner));
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId, view,
+      items: rows.map((row) => ({
+        ...caseView(row), owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner),
+      })),
+      labels,
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const target = actorApi(actor);
+    const response = await target.inject({
+      method: 'GET', url: `/api/v1/cases/${encodeURIComponent(req.params.id)}`,
+    });
+    reply.code(response.statusCode).header('Cache-Control', 'no-store');
+    if (response.statusCode !== 200) return reply.send(response.rawPayload);
+    const body = response.json<{
+      v: string; case: { owner: string; evidence_refs: string[]; scope: { org_id: string; source: string; native_invoice_id: string } };
+      changes: Array<{ principal_id: string }>;
+    }>();
+    const labels = await labelsFor(actor.labId, [body.case.owner, ...body.changes.map((item) => item.principal_id)]);
+    return reply.send({
+      ...body,
+      labels,
+      owner_display_name: labels[body.case.owner] ?? fallbackMemberLabel(body.case.owner),
+      changes: body.changes.map((item) => ({
+        ...item,
+        principal_label: labels[item.principal_id] ?? fallbackMemberLabel(item.principal_id),
+      })),
+    });
+  });
+
+  // Defender observe turns whose packets cover this case's evidence record or
+  // subject. Includes attributed results and connection/status, derived only
+  // from persisted turns in this lab.
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/observe-turns', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const { rows: [caseRow] } = await options.pool.query<CaseRow>(`
+      SELECT c.case_id::text AS case_id, c.revision, c.owner, c.status, c.org_id, c.source,
+             c.native_invoice_id, c.evidence_ref::text AS evidence_ref,
+             COALESCE((SELECT min(h.recorded_at) FROM case_changes h
+                       WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id), clock_timestamp()) AS opened_at
+      FROM cases c WHERE c.lab_id=$1 AND c.case_id::text=$2`, [actor.labId, req.params.id]);
+    if (!caseRow) return reply.code(404).header('Cache-Control', 'no-store').send({ error: 'case_not_found' });
+    const { rows: turnRows } = await options.pool.query<{
+      turn_id: string; packet: Record<string, unknown>; document: Record<string, unknown> | null;
+      result: Record<string, unknown> | null; connection: string; checked_at: Date | null;
+    }>(`
+      SELECT t.turn_id, t.packet, t.document, t.result, t.connection, t.checked_at
+      FROM p06_defender_turns t
+      WHERE t.lab_id=$1 AND t.packet->>'kind'='observe' AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(t.packet->'observations') AS o
+        WHERE o->>'ref' = $2
+           OR (o->'subject'->>'org_id' = $3 AND o->'subject'->>'source' = $4
+               AND o->'subject'->>'native_invoice_id' = $5)
+      )
+      ORDER BY t.packet->>'created_at' DESC, t.turn_id DESC
+      LIMIT 50`,
+    [actor.labId, caseRow.evidence_ref, caseRow.org_id, caseRow.source, caseRow.native_invoice_id]);
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0',
+      lab_id: actor.labId,
+      case_id: caseRow.case_id,
+      turns: turnRows.map((row) => {
+        const packet = row.packet as { created_at?: string; kind?: string; batch?: unknown; commander_id?: string };
+        const document = row.document as { status?: string; outputs?: unknown[]; error?: unknown } | null;
+        return {
+          turn_id: row.turn_id,
+          commander_id: packet.commander_id ?? 'lab-defender',
+          defender_label: 'Lab defender',
+          created_at: packet.created_at ?? null,
+          kind: packet.kind ?? 'observe',
+          batch: packet.batch ?? null,
+          status: document?.status ?? null,
+          connection: row.connection,
+          checked_at: row.checked_at ? row.checked_at.toISOString() : null,
+          outputs: Array.isArray(document?.outputs) ? document.outputs : [],
+          error: document?.error ?? null,
+          result: row.result,
+        };
+      }),
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/observations/:id', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    return proxyTo(actorApi(actor), req, reply);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/entities/:id', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const parts = decodeURIComponent(req.params.id).split(':');
+    if (parts.length !== 3 || parts.some((part) => !part)) {
+      return reply.code(400).header('Cache-Control', 'no-store').send({ error: 'invalid_entity_id' });
+    }
+    const [orgId, source, nativeInvoiceId] = parts as [string, string, string];
+    const { rows: observations } = await options.pool.query<{
+      ref: string; record: Record<string, unknown>; received_at: Date;
+      org_id: string; source: string; native_invoice_id: string;
+    }>(`SELECT ref, record, received_at, org_id, source, native_invoice_id FROM observations
+        WHERE lab_id=$1 AND org_id=$2 AND source=$3 AND native_invoice_id=$4
+        ORDER BY received_at, ref`, [actor.labId, orgId, source, nativeInvoiceId]);
+    const cases = (await caseRows(actor.labId, 'AND c.org_id=$2 AND c.source=$3 AND c.native_invoice_id=$4',
+      [orgId, source, nativeInvoiceId]));
+    if (!observations.length && !cases.length) {
+      return reply.code(404).header('Cache-Control', 'no-store').send({ error: 'entity_not_found' });
+    }
+    const labels = await labelsFor(actor.labId, cases.map((row) => row.owner));
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId,
+      entity: { org_id: orgId, source, native_invoice_id: nativeInvoiceId },
+      observations: observations.map((row) => observeRow(row)),
+      cases: cases.map((row) => ({ ...caseView(row), owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner) })),
+      labels,
+    });
+  });
+
+  app.get('/api/v1/changes', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const query = req.query as { after?: string };
+    const after = query.after ? decodeCursor(query.after) : null;
+    if (query.after && !after) {
+      return reply.code(400).header('Cache-Control', 'no-store').send({ error: 'invalid_cursor' });
+    }
+    const { rows } = await options.pool.query<{
+      case_id: string; revision: number; principal_id: string; change: Record<string, unknown>; recorded_at: Date;
+    }>(`
+      SELECT h.case_id::text AS case_id, h.revision, h.principal_id, h.change, h.recorded_at
+      FROM case_changes h WHERE h.lab_id=$1
+      ${after ? 'AND (h.recorded_at, h.case_id::text, h.revision) > ($2::timestamptz, $3, $4)' : ''}
+      ORDER BY h.recorded_at, h.case_id, h.revision LIMIT 100`,
+    after ? [actor.labId, after.t, after.c, after.r] : [actor.labId]);
+    const labels = await labelsFor(actor.labId, rows.map((row) => row.principal_id));
+    const last = rows.at(-1);
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId,
+      cursor: last ? encodeCursor({ recorded_at: last.recorded_at, case_id: last.case_id, revision: last.revision })
+        : query.after ?? null,
+      changes: rows.map((row) => ({
+        case_id: row.case_id, revision: row.revision, principal_id: row.principal_id,
+        principal_label: labels[row.principal_id] ?? fallbackMemberLabel(row.principal_id),
+        change: row.change, recorded_at: row.recorded_at.toISOString(),
+      })),
+    });
+  });
+
+  app.get('/api/v1/search', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const query = req.query as Record<string, string | undefined>;
+    const q = typeof query.q === 'string' ? query.q.trim() : '';
+    const org = typeof query.org_id === 'string' ? query.org_id.trim() : '';
+    const source = typeof query.source === 'string' ? query.source.trim() : '';
+    const invoice = typeof query.native_invoice_id === 'string' ? query.native_invoice_id.trim() : '';
+    const like = `%${q.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+    const { rows: observations } = await options.pool.query<{
+      ref: string; record: Record<string, unknown>; received_at: Date; org_id: string; source: string; native_invoice_id: string;
+    }>(`
+      SELECT ref, record, received_at, org_id, source, native_invoice_id FROM observations
+      WHERE lab_id=$1
+        AND ($2='' OR org_id=$2) AND ($3='' OR source=$3) AND ($4='' OR native_invoice_id=$4)
+        AND ($5='' OR native_id ILIKE $6 OR native_invoice_id ILIKE $6 OR record::text ILIKE $6)
+      ORDER BY received_at DESC, ref LIMIT 50`,
+    [actor.labId, org, source, invoice, q, like]);
+    const cases = await caseRows(actor.labId, `
+      AND ($2='' OR org_id=$2) AND ($3='' OR source=$3) AND ($4='' OR native_invoice_id=$4)
+      AND ($5='' OR case_id::text=$5 OR native_invoice_id ILIKE $6)`,
+    [org, source, invoice, q, like]);
+    if (cases.length > 50) cases.length = 50;
+    const labels = await labelsFor(actor.labId, cases.map((row) => row.owner));
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId, query: { q, org_id: org, source, native_invoice_id: invoice },
+      observations: observations.map((row) => observeRow(row)),
+      cases: cases.map((row) => ({ ...caseView(row), owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner) })),
+      highlights: observations.slice(0, 5).map((row) => ({ kind: 'observation', id: row.ref, label: row.native_invoice_id })),
+      labels,
+    });
+  });
+
+  // ---------- Personal views ----------
+  app.get('/api/v1/views', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const { rows } = await options.pool.query<{
+      view_id: string; name: string; filters: unknown; created_at: Date;
+    }>('SELECT view_id, name, filters, created_at FROM hosted_views WHERE lab_id=$1 AND principal_id=$2 ORDER BY created_at, view_id',
+    [actor.labId, actor.principalId]);
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId,
+      views: rows.map((row) => ({ view_id: row.view_id, name: row.name, filters: row.filters, created_at: row.created_at.toISOString() })),
+    });
+  });
+
+  app.post('/api/v1/views', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const body = req.body as { name?: unknown; filters?: unknown } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        typeof body.name !== 'string' || !body.name.trim() || [...body.name.trim()].length > 80 ||
+        !validViewFilters(body.filters)) {
+      return reply.code(422).header('Cache-Control', 'no-store').send({ error: 'invalid_view' });
+    }
+    const viewId = `view-${randomUUID()}`;
+    const name = body.name.trim();
+    const filters = body.filters;
+    const { rows: [row] } = await options.pool.query<{ created_at: Date }>(`
+      INSERT INTO hosted_views (lab_id, principal_id, view_id, name, filters)
+      VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING created_at`,
+    [actor.labId, actor.principalId, viewId, name, JSON.stringify(filters)]);
+    return reply.code(201).header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId, view_id: viewId, name, filters, created_at: row!.created_at.toISOString(),
+    });
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/v1/views/:id', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const { rowCount } = await options.pool.query(
+      'DELETE FROM hosted_views WHERE lab_id=$1 AND principal_id=$2 AND view_id=$3',
+      [actor.labId, actor.principalId, req.params.id]);
+    if (!rowCount) return reply.code(404).header('Cache-Control', 'no-store').send({ error: 'view_not_found' });
+    return reply.header('Cache-Control', 'no-store').send({ v: '1.0', lab_id: actor.labId, deleted: true, view_id: req.params.id });
+  });
+
+  // ---------- Membership ----------
+  app.get('/api/v1/members', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const { rows } = await options.pool.query<{
+      principal_id: string; role: HostedRole; revoked_at: Date | null;
+      given_name: string | null; family_name: string | null; display_name: string | null;
+    }>(`
+      SELECT m.principal_id, m.role, m.revoked_at, p.given_name, p.family_name, p.display_name
+      FROM memberships m LEFT JOIN hosted_profiles p ON p.lab_id=m.lab_id AND p.principal_id=m.principal_id
+      WHERE m.lab_id=$1 ORDER BY m.principal_id`, [actor.labId]);
+    return reply.header('Cache-Control', 'no-store').send({
+      v: '1.0', lab_id: actor.labId,
+      members: rows.map((row) => ({
+        principal_id: row.principal_id, role: row.role, active: row.revoked_at === null,
+        display_name: profileLabel(row.principal_id, row),
+      })),
+    });
+  });
+
+  app.post<{ Params: { principalId: string } }>('/api/v1/members/:principalId/role', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (actor.role !== 'owner') return reply.code(403).send({ error: 'owner_required' });
+    const body = req.body as { role?: unknown } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        !['viewer', 'operator', 'owner'].includes(String(body.role))) {
+      return reply.code(422).send({ error: 'invalid_role' });
+    }
+    const { rowCount } = await options.pool.query(
+      'UPDATE memberships SET role=$3 WHERE lab_id=$1 AND principal_id=$2 AND revoked_at IS NULL',
+      [actor.labId, req.params.principalId, body.role]);
+    if (!rowCount) return reply.code(404).send({ error: 'member_not_found' });
+    return reply.code(200).send({ v: '1.0', lab_id: actor.labId, principal_id: req.params.principalId, role: body.role });
+  });
+
+  // ---------- Controlled synthetic lab observation ingest ----------
+  // Operator/owner-authenticated lab control route for controlled synthetic
+  // invoice-dispute observations only. It is not a connector upload path and
+  // not the public test interface: the explicit synthetic lab scope is seeded
+  // server-side and this route never mints connector scopes from operator
+  // input, connector uploads stay invoice-only, and a viewer session is
+  // refused. Identical replay is idempotent; a differing record with the same
+  // native id stays a 409 source_record_conflict.
+  app.post('/api/v1/controlled/observations', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    if (actor.role === 'viewer') return reply.code(403).send({ error: 'membership_required' });
+    if (!Value.Check(ControlledObservationInput, req.body)) {
+      return reply.code(422).send({ error: 'invalid_controlled_observation' });
+    }
+    try {
+      const observations = [];
+      for (const record of req.body.records) {
+        observations.push(await store.ingest(
+          { labId, connectorId: HOSTED_CONTROLLED_CONNECTOR_ID }, record));
+      }
+      return {
+        v: '1.0', lab_id: labId, basis: 'controlled_synthetic',
+        connector_id: HOSTED_CONTROLLED_CONNECTOR_ID, observations,
+      };
+    } catch (error) {
+      return rejectionReply(reply, error);
+    }
+  });
+
+  // ---------- Existing manual API routes (real actor, server-side role checks) ----------
+  app.all('/api/v1/*', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    if (actor.role === 'viewer' && req.method !== 'GET' && req.method !== 'HEAD') {
+      return reply.code(403).header('Cache-Control', 'no-store').send({ error: 'membership_required' });
+    }
+    return proxyTo(actorApi(actor), req, reply);
+  });
+
+  // ---------- Static hosted console and frozen explorer ----------
+  function sendText(reply: FastifyReply, status: number, type: string, body: string | Buffer,
+    headers: Record<string, string>, head = false) {
+    reply.code(status)
+      .header('Content-Type', type)
+      .header('Content-Length', Buffer.byteLength(body))
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Referrer-Policy', 'no-referrer')
+      .header('Cache-Control', 'no-store');
+    for (const [key, value] of Object.entries(headers)) reply.header(key, value);
+    return reply.send(head ? undefined : body);
+  }
+
+  async function readAsset(dir: URL, file: string): Promise<string | Buffer> {
+    try {
+      return await readFile(new URL(file, dir));
+    } catch {
+      const error = new Error('asset_unavailable') as Error & { statusCode?: number };
+      error.statusCode = 503;
+      throw error;
+    }
+  }
+
+  async function consolePage(req: FastifyRequest, reply: FastifyReply) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return sendText(reply, 405, 'text/plain; charset=utf-8', '{"error":"method_not_allowed"}\n',
+        { Allow: 'GET, HEAD', 'Content-Security-Policy': HOSTED_CSP }, false);
+    }
+    let body: string | Buffer;
+    try { body = await readAsset(WEB_HOSTED_DIR, 'index.html'); } catch {
+      return sendText(reply, 503, 'text/plain; charset=utf-8', '{"error":"console_unavailable"}\n', { 'Content-Security-Policy': HOSTED_CSP });
+    }
+    return sendText(reply, 200, 'text/html; charset=utf-8', body, { 'Content-Security-Policy': HOSTED_CSP }, req.method === 'HEAD');
+  }
+  const STATIC_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as const;
+  function staticRoute(url: string, handler: (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>) {
+    app.route({ method: [...STATIC_METHODS], url, handler });
+  }
+  staticRoute('/', consolePage);
+  staticRoute('/shift', consolePage);
+
+  function staticAsset(dir: URL, file: string, type: string, csp: string, _nonceName: string) {
+    return async (req: FastifyRequest, reply: FastifyReply) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return sendText(reply, 405, 'text/plain; charset=utf-8', '{"error":"method_not_allowed"}\n',
+          { Allow: 'GET, HEAD', 'Content-Security-Policy': csp });
+      }
+      let body: string | Buffer;
+      try { body = await readAsset(dir, file); } catch {
+        return sendText(reply, 503, 'text/plain; charset=utf-8', '{"error":"asset_unavailable"}\n', { 'Content-Security-Policy': csp });
+      }
+      return sendText(reply, 200, type, body, { 'Content-Security-Policy': csp }, req.method === 'HEAD');
+    };
+  }
+
+  const consoleJs = staticAsset(WEB_HOSTED_DIR, 'console.js', 'text/javascript; charset=utf-8', HOSTED_CSP, 'console-js');
+  const consoleCss = staticAsset(WEB_HOSTED_DIR, 'console.css', 'text/css; charset=utf-8', HOSTED_CSP, 'console-css');
+  staticRoute('/console.js', consoleJs);
+  staticRoute('/console.css', consoleCss);
+
+  // The explorer is the exact frozen static bundle and nothing live.
+  const explorerPage = staticAsset(EXPLORER_DIR, 'index.html', 'text/html; charset=utf-8', EXPLORER_CSP, 'explorer-page');
+  staticRoute('/explore', explorerPage);
+  app.all('/explore/', async (req, reply) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return sendText(reply, 405, 'text/plain; charset=utf-8', '{"error":"method_not_allowed"}\n',
+        { Allow: 'GET, HEAD', 'Content-Security-Policy': EXPLORER_CSP });
+    }
+    return sendText(reply, 308, 'text/plain; charset=utf-8', '', { Location: '/explore', 'Content-Security-Policy': EXPLORER_CSP }, true);
+  });
+  const explorerStyles = staticAsset(EXPLORER_DIR, 'styles.css', 'text/css; charset=utf-8', EXPLORER_CSP, 'explorer-styles');
+  const explorerJs = staticAsset(EXPLORER_DIR, 'app.js', 'text/javascript; charset=utf-8', EXPLORER_CSP, 'explorer-js');
+  const explorerSnapshotJs = staticAsset(EXPLORER_DIR, 'snapshot.js', 'text/javascript; charset=utf-8', EXPLORER_CSP, 'explorer-snapshot-js');
+  const showcase = staticAsset(EXPLORER_DIR, 'snapshot.json', 'application/json; charset=utf-8', EXPLORER_CSP, 'showcase');
+  staticRoute('/styles.css', explorerStyles);
+  staticRoute('/app.js', explorerJs);
+  staticRoute('/snapshot.js', explorerSnapshotJs);
+  staticRoute('/showcase', showcase);
+
+  app.get('/health', async (_req, reply) => {
+    try {
+      await options.pool.query('SELECT 1');
+      return reply.header('Cache-Control', 'no-store').send({
+        status: 'ok', service: 'ares-hosted', database: 'ok', lab_id: labId,
+        time: new Date(nowMs()).toISOString(),
+        git_commit: process.env.RAILWAY_GIT_COMMIT_SHA ?? process.env.ARES_GIT_COMMIT ?? null,
+      });
+    } catch {
+      return reply.code(503).header('Cache-Control', 'no-store').send({ status: 'unavailable', service: 'ares-hosted', database: 'unavailable' });
+    }
+  });
+
+  app.setNotFoundHandler((_req, reply) => reply.code(404).header('Cache-Control', 'no-store').send({ error: 'not_found' }));
+  app.setErrorHandler((error, _req, reply) => {
+    const status = typeof (error as { statusCode?: unknown }).statusCode === 'number'
+      ? (error as { statusCode: number }).statusCode : 500;
+    if (status >= 400 && status < 500) return reply.code(status).send({ error: 'invalid_request' });
+    return reply.code(500).send({ error: 'hosted_operation_failed' });
+  });
+
+  return {
+    app,
+    identity,
+    store,
+    migrations: () => applyHostedMigrations(options.pool),
+    labelsFor: (ids: string[]) => labelsFor(labId, ids),
+    close: async () => {
+      await Promise.allSettled([...actorApis.values()].map((api) => api.close()));
+      actorApis.clear();
+      await app.close();
+      await identity.close();
+    },
+    inject: (input: string | InjectOptions) => app.inject(input),
+  };
+}
+
+export type HostedApp = Awaited<ReturnType<typeof createHostedApp>>;

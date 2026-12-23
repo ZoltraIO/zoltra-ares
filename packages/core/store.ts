@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Pool, PoolClient } from 'pg';
 import { Value } from '@sinclair/typebox/value';
-import { isUtc, SourceRecord, type ConnectorUpload, type ConnectorAck, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
+import { isInvoiceObservation, isUtc, SourceRecord, type ConnectorUpload, type ConnectorAck, type CaseRead, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
   type ResolveCase } from '../contracts/v1.js';
 
 export class Rejection extends Error {
@@ -40,7 +40,7 @@ export async function migrate(pool: Pool) {
   await transaction(pool, async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(7130042001)');
     await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY)');
-    for (const [version, file] of [[1, '001-manual.sql'], [2, '002-connector.sql']] as const) {
+    for (const [version, file] of [[1, '001-manual.sql'], [2, '002-connector.sql'], [20, '020-core-membership-revocation.sql'], [21, '021-core-identity-bindings.sql'], [22, '022-core-hosted-sessions.sql'], [23, '023-observation-provenance.sql']] as const) {
       if (!(await db.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version])).rowCount) {
         const sql = await readFile(new URL('../../../packages/core/' + file, import.meta.url), 'utf8');
         await db.query(sql);
@@ -58,7 +58,7 @@ type CaseRow = { case_id: string; revision: number; owner: string;
   native_invoice_id: string; evidence_ref: string };
 type CaseHistoryRow = CaseRow & (
   { change_revision: null } |
-  { change_revision: number; principal_id: string; change: unknown; recorded_at: Date }
+  { change_revision: number; principal_id: string; change: CaseRead['changes'][number]['change']; recorded_at: Date }
 );
 const snapshot = (row: CaseRow): CaseSnapshot => ({
   case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
@@ -83,6 +83,15 @@ function validSource(input: unknown): asserts input is SourceRecord {
   if (!Value.Check(SourceRecord, input) || !isUtc(input.occurred_at) ||
     ((input.actor === null) !== (input.actor_kind === 'unknown'))) {
     throw new Rejection(422, 'invalid_source_record');
+  }
+  if ('record_kind' in input) {
+    const keys = Object.keys(input.facts);
+    if (keys.length > 20 || keys.some((key) => !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(key))) {
+      throw new Rejection(422, 'invalid_source_record');
+    }
+    if (keys.some((key) => ['operation', 'result', 'actor', 'actor_kind', 'record_kind'].includes(key))) {
+      throw new Rejection(422, 'invalid_source_record');
+    }
   }
 }
 
@@ -133,6 +142,7 @@ export class Store {
         throw new Rejection(409, 'connector_cursor_conflict');
 
       const { observation, duplicate } = await writeObservation(db, scope.labId, record);
+      if (!isInvoiceObservation(observation)) throw new Rejection(422, 'invalid_source_record');
       if (cursor === previous) {
         if (!duplicate || observation.ref !== last.ref)
           throw new Rejection(409, 'connector_cursor_conflict');
@@ -153,7 +163,7 @@ export class Store {
 
   private async role(db: PoolClient, actor: Member, write = false) {
     const { rows: [membership] } = await db.query<{ role: 'viewer' | 'operator' | 'owner' }>(
-      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 FOR SHARE',
+      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 AND revoked_at IS NULL FOR SHARE',
       [actor.labId, actor.principalId],
     );
     if (!membership || (write && membership.role === 'viewer'))
@@ -196,8 +206,8 @@ export class Store {
     });
   }
 
-  async getCase(actor: Member, id: string) {
-    return transaction(this.pool, async (db) => {
+  async getCase(actor: Member, id: string): Promise<CaseRead> {
+    return transaction<CaseRead>(this.pool, async (db) => {
       await this.role(db, actor);
       // One SELECT gives the case and its history the same PostgreSQL snapshot.
       const { rows } = await db.query<CaseHistoryRow>(`
@@ -206,9 +216,9 @@ export class Store {
         LEFT JOIN case_changes h ON h.lab_id=c.lab_id AND h.case_id=c.case_id
         WHERE c.lab_id=$1 AND c.case_id::text=$2 ORDER BY h.revision`, [actor.labId, id]);
       if (!rows[0]) throw new Rejection(404, 'case_not_found');
-      const changes = rows.flatMap((row) => row.change_revision === null ? [] : [{
+      const changes: CaseRead['changes'] = rows.flatMap((row) => row.change_revision === null ? [] : [{
         revision: row.change_revision, principal_id: row.principal_id,
-        change: row.change, recorded_at: row.recorded_at,
+        change: row.change, recorded_at: row.recorded_at.toISOString(),
       }]);
       return { v: '1.0', case: snapshot(rows[0]), changes };
     });

@@ -102,7 +102,7 @@ test('P04 scheduled responsibility continuity on durable clock and queue boundar
       const { rows: versions } = await pool.query<{ version: number }>(
         'SELECT version FROM schema_migrations ORDER BY version',
       );
-      assert.deepEqual(versions.map((row) => row.version), [1, 2, 3, 4, 5]);
+      assert.deepEqual(versions.map((row) => row.version), [1, 2, 3, 4, 5, 20, 21, 22, 23]);
       const clock = { now: '2027-03-22T08:00:00.000000Z' };
       const coordinator = coordinatorAt(pool, clock);
       await seedP04Participants(coordinator);

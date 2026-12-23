@@ -7,17 +7,24 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import pg from 'pg';
-import { connector, disposableLab, invoice, operator } from '../../apps/api/synthetic.js';
+import {
+  applyLegacyCoreSchema, connector, disposableLab, disposableRawCluster, invoice, operator,
+} from '../../apps/api/synthetic.js';
 import { listenConnector } from '../../apps/api/connector.js';
 import { localConnector, readCheckpoint } from '../../apps/connector/local.js';
 import { manualApi } from '../../apps/api/manual.js';
-import { Store } from '../../packages/core/store.js';
+import { migrate, Store } from '../../packages/core/store.js';
+import { migrateP08 } from '../../packages/p08/migrate.js';
+import { migrateP09 } from '../../packages/p09/migrate.js';
+import { migrateP10 } from '../../packages/p10/migrate.js';
+import { Intervene } from '../../packages/p10/intervene.js';
 import type { ConnectorAck, ConnectorUpload } from '../../packages/contracts/v1.js';
 
 const BACKUP_CLI = fileURLToPath(new URL('../../apps/p02/backup.js', import.meta.url));
 const cmdEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '', LC_ALL: 'C' };
-const expectedCounts = { schema_migrations: 2, observations: 1, connector_cursors: 1, cases: 1, case_changes: 2 };
-const expectedPublicTables = 8;
+const expectedCounts = { schema_migrations: 6, observations: 1, connector_cursors: 1, cases: 1, case_changes: 2 };
+// labs, memberships, identity_bindings, hosted_sessions, schema_migrations, plus the manual schema tables.
+const expectedPublicTables = 10;
 const jsonValue = (value: unknown) => JSON.parse(JSON.stringify(value));
 
 async function readCaseViaApi(pool: pg.Pool, caseId: string) {
@@ -215,7 +222,7 @@ test('one local encrypted backup restores the exact record, cursor and checkpoin
         assert.deepEqual(sourceCursor, [{ lab_id: 'copperline', connector_id: 'stub', org_id: 'org-a',
           source: 'billing', cursor: 1, ref: ack.observation.ref }]);
         assert.deepEqual(sourceCounts, expectedCounts);
-        assert.deepEqual(await migrations(pool), [1, 2]);
+        assert.deepEqual(await migrations(pool), [1, 2, 20, 21, 22, 23]);
 
         const passphraseFile = join(root, 'test-passphrase');
         const wrongPassphraseFile = join(root, 'wrong-passphrase');
@@ -241,7 +248,7 @@ test('one local encrypted backup restores the exact record, cursor and checkpoin
         assert.equal(manifest.app.name, 'zoltra-ares');
         assert.equal(manifest.app.version, '0.1.0');
         assert.equal(manifest.app.contract, '1.0');
-        assert.deepEqual(manifest.app.schema_migrations, [1, 2]);
+        assert.deepEqual(manifest.app.schema_migrations, [1, 2, 20, 21, 22, 23]);
         assert.equal(manifest.app.node, process.version);
         assert.match(manifest.app.postgres_server_version, /^16\.14/);
         assert.match(manifest.app.pg_dump, /pg_dump/);
@@ -299,7 +306,7 @@ test('one local encrypted backup restores the exact record, cursor and checkpoin
           source: 'billing', cursor: 1, ref: ack.observation.ref }]);
         assert.deepEqual(restoredCounts, sourceCounts);
         assert.deepEqual(restoredCounts, expectedCounts);
-        assert.deepEqual(restoredMigrations, [1, 2]);
+        assert.deepEqual(restoredMigrations, [1, 2, 20, 21, 22, 23]);
 
         assert.deepEqual(await store.observation(operator, ack.observation.ref), sourceObservation);
         assert.deepEqual(jsonValue(await store.getCase(operator, opened.case_id)), caseRead);
@@ -567,4 +574,235 @@ test('one local encrypted backup restores the exact record, cursor and checkpoin
     assert.ok(receipt);
     await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + '\n', { mode: 0o600 });
   }
+});
+
+test('full profile backup restores P08-P10 state from one exported snapshot without a quiescent source', async (t) => {
+  const root = await mkdtemp('/tmp/ares-p02-full-proof-');
+  const targets: Target[] = [];
+  let sourceStateDir = '';
+  let receiverDir = '';
+  let sourceSocket = '';
+  try {
+    await disposableLab(async (store, pool) => {
+      await migrateP08(pool);
+      await migrateP09(pool);
+      await migrateP10(pool);
+      sourceStateDir = await mkdtemp('/tmp/ares-p02-state-');
+      receiverDir = await mkdtemp('/tmp/ares-p02-sock-');
+      sourceSocket = pool.options.host ?? '';
+      const token = randomUUID();
+      const scope = { ...connector, orgId: 'org-a', source: 'billing' };
+      let receiver: Awaited<ReturnType<typeof listenConnector>> | undefined;
+      try {
+        receiver = await listenConnector(receiverDir, store, { token, scope });
+        const client = await localConnector(receiverDir, sourceStateDir, token);
+        const upload: ConnectorUpload = { v: '1.0', cursor: 1, record: invoice('org-a', 18200) };
+        const ack = await client.upload(upload);
+        assert.equal(ack.accepted_cursor, 1);
+        const api = manualApi(store, operator);
+        let opened: any;
+        try {
+          const openResponse = await api.inject({ method: 'POST', url: '/api/v1/cases',
+            payload: { v: '1.0', request_id: 'p02-full-open', evidence_ref: ack.observation.ref } });
+          assert.equal(openResponse.statusCode, 201, openResponse.body);
+          opened = openResponse.json();
+        } finally { await api.close(); }
+        const intervene = new Intervene({ pool });
+        const draft = await intervene.saveDraft(operator, {
+          v: '1.0', request_id: 'p02-full-draft', case_id: opened.case_id,
+          object_kind: 'finding', object_ref: 'p02-draft-obj',
+          expected_draft_revision: 0, base_revision: opened.revision,
+          body: { note: 'full profile state', severity: 'high', confidence: 0.9 },
+        });
+        assert.equal(draft.draft_revision, 1);
+        await receiver.close();
+        receiver = undefined;
+
+        const passphraseFile = join(root, 'full-passphrase');
+        await writeFile(passphraseFile, randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
+        await chmod(passphraseFile, 0o600);
+        const backupPath = join(root, 'full-2026-12-22.p02backup');
+        const backup = cli(['backup', '--profile', 'full',
+          '--db-socket', sourceSocket, '--db-port', '5432', '--db-user', 'ares_fixture', '--db-name', 'postgres',
+          '--output', backupPath, '--passphrase-file', passphraseFile]);
+        assert.equal(backup.status, 'ok');
+        assert.equal(backup.manifest.profile, 'full');
+        assert.deepEqual(backup.manifest.app.schema_migrations, [1, 2, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23]);
+        assert.equal(backup.manifest.state.cursor, 1);
+        assert.equal(backup.manifest.state.ref, ack.observation.ref);
+        assert.equal(backup.manifest.state.checkpoint.duplicate, false);
+        assert.equal(backup.manifest.state.counts.observations, 1);
+        assert.equal(backup.manifest.state.counts.connector_cursors, 1);
+        assert.equal(backup.manifest.state.counts.cases, 1);
+        assert.equal(backup.manifest.state.counts.p10_drafts, 1);
+        assert.equal(backup.manifest.state.counts.p10_draft_requests, 1);
+
+        const target = await freshTarget(targets);
+        const restored = cli(['restore', '--backup', backupPath, '--passphrase-file', passphraseFile,
+          '--db-socket', target.root, '--db-port', '5432', '--db-user', 'ares_fixture', '--db-name', 'postgres',
+          '--state-dir', target.state]);
+        assert.equal(restored.status, 'ok');
+        assert.equal(restored.availability.available, true);
+        assert.equal(restored.availability.cursor, 1);
+        assert.equal(restored.availability.observation_ref, ack.observation.ref);
+        assert.deepEqual(restored.restored.schema_migrations, [1, 2, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23]);
+        assert.deepEqual(restored.restored.counts, backup.manifest.state.counts);
+        const restoredCheckpoint = await readCheckpoint(target.state);
+        assert.equal(restoredCheckpoint?.accepted_cursor, 1);
+        assert.deepEqual(restoredCheckpoint?.observation, ack.observation);
+        const restoredIntervene = new Intervene({ pool: target.pool });
+        const drafts = await restoredIntervene.listDrafts(operator, { case_id: opened.case_id });
+        assert.equal(drafts.drafts.length, 1);
+        assert.equal(drafts.drafts[0]!.draft_revision, 1);
+        assert.deepEqual(drafts.drafts[0]!.body, draft.body);
+        assert.equal(drafts.drafts[0]!.updated_by, operator.principalId);
+        const restoredCase = await readCaseViaApi(target.pool, opened.case_id);
+        assert.equal(restoredCase.case.case_id, opened.case_id);
+        assert.equal(restoredCase.case.revision, opened.revision);
+        assert.equal(restoredCase.case.owner, operator.principalId);
+        // Source stays untouched by backup and restore.
+        assert.deepEqual(await migrations(pool), [1, 2, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23]);
+        t.diagnostic(`full-profile backup sha256=${backup.backup_sha256} migrations=10 drafts=1 restored=${opened.case_id}`);
+      } finally {
+        if (receiver) await receiver.close();
+      }
+    });
+  } finally {
+    for (const target of targets) await target.stop().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    for (const directory of [receiverDir, sourceStateDir]) {
+      if (directory) rmSync(directory, { recursive: true, force: true });
+    }
+  }
+  assert.equal(existsSync(root), false);
+  assert.equal(sourceSocket ? existsSync(sourceSocket) : true, false);
+});
+
+test('legacy p02 backup without migration 20 restores, then core migrate upgrades memberships in place', async (t) => {
+  const root = await mkdtemp('/tmp/ares-p02-legacy-proof-');
+  const targets: Target[] = [];
+  let sourceStateDir = '';
+  let receiverDir = '';
+  let sourceSocket = '';
+  try {
+    await disposableRawCluster(async (pool) => {
+      await applyLegacyCoreSchema(pool, 2);
+      const legacyColumns = await pool.query(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema='public' AND table_name='memberships' AND column_name='revoked_at'`);
+      assert.equal(legacyColumns.rowCount, 0, 'legacy schema has no revoked_at before migrate');
+      assert.deepEqual(await migrations(pool), [1, 2]);
+      await pool.query(`
+        INSERT INTO labs VALUES ('copperline');
+        INSERT INTO memberships VALUES
+          ('copperline','analyst','operator'), ('copperline','viewer','viewer'), ('copperline','admin','owner');
+        INSERT INTO connector_scopes VALUES ('copperline','stub','org-a','billing');
+      `);
+      sourceStateDir = await mkdtemp('/tmp/ares-p02-state-');
+      receiverDir = await mkdtemp('/tmp/ares-p02-sock-');
+      sourceSocket = pool.options.host ?? '';
+      const token = randomUUID();
+      const scope = { ...connector, orgId: 'org-a', source: 'billing' };
+      const legacyStore = new Store(pool);
+      let receiver: Awaited<ReturnType<typeof listenConnector>> | undefined;
+      try {
+        receiver = await listenConnector(receiverDir, legacyStore, { token, scope });
+        const client = await localConnector(receiverDir, sourceStateDir, token);
+        const upload: ConnectorUpload = { v: '1.0', cursor: 1, record: invoice('org-a', 18200) };
+        const ack = await client.upload(upload);
+        assert.equal(ack.accepted_cursor, 1);
+        await receiver.close();
+        receiver = undefined;
+
+        // Pre-upgrade case row written directly against the legacy schema.
+        const legacyCaseId = randomUUID();
+        await pool.query(`INSERT INTO cases
+          (lab_id, case_id, org_id, source, native_invoice_id, evidence_ref, owner, revision, status)
+          VALUES ('copperline',$1,'org-a','billing','INV-0042',$2,'analyst',0,'open')`,
+        [legacyCaseId, ack.observation.ref]);
+
+        const passphraseFile = join(root, 'legacy-passphrase');
+        await writeFile(passphraseFile, randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
+        await chmod(passphraseFile, 0o600);
+        const backupPath = join(root, 'legacy-2026-12-21.p02backup');
+        const backup = cli(['backup',
+          '--db-socket', sourceSocket, '--db-port', '5432', '--db-user', 'ares_fixture', '--db-name', 'postgres',
+          '--checkpoint-dir', sourceStateDir, '--output', backupPath, '--passphrase-file', passphraseFile]);
+        assert.equal(backup.status, 'ok');
+        assert.deepEqual(backup.manifest.app.schema_migrations, [1, 2]);
+
+        const target = await freshTarget(targets);
+        const restored = cli(['restore', '--backup', backupPath, '--passphrase-file', passphraseFile,
+          '--db-socket', target.root, '--db-port', '5432', '--db-user', 'ares_fixture', '--db-name', 'postgres',
+          '--state-dir', target.state]);
+        assert.equal(restored.status, 'ok');
+        assert.equal(restored.availability.available, true);
+        assert.deepEqual(restored.restored.schema_migrations, [1, 2]);
+        assert.deepEqual(await readCheckpoint(target.state), ack);
+        const beforeUpgrade = await target.pool.query(
+          `SELECT column_name FROM information_schema.columns
+           WHERE table_schema='public' AND table_name='memberships' AND column_name='revoked_at'`);
+        assert.equal(beforeUpgrade.rowCount, 0, 'restored legacy dump has no revoked_at before migrate');
+
+        await migrate(target.pool);
+        await migrate(target.pool);
+        assert.deepEqual(await migrations(target.pool), [1, 2, 20, 21, 22, 23]);
+        const afterUpgrade = await target.pool.query<{ data_type: string; is_nullable: string }>(
+          `SELECT data_type, is_nullable FROM information_schema.columns
+           WHERE table_schema='public' AND table_name='memberships' AND column_name='revoked_at'`);
+        assert.deepEqual(afterUpgrade.rows,
+          [{ data_type: 'timestamp with time zone', is_nullable: 'YES' }]);
+        const existingMembers = await target.pool.query<{ principal_id: string; revoked_at: Date | null }>(
+          'SELECT principal_id, revoked_at FROM memberships ORDER BY principal_id');
+        assert.equal(existingMembers.rows.some((row) => row.revoked_at !== null), false);
+
+        const restoredStore = new Store(target.pool);
+        const api = manualApi(restoredStore, operator);
+        try {
+          const me = await api.inject({ method: 'GET', url: '/api/v1/me' });
+          assert.equal(me.statusCode, 200, me.body);
+          assert.equal(me.json().role, 'operator');
+          assert.deepEqual(await restoredStore.observation(operator, ack.observation.ref), ack.observation);
+          const legacyCase = await api.inject({ method: 'GET', url: `/api/v1/cases/${legacyCaseId}` });
+          assert.equal(legacyCase.statusCode, 200, legacyCase.body);
+          assert.equal(legacyCase.json().case.owner, 'analyst');
+          assert.equal(legacyCase.json().case.revision, 0);
+          const followUp = await restoredStore.ingest(connector, {
+            ...invoice('org-a', 18201), native_id: 'ticket-legacy-43',
+          });
+          const opened = await api.inject({ method: 'POST', url: '/api/v1/cases',
+            payload: { v: '1.0', request_id: 'legacy-backup-open', evidence_ref: followUp.ref } });
+          assert.equal(opened.statusCode, 201, opened.body);
+          const openedCaseId = opened.json().case_id as string;
+
+          await target.pool.query(
+            `UPDATE memberships SET revoked_at = clock_timestamp() WHERE lab_id='copperline' AND principal_id='analyst'`);
+          const blocked = await api.inject({ method: 'POST', url: `/api/v1/cases/${openedCaseId}/changes`,
+            payload: { v: '1.0', request_id: 'legacy-backup-write', kind: 'resolve', expected_revision: 0,
+              disposition: 'routine_dispute',
+              reason: 'Revoked member must be refused after the legacy restore upgrade.' } });
+          assert.equal(blocked.statusCode, 403, blocked.body);
+          assert.deepEqual(blocked.json(), { error: 'membership_required' });
+          const { rows: [owned] } = await target.pool.query<{ owner: string }>(
+            'SELECT owner FROM cases WHERE lab_id=$1 AND case_id::text=$2', ['copperline', openedCaseId]);
+          assert.equal(owned?.owner, 'analyst');
+          assert.deepEqual(await cursorRows(target.pool), [{ lab_id: 'copperline', connector_id: 'stub',
+            org_id: 'org-a', source: 'billing', cursor: 1, ref: ack.observation.ref }]);
+        } finally {
+          await api.close();
+        }
+        t.diagnostic(`legacy backup restored [1,2], migrated [1,2,20,21,22]; restored case=${legacyCaseId}`);
+      } finally {
+        if (receiver) await receiver.close();
+      }
+    });
+  } finally {
+    for (const target of targets) await target.stop().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+    for (const directory of [receiverDir, sourceStateDir]) {
+      if (directory) rmSync(directory, { recursive: true, force: true });
+    }
+  }
+  assert.equal(existsSync(root), false);
+  assert.equal(sourceSocket ? existsSync(sourceSocket) : true, false);
 });

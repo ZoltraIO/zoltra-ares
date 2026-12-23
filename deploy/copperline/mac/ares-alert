@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Single alert sink for the ARES Copperline lab.
+
+Usage: ares-alert <category> <message> [--details JSON]
+
+Appends one JSON line to alerts/alerts.jsonl (mode 0600), sends a best-effort
+system log line and a desktop notification. Categories are fixed so every
+watcher and backup source reports through the same recorded path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+CATEGORIES = (
+    "host_availability",
+    "disk",
+    "inodes",
+    "oom",
+    "service_failure",
+    "checkpoint_lag",
+    "backup_age",
+    "backup_failure",
+    "restore_verification_failure",
+)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("category", choices=CATEGORIES)
+    parser.add_argument("message")
+    parser.add_argument("--details", default=None)
+    args = parser.parse_args()
+
+    details = None
+    if args.details:
+        try:
+            details = json.loads(args.details)
+        except ValueError:
+            details = {"raw": args.details}
+
+    root = Path(os.environ.get("ARES_P02_BACKUP_ROOT") or (Path.home() / ".ares-p02-backup"))
+    alerts_dir = root / "alerts"
+    alerts_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+        os.chmod(alerts_dir, 0o700)
+    except OSError:
+        pass
+    alerts_file = alerts_dir / "alerts.jsonl"
+    entry = {
+        "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "category": args.category,
+        "message": args.message,
+    }
+    if details is not None:
+        entry["details"] = details
+    line = json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n"
+    fd = os.open(alerts_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+    try:
+        subprocess.run(
+            ["/usr/bin/logger", "-t", "ares-alert", f"{args.category}: {args.message}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+    if os.environ.get("ARES_ALERT_DISABLE_UI") != "1":
+        try:
+            text = json.dumps(args.message[:180])
+            subprocess.run(
+                [
+                    "/usr/bin/osascript",
+                    "-e",
+                    f'display notification {text} with title "ARES Copperline alert"',
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    sys.stdout.write(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ares.copperline.backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__BIN__/ares-backup.py</string>
+    <string>--root</string>
+    <string>__ROOT__</string>
+    <string>--host</string>
+    <string>__HOST__</string>
+    <string>--gpg</string>
+    <string>__GPG__</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__PATH__</string>
+    <key>ARES_P02_BACKUP_ROOT</key>
+    <string>__ROOT__</string>
+    <key>ARES_COPPERLINE_HOST</key>
+    <string>__HOST__</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>15</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__LOGS__/backup.launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOGS__/backup.launchd.err.log</string>
+</dict>
+</plist>

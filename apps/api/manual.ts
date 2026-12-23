@@ -6,13 +6,43 @@ import { Id, OpenCase, ResolveCase, EvidenceQuery, EvidencePage, Observation, Ca
   type EvidenceQuery as Query } from '../../packages/contracts/v1.js';
 import { Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
 import {
-  CaseLinksRead, DefenderStatus, DefenderTurnView, JobChainsRead, ObservationTurnRequest,
-  StaffQuestionsRead,
+  CaseLinkClaim, CaseLinkClaimInput, CaseLinksRead, DefenderSourceBatchView, DefenderStatus,
+  DefenderTurnView, InquiriesRead, InquiryRequestInput, InquirySynthesisInput, InquirySynthesisView,
+  InquiryView, JobChainsRead, ObservationTurnRequest, StaffQuestionsRead,
 } from '../../packages/contracts/p06.js';
 import type { DefenderTurns } from '../../packages/p06/turns.js';
+import type { DefenderBatches } from '../../packages/p06/batches.js';
 import type { CaseLinks } from '../../packages/p06/links.js';
 import type { JobChains } from '../../packages/p06/job-chain.js';
 import type { StaffQuestions } from '../../packages/p06/staff-questions.js';
+import { BehaviorMappingRead } from '../../packages/contracts/p07.js';
+import {
+  CoverageQuery, CoverageRead, CoverageTechniqueCasesRead,
+} from '../../packages/contracts/p07-coverage.js';
+import type { FrameworkMappings } from '../../packages/p07/mappings.js';
+import type { FrameworkCoverage } from '../../packages/p07/coverage.js';
+import type {
+  LabFrameworkCoverage, LabFrameworkMappings,
+} from '../../packages/p07/lab-coverage.js';
+import {
+  ActionDecisionInput, ActionRequestInput, ActionView, ActionsRead, AuthorityChangeInput,
+  AuthorityView, DefenderCaseTurnsRead, DefenderToolCatalog, DefenderToolTurnView,
+  PauseChangeInput, PauseStateView, RecheckInput, RecoveryInput, StandingGrant, ToolTurnRequest,
+} from '../../packages/contracts/p08.js';
+import type { BoundedActions } from '../../packages/p08/actions.js';
+import type { ToolTurns } from '../../packages/p08/tool-turns.js';
+import { CaseBillingRead, ChargeInput, ChargeView, P09Id } from '../../packages/contracts/p09.js';
+import type { PaymentBridge } from '../../packages/p09/bridge.js';
+import {
+  ActionStateView, CaseStateView, ChatMessageInput, ChatMessageView, ConversationQuery,
+  ConversationRead, DraftInput, DraftsQuery, DraftsRead, DraftView, FindingInput, FindingView,
+  FindingsRead, GrantHistoryRead, HandoffAckInput, HandoffInput, HandoffView, HandoffsRead,
+  PrecedentCheckInput, PrecedentHistoryRead, PrecedentInput, PrecedentMatchView, PrecedentPreview,
+  PrecedentPreviewInput, PrecedentRevisionInput, PrecedentRevokeInput, PrecedentView, PrecedentsRead,
+  TakeoverInput, TakeoverView,
+} from '../../packages/contracts/p10.js';
+import type { Intervene } from '../../packages/p10/intervene.js';
+import type { Inquiries } from '../../packages/p06/inquiries.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 
@@ -20,7 +50,12 @@ const params = Type.Object({ id: Id }, { additionalProperties: false });
 // Only in-process injection is exposed; this is not a hosted authentication adapter.
 export function manualApi(
   store: Store, actor: Member, defenderTurns?: DefenderTurns, caseLinks?: CaseLinks,
-  jobChains?: JobChains, staffQuestions?: StaffQuestions,
+  jobChains?: JobChains, staffQuestions?: StaffQuestions, boundedActions?: BoundedActions,
+  toolTurns?: ToolTurns, paymentBridge?: PaymentBridge,
+  frameworkMappings?: FrameworkMappings | LabFrameworkMappings,
+  frameworkCoverage?: FrameworkCoverage | LabFrameworkCoverage,
+  intervene?: Intervene, inquiries?: Inquiries,
+  defenderBatches?: DefenderBatches,
 ) {
   const identity = Object.freeze({ ...actor });
   const app = Fastify({ ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } } });
@@ -52,6 +87,12 @@ export function manualApi(
       if (!caseLinks) throw new Rejection(503, 'links_unavailable');
       return caseLinks.linksForCase(identity, req.params.id);
     });
+  app.post<{ Body: CaseLinkClaimInput }>('/api/v1/case-links',
+    { schema: { body: CaseLinkClaimInput, response: { 200: CaseLinkClaim } } },
+    (req) => {
+      if (!caseLinks) throw new Rejection(503, 'links_unavailable');
+      return caseLinks.recordClaim(identity, req.body);
+    });
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/job-chain',
     { schema: { params, response: { 200: JobChainsRead } } },
     (req) => {
@@ -64,6 +105,100 @@ export function manualApi(
       if (!staffQuestions) throw new Rejection(503, 'staff_questions_unavailable');
       return staffQuestions.questionsForCase(identity, req.params.id);
     });
+  app.get('/api/v1/authority', { schema: { response: { 200: AuthorityView } } }, () => {
+    if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+    return boundedActions.authority(identity);
+  });
+  app.post<{ Body: AuthorityChangeInput }>('/api/v1/authority/changes',
+    { schema: { body: AuthorityChangeInput, response: { 200: StandingGrant } } },
+    (req) => {
+      if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+      return boundedActions.changeAuthority(identity, req.body);
+    });
+  app.get('/api/v1/actions', { schema: { response: { 200: ActionsRead } } }, () => {
+    if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+    return boundedActions.listActions(identity);
+  });
+  app.get<{ Params: { id: string } }>('/api/v1/actions/:id',
+    { schema: { params, response: { 200: ActionView } } },
+    (req) => {
+      if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+      return boundedActions.getAction(identity, req.params.id);
+    });
+  app.post<{ Params: { id: string }; Body: ActionRequestInput }>('/api/v1/cases/:id/requests',
+    { schema: { params, body: ActionRequestInput, response: { 200: ActionView } } },
+    (req) => {
+      if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+      return boundedActions.requestAction(identity, req.params.id, req.body);
+    });
+  app.post<{ Params: { id: string }; Body: ActionDecisionInput }>('/api/v1/actions/:id/decisions',
+    { schema: { params, body: ActionDecisionInput, response: { 200: ActionView } } },
+    (req) => {
+      if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+      return boundedActions.decideAction(identity, req.params.id, req.body);
+    });
+  app.get('/api/v1/pauses', { schema: { response: { 200: PauseStateView } } }, () => {
+    if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+    return boundedActions.pauseState(identity);
+  });
+  app.post<{ Body: PauseChangeInput }>('/api/v1/pauses',
+    { schema: { body: PauseChangeInput, response: { 200: PauseStateView } } },
+    (req) => {
+      if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+      return boundedActions.changePause(identity, req.body);
+    });
+  app.post<{ Params: { id: string }; Body: RecheckInput }>('/api/v1/actions/:id/rechecks',
+    { schema: { params, body: RecheckInput, response: { 200: ActionView } } },
+    (req) => {
+      if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+      return boundedActions.recheckAction(identity, req.params.id, req.body);
+    });
+  app.post<{ Params: { id: string }; Body: RecoveryInput }>('/api/v1/actions/:id/recovery',
+    { schema: { params, body: RecoveryInput, response: { 200: ActionView } } },
+    (req) => {
+      if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
+      return boundedActions.recoverAction(identity, req.params.id, req.body);
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/frameworks/behaviors/:id',
+    { schema: { params, response: { 200: BehaviorMappingRead } } },
+    (req) => {
+      if (!frameworkMappings) throw new Rejection(503, 'mappings_unavailable');
+      return frameworkMappings.mappingFor(identity, req.params.id);
+    });
+  app.get<{ Querystring: CoverageQuery }>('/api/v1/coverage',
+    {
+      schema: {
+        querystring: CoverageQuery,
+        response: { 200: Type.Union([CoverageRead, CoverageTechniqueCasesRead]) },
+      },
+    },
+    (req) => {
+      if (!frameworkCoverage) throw new Rejection(503, 'coverage_unavailable');
+      if ('framework' in req.query) {
+        return frameworkCoverage.casesFor(identity, req.query);
+      }
+      return frameworkCoverage.coverageFor(identity);
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/inquiries',
+    { schema: { params, response: { 200: InquiriesRead } } },
+    (req) => {
+      if (!inquiries) throw new Rejection(503, 'inquiries_unavailable');
+      return inquiries.inquiriesForCase(identity, req.params.id);
+    });
+  app.post<{ Params: { id: string }; Body: InquiryRequestInput }>('/api/v1/cases/:id/inquiries',
+    { schema: { params, body: InquiryRequestInput, response: { 200: InquiryView } } },
+    (req) => {
+      if (!inquiries) throw new Rejection(503, 'inquiries_unavailable');
+      if (req.body.case_id !== req.params.id) throw new Rejection(422, 'invalid_request');
+      return inquiries.start(identity, req.body);
+    });
+  app.post<{ Params: { id: string }; Body: InquirySynthesisInput }>('/api/v1/inquiries/:id/synthesis',
+    { schema: { params, body: InquirySynthesisInput, response: { 200: InquirySynthesisView } } },
+    (req) => {
+      if (!inquiries) throw new Rejection(503, 'inquiries_unavailable');
+      if (req.body.inquiry_id !== req.params.id) throw new Rejection(422, 'invalid_request');
+      return inquiries.recordSynthesis(identity, req.body);
+    });
   app.post<{ Body: Open }>('/api/v1/cases', { schema: { body: OpenCase } },
     async (req, reply) => reply.code(201).send(await store.changeCase(identity, req.body)));
   app.post<{ Params: { id: string }; Body: Resolve }>('/api/v1/cases/:id/changes',
@@ -75,6 +210,12 @@ export function manualApi(
     return { v: '1.0' as const, lab_id: identity.labId, mode: 'manual' as const, live: false as const,
       connection: 'disconnected' as const, checked_at: null };
   });
+  app.get<{ Params: { id: string } }>('/api/v1/defender/sources/:id',
+    { schema: { params, response: { 200: DefenderSourceBatchView } } },
+    (req) => {
+      if (!defenderBatches) throw new Rejection(503, 'batches_unavailable');
+      return defenderBatches.view(identity, req.params.id);
+    });
   app.post<{ Body: ObservationTurnRequest }>('/api/v1/defender/turns',
     { schema: { body: ObservationTurnRequest, response: { 202: DefenderTurnView } } },
     async (req, reply) => {
@@ -94,6 +235,123 @@ export function manualApi(
       const result = await defenderTurns.cancelTurn(identity, req.params.id);
       return reply.code(result.status).send(result.view);
     });
+  app.get('/api/v1/defender/tools', { schema: { response: { 200: DefenderToolCatalog } } }, () => {
+    if (!toolTurns) throw new Rejection(503, 'tool_turns_unavailable');
+    return toolTurns.catalog(identity);
+  });
+  app.post<{ Body: ToolTurnRequest }>('/api/v1/defender/tool-turns',
+    { schema: { body: ToolTurnRequest, response: { 202: DefenderToolTurnView } } },
+    async (req, reply) => {
+      if (!toolTurns) throw new Rejection(503, 'tool_turns_unavailable');
+      return reply.code(202).send(await toolTurns.createToolTurn(identity, req.body));
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/defender/tool-turns/:id',
+    { schema: { params, response: { 200: DefenderToolTurnView } } },
+    (req) => {
+      if (!toolTurns) throw new Rejection(503, 'tool_turns_unavailable');
+      return toolTurns.pollToolTurn(identity, req.params.id);
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/defender-turns',
+    { schema: { params, response: { 200: DefenderCaseTurnsRead } } },
+    (req) => {
+      if (!toolTurns) throw new Rejection(503, 'tool_turns_unavailable');
+      return toolTurns.caseTurns(identity, req.params.id);
+    });
+  app.post<{ Body: ChargeInput }>('/api/v1/charges',
+    { schema: { body: ChargeInput, response: { 200: ChargeView } } },
+    (req) => {
+      if (!paymentBridge) throw new Rejection(503, 'billing_unavailable');
+      return paymentBridge.createCharge(identity, req.body);
+    });
+  const chargeParams = Type.Object({ ref: P09Id }, { additionalProperties: false });
+  app.get<{ Params: { ref: string } }>('/api/v1/charges/:ref',
+    { schema: { params: chargeParams, response: { 200: ChargeView } } },
+    (req) => {
+      if (!paymentBridge) throw new Rejection(503, 'billing_unavailable');
+      return paymentBridge.getCharge(identity, req.params.ref);
+    });
+  app.post<{ Params: { ref: string } }>('/api/v1/charges/:ref/refreshes',
+    { schema: { params: chargeParams, response: { 200: ChargeView } } },
+    (req) => {
+      if (!paymentBridge) throw new Rejection(503, 'billing_unavailable');
+      return paymentBridge.refreshCharge(identity, req.params.ref);
+    });
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/billing',
+    { schema: { params, response: { 200: CaseBillingRead } } },
+    (req) => {
+      if (!paymentBridge) throw new Rejection(503, 'billing_unavailable');
+      return paymentBridge.caseBilling(identity, req.params.id);
+    });
+  // ---------- P10: intervene, save context, hand off ----------
+  const needIntervene = () => {
+    if (!intervene) throw new Rejection(503, 'intervene_unavailable');
+    return intervene;
+  };
+  app.post<{ Params: { id: string }; Body: TakeoverInput }>('/api/v1/cases/:id/takeover',
+    { schema: { params, body: TakeoverInput, response: { 200: TakeoverView } } },
+    (req) => needIntervene().takeOver(identity, req.params.id, req.body));
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/state',
+    { schema: { params, response: { 200: CaseStateView } } },
+    (req) => needIntervene().caseState(identity, req.params.id));
+  app.get<{ Params: { id: string } }>('/api/v1/actions/:id/state',
+    { schema: { params, response: { 200: ActionStateView } } },
+    (req) => needIntervene().actionState(identity, req.params.id));
+  const grantParams = Type.Object({ id: Id }, { additionalProperties: false });
+  app.get<{ Params: { id: string } }>('/api/v1/grants/:id/revisions',
+    { schema: { params: grantParams, response: { 200: GrantHistoryRead } } },
+    (req) => needIntervene().grantHistory(identity, req.params.id));
+  app.post<{ Body: PrecedentPreviewInput }>('/api/v1/precedents/previews',
+    { schema: { body: PrecedentPreviewInput, response: { 200: PrecedentPreview } } },
+    (req) => needIntervene().previewPrecedent(identity, req.body));
+  app.post<{ Body: PrecedentInput }>('/api/v1/precedents',
+    { schema: { body: PrecedentInput, response: { 200: PrecedentView } } },
+    (req) => needIntervene().createPrecedent(identity, req.body));
+  app.get('/api/v1/precedents', { schema: { response: { 200: PrecedentsRead } } },
+    () => needIntervene().listPrecedents(identity));
+  app.get<{ Params: { id: string } }>('/api/v1/precedents/:id/history',
+    { schema: { params: grantParams, response: { 200: PrecedentHistoryRead } } },
+    (req) => needIntervene().precedentHistory(identity, req.params.id));
+  app.post<{ Params: { id: string }; Body: PrecedentRevisionInput }>('/api/v1/precedents/:id/revisions',
+    { schema: { params: grantParams, body: PrecedentRevisionInput, response: { 200: PrecedentView } } },
+    (req) => needIntervene().revisePrecedent(identity, req.params.id, req.body));
+  app.post<{ Params: { id: string }; Body: PrecedentRevokeInput }>('/api/v1/precedents/:id/revocations',
+    { schema: { params: grantParams, body: PrecedentRevokeInput, response: { 200: PrecedentView } } },
+    (req) => needIntervene().revokePrecedent(identity, req.params.id, req.body));
+  app.post<{ Body: PrecedentCheckInput }>('/api/v1/precedents/checks',
+    { schema: { body: PrecedentCheckInput, response: { 200: PrecedentMatchView } } },
+    (req) => needIntervene().checkPrecedents(identity, req.body));
+  app.post<{ Params: { id: string }; Body: FindingInput }>('/api/v1/cases/:id/findings',
+    { schema: { params, body: FindingInput, response: { 200: FindingView } } },
+    (req) => needIntervene().createFinding(identity, req.params.id, req.body));
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/findings',
+    { schema: { params, response: { 200: FindingsRead } } },
+    (req) => needIntervene().findingsForCase(identity, req.params.id));
+  app.post<{ Params: { id: string }; Body: FindingInput }>('/api/v1/findings/:id/corrections',
+    { schema: { params: grantParams, body: FindingInput, response: { 200: FindingView } } },
+    (req) => needIntervene().correctFinding(identity, req.params.id, req.body));
+  app.get<{ Querystring: ConversationQuery }>('/api/v1/conversations',
+    { schema: { querystring: ConversationQuery, response: { 200: ConversationRead } } },
+    (req) => needIntervene().conversation(identity, req.query));
+  app.post<{ Body: ChatMessageInput }>('/api/v1/conversations/messages',
+    { schema: { body: ChatMessageInput, response: { 200: ChatMessageView } } },
+    (req) => needIntervene().postMessage(identity, req.body));
+  app.post<{ Body: DraftInput }>('/api/v1/drafts',
+    { schema: { body: DraftInput, response: { 200: DraftView } } },
+    (req) => needIntervene().saveDraft(identity, req.body));
+  app.get<{ Querystring: DraftsQuery }>('/api/v1/drafts',
+    { schema: { querystring: DraftsQuery, response: { 200: DraftsRead } } },
+    (req) => needIntervene().listDrafts(identity, req.query));
+  app.post<{ Body: HandoffInput }>('/api/v1/handoffs',
+    { schema: { body: HandoffInput, response: { 200: HandoffView } } },
+    (req) => needIntervene().createHandoff(identity, req.body));
+  app.get('/api/v1/handoffs', { schema: { response: { 200: HandoffsRead } } },
+    () => needIntervene().listHandoffs(identity));
+  app.get<{ Params: { id: string } }>('/api/v1/handoffs/:id',
+    { schema: { params: grantParams, response: { 200: HandoffView } } },
+    (req) => needIntervene().getHandoff(identity, req.params.id));
+  app.post<{ Params: { id: string }; Body: HandoffAckInput }>('/api/v1/handoffs/:id/acknowledgements',
+    { schema: { params: grantParams, body: HandoffAckInput, response: { 200: HandoffView } } },
+    (req) => needIntervene().acknowledgeHandoff(identity, req.params.id, req.body));
   return {
     inject: (options: string | InjectOptions) => app.inject(options),
     close: () => app.close(),

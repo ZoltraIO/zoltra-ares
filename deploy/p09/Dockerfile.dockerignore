@@ -1,0 +1,10 @@
+# Exclude local secrets/output from the build context; frappe/ and plugin/ are the only
+# build-context directories copied by the Dockerfiles.
+.p09-private/
+p09.env
+secrets.env
+*.env
+*.log
+__pycache__/
+*.pyc
+.DS_Store

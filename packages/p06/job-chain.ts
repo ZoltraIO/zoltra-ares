@@ -139,7 +139,7 @@ export class JobChains {
 
   private async role(db: PoolClient, actor: Member, write = false) {
     const { rows: [membership] } = await db.query<{ role: 'viewer' | 'operator' | 'owner' }>(
-      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 FOR SHARE',
+      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 AND revoked_at IS NULL FOR SHARE',
       [actor.labId, actor.principalId],
     );
     if (!membership || (write && membership.role === 'viewer'))

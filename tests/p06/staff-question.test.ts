@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -92,7 +92,7 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
     assert.deepEqual(
       (await pool.query<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version'))
         .rows.map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23],
     );
     await pool.query(`
       INSERT INTO labs VALUES ('copperline'), ('other-lab');
@@ -172,6 +172,44 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
       }
       assert.throws(() => openRigMessageDeliverer({ rigBin: ' ' }), { message: 'invalid_rig_bin' });
 
+      const approvedReceiver = (overrides: Record<string, unknown> = {}) => ({
+        canonicalSessionName: 'desk-finance@copperline',
+        rigName: 'copperline',
+        nodeKind: 'agent',
+        attachmentType: 'tmux',
+        runtime: 'hermes',
+        sessionStatus: 'running',
+        startupStatus: 'ready',
+        lifecycleState: 'running',
+        occupantLifecycle: 'active',
+        intentionallyStopped: false,
+        communityHarness: {
+          harness: 'hermes',
+          community: true,
+          testedByOpenRig: false,
+          maintainer: 'Ares OpenRig proof run',
+          limits: [],
+          identity: 'named by OpenRig, not observed',
+          namedConversation: 'openrig-desk-finance-copperline-1',
+          needsInput: 'from structured activity and screen observations',
+        },
+        identityVerdict: {
+          nodeId: 'node-finance',
+          verdict: 'unconfirmed',
+          evidenceSource: 'pane_process',
+          reason: 'process_identity_unconfirmed',
+          evidence: {
+            registeredPane: '%0', observedPid: 123, observedCommand: 'hermes', matchedLayer: null,
+          },
+          sessionName: 'desk-finance@copperline',
+          observedAt: '2026-12-22T07:41:40.000Z',
+        },
+        ...overrides,
+      });
+      const psOk = (nodes: unknown): StaffCommandResult => ({
+        code: 0, stdout: JSON.stringify(nodes), stderr: '', signal: null, error: null,
+      });
+
       const tempRoot = await mkdtemp(join(tmpdir(), 'ares-p06-staff-native-'));
       try {
         let capturedArgv: string[] = [];
@@ -179,10 +217,13 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
         let capturedPath = '';
         let capturedText = '';
         let capturedMode = 0;
+        const calls: Array<{ argv: string[]; env: NodeJS.ProcessEnv }> = [];
         const deliver = openRigMessageDeliverer({
           rigBin: '/pinned/rig', tempRoot,
           baseEnv: { PATH: process.env.PATH, OPENRIG_SESSION_NAME: 'old', RIGGED_SESSION_NAME: 'legacy' },
           runner: async (argv, env): Promise<StaffCommandResult> => {
+            calls.push({ argv, env });
+            if (argv[1] === 'ps') return psOk([approvedReceiver()]);
             capturedArgv = argv;
             capturedEnv = env;
             capturedPath = argv[argv.indexOf('--text-file') + 1];
@@ -200,6 +241,13 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
           text: 'Question text\nwith second line',
         });
         assert.deepEqual(delivered, { status: 'delivered' });
+        assert.equal(calls.length, 2);
+        assert.deepEqual(calls[0]!.argv, [
+          '/pinned/rig', 'ps', '--nodes', '--rig', 'copperline',
+          '--session', 'desk-finance@copperline', '--json', '--full',
+        ]);
+        assert.equal(calls[0]!.env.OPENRIG_SESSION_NAME, 'zoltra@copperline');
+        assert.equal(calls[0]!.env.RIGGED_SESSION_NAME, undefined);
         assert.deepEqual(capturedArgv.slice(0, 3),
           ['/pinned/rig', 'send', 'desk-finance@copperline']);
         assert.equal(capturedArgv.includes('--text-file'), true);
@@ -215,7 +263,9 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
 
         const outcomeMapper = (stdout: string) => openRigMessageDeliverer({
           rigBin: '/pinned/rig', tempRoot,
-          runner: async () => ({ code: 0, stdout, stderr: '', signal: null, error: null }),
+          runner: async (argv) => argv[1] === 'ps'
+            ? psOk([approvedReceiver()])
+            : { code: 0, stdout, stderr: '', signal: null, error: null },
         });
         const request = {
           destination: 'desk-finance@copperline', sender: 'zoltra@copperline', text: 'q',
@@ -251,9 +301,9 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
         };
         await expectFailure(openRigMessageDeliverer({
           rigBin: '/pinned/rig', tempRoot,
-          runner: async () => ({
-            code: 1, stdout: '', stderr: 'rig daemon unavailable\n', signal: null, error: null,
-          }),
+          runner: async (argv) => argv[1] === 'ps'
+            ? psOk([approvedReceiver()])
+            : { code: 1, stdout: '', stderr: 'rig daemon unavailable\n', signal: null, error: null },
         }), 'message_delivery_failed', /rig daemon unavailable/);
         await expectFailure(outcomeMapper('not-json'), 'message_response_invalid');
         await expectFailure(outcomeMapper('[]'), 'message_response_invalid');
@@ -272,11 +322,109 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
         await expectFailure(badDestination, 'invalid_destination');
         await expectFailure(badSender, 'invalid_sender');
 
+        // Pre-send receiver check: any absent, unknown, unsafe or malformed consumer fails closed
+        // with zero `rig send` call and zero temp question file written.
+        const expectPreflightRefusal = async (
+          psResult: StaffCommandResult, code: string, detail?: RegExp,
+        ) => {
+          const seen: string[][] = [];
+          const deliverer = openRigMessageDeliverer({
+            rigBin: '/pinned/rig', tempRoot,
+            runner: async (argv) => {
+              seen.push(argv);
+              return psResult;
+            },
+          });
+          await expectFailure(deliverer, code, detail);
+          assert.equal(seen.length, 1, 'refusal must stop before rig send');
+          assert.equal(seen[0]![1], 'ps');
+          assert.equal(seen.some((argv) => argv[1] === 'send'), false);
+          assert.deepEqual(
+            (await readdir(tempRoot)).filter((name) => name.startsWith('ares-p06-staff-')), []);
+        };
+        await expectPreflightRefusal({
+          code: 1, stdout: '', stderr: 'rig daemon unavailable\n', signal: null, error: null,
+        }, 'receiver_check_failed', /rig daemon unavailable/);
+        await expectPreflightRefusal({
+          code: 0, stdout: 'not-json', stderr: '', signal: null, error: null,
+        }, 'receiver_check_invalid');
+        await expectPreflightRefusal(psOk({ entries: [approvedReceiver()] }),
+          'receiver_check_invalid');
+        await expectPreflightRefusal(psOk([]), 'receiver_not_verified', /receiver_absent/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          canonicalSessionName: 'desk-support@copperline',
+        })]), 'receiver_not_verified', /receiver_absent/);
+        await expectPreflightRefusal(psOk([approvedReceiver(), approvedReceiver()]),
+          'receiver_not_verified', /receiver_ambiguous/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          nodeKind: 'infrastructure', runtime: 'terminal', communityHarness: undefined,
+          identityVerdict: {
+            verdict: 'verified', reason: null, observedAt: '2026-12-22T07:41:40.000Z',
+            evidence: { observedCommand: 'zsh' },
+          },
+        })]), 'receiver_not_verified', /not_agent_seat/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          agentLiveness: {
+            state: 'not_verified', reason: 'shell_foreground', command: 'zsh',
+            observedAt: '2026-12-22T07:41:40.000Z',
+          },
+          identityVerdict: {
+            ...approvedReceiver().identityVerdict,
+            evidence: { observedCommand: 'zsh' },
+          },
+        })]), 'receiver_not_verified', /shell_foreground/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          identityVerdict: {
+            verdict: 'verified', reason: null, observedAt: '2026-12-22T07:41:40.000Z',
+            evidence: { observedCommand: '/bin/zsh' },
+          },
+        })]), 'receiver_not_verified', /shell_foreground/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          identityVerdict: undefined,
+        })]), 'receiver_not_verified', /identity_unknown/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          identityVerdict: { ...approvedReceiver().identityVerdict, reason: 'pane_exited' },
+        })]), 'receiver_not_verified', /identity_pane_exited/);
+        await expectPreflightRefusal(psOk([approvedReceiver({ sessionStatus: 'detached' })]),
+          'receiver_not_verified', /session_not_running/);
+        await expectPreflightRefusal(psOk([approvedReceiver({ intentionallyStopped: true })]),
+          'receiver_not_verified', /seat_stopped/);
+        await expectPreflightRefusal(psOk([approvedReceiver({ stopRequested: true })]),
+          'receiver_not_verified', /seat_stopping_or_external/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          communityHarness: {
+            ...approvedReceiver().communityHarness as Record<string, unknown>,
+            presetError: 'preset missing',
+          },
+        })]), 'receiver_not_verified', /community_harness_unusable/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          communityHarness: undefined,
+        })]), 'receiver_not_verified', /community_harness_missing/);
+        await expectPreflightRefusal(psOk([approvedReceiver({
+          communityHarness: {
+            harness: 'hermes', community: true, testedByOpenRig: false,
+          },
+        })]), 'receiver_not_verified', /conversation_unidentified/);
+        await expectPreflightRefusal(psOk([approvedReceiver({ runtime: 'claude-code' })]),
+          'receiver_not_verified', /runtime_not_approved/);
+        await expectPreflightRefusal(psOk([approvedReceiver({ startupStatus: 'pending' })]),
+          'receiver_not_verified', /startup_not_ready/);
+        await expectPreflightRefusal(psOk([approvedReceiver({ attachmentType: 'external_cli' })]),
+          'receiver_not_verified', /not_tmux_bound/);
+
         // Real child-process path with a stand-in program: the injected-runner contract above is
         // the same argv/env/temp-file shape the pinned rig binary receives.
         const fakeRig = join(tempRoot, 'fake-rig.sh');
         const captureDir = join(tempRoot, 'capture');
         await writeFile(fakeRig, `#!/bin/sh
+if [ "$1" = "ps" ]; then
+  printf '%s' "$OPENRIG_SESSION_NAME" > "${captureDir}.ps.env"
+  printf '%s' "$*" > "${captureDir}.ps.argv"
+  cat <<'JSON'
+[{"canonicalSessionName":"desk-finance@copperline","rigName":"copperline","nodeKind":"agent","attachmentType":"tmux","runtime":"hermes","sessionStatus":"running","startupStatus":"ready","lifecycleState":"running","occupantLifecycle":"active","intentionallyStopped":false,"communityHarness":{"harness":"hermes","community":true,"testedByOpenRig":false,"namedConversation":"openrig-desk-finance-copperline-1"},"identityVerdict":{"verdict":"unconfirmed","reason":"process_identity_unconfirmed","observedAt":"2026-12-22T07:41:40.000Z","evidence":{"observedCommand":"hermes"}}}]
+JSON
+  exit 0
+fi
 printf '%s' "$OPENRIG_SESSION_NAME" > "${captureDir}.env"
 printf '%s' "$RIGGED_SESSION_NAME" > "${captureDir}.legacy"
 printf '%s' "$2" > "${captureDir}.dest"
@@ -293,6 +441,9 @@ printf '{"ok":true,"sessionName":"%s","outcome":"delivered"}\\n' "$2"
           destination: 'desk-finance@copperline', sender: 'zoltra@copperline',
           text: 'Child process question',
         }), { status: 'delivered' });
+        assert.equal(await readFile(`${captureDir}.ps.env`, 'utf8'), 'zoltra@copperline');
+        assert.equal(await readFile(`${captureDir}.ps.argv`, 'utf8'),
+          'ps --nodes --rig copperline --session desk-finance@copperline --json --full');
         assert.equal(await readFile(`${captureDir}.env`, 'utf8'), 'zoltra@copperline');
         assert.equal(await readFile(`${captureDir}.legacy`, 'utf8'), '');
         assert.equal(await readFile(`${captureDir}.dest`, 'utf8'), 'desk-finance@copperline');

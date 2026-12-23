@@ -19,3 +19,7 @@
 !packages/core/store.ts
 !packages/core/001-manual.sql
 !packages/core/002-connector.sql
+!packages/core/020-core-membership-revocation.sql
+!packages/core/021-core-identity-bindings.sql
+!packages/core/022-core-hosted-sessions.sql
+!packages/core/023-observation-provenance.sql

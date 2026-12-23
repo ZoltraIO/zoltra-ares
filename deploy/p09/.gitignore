@@ -1,0 +1,8 @@
+# Local-only P09 inputs/outputs; never commit real secrets or the upstream source tree/plugin jar.
+.p09-private/
+p09.env
+secrets.env
+frappe/
+plugin/
+__pycache__/
+*.pyc

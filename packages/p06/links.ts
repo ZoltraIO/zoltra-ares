@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { Value } from '@sinclair/typebox/value';
-import { isUtc, type SourceRecord } from '../contracts/v1.js';
+import { isInvoiceDisputeRecord, isUtc, type SourceRecord } from '../contracts/v1.js';
 import {
   CaseLinkClaimInput, type CaseLinkClaim, type CaseLinkReason, type CaseLinkView, type CaseLinksRead,
 } from '../contracts/p06.js';
@@ -29,6 +29,11 @@ type Resolution = {
 
 function sameSubject(a: SourceRecord['subject'], b: SourceRecord['subject']): boolean {
   return a.org_id === b.org_id && a.source === b.source && a.native_invoice_id === b.native_invoice_id;
+}
+
+function sameDisplayInvoiceNumber(a: SourceRecord, b: SourceRecord): boolean {
+  return isInvoiceDisputeRecord(a) && isInvoiceDisputeRecord(b) &&
+    a.facts.invoice_number === b.facts.invoice_number;
 }
 
 export class CaseLinks {
@@ -61,7 +66,7 @@ export class CaseLinks {
 
   private async role(db: PoolClient, actor: Member, write = false) {
     const { rows: [membership] } = await db.query<{ role: 'viewer' | 'operator' | 'owner' }>(
-      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 FOR SHARE',
+      'SELECT role FROM memberships WHERE lab_id=$1 AND principal_id=$2 AND revoked_at IS NULL FOR SHARE',
       [actor.labId, actor.principalId],
     );
     if (!membership || (write && membership.role === 'viewer'))
@@ -187,8 +192,7 @@ export class CaseLinks {
       return { state: 'refused', reason: 'same_case', linkedCaseId: null, sourceRefs, missingRefs: [] };
     }
     if (!sameSubject(from.record.subject, candidate.record.subject)) {
-      const sameDisplayNumber =
-        from.record.facts.invoice_number === candidate.record.facts.invoice_number;
+      const sameDisplayNumber = sameDisplayInvoiceNumber(from.record, candidate.record);
       return {
         state: 'refused',
         reason: sameDisplayNumber ? 'invoice_number_not_identity' : 'business_identity_mismatch',

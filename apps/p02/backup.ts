@@ -6,14 +6,62 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { Value } from '@sinclair/typebox/value';
 import pg from 'pg';
 import { readCheckpoint } from '../connector/local.js';
-import type { ConnectorAck } from '../../packages/contracts/v1.js';
+import { ConnectorAck } from '../../packages/contracts/v1.js';
 
 const FORMAT = 'ares-p02-encrypted-backup-v1';
 const CHECKPOINT_NAME = 'accepted.json';
 const BUNDLE_FILES = ['checkpoint/accepted.json', 'database.dump', 'manifest.json'] as const;
 const commandEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '', LC_ALL: 'C' };
+
+export type BackupProfile = 'p02' | 'full';
+// `p02` (default) is the original base-only, quiescent proof. `full` adds the P08/P09/P10
+// state tables and reads PostgreSQL's exported snapshot so an active source can keep writing
+// while the dump is taken; the checkpoint is then derived from that same snapshot.
+const P02_MIGRATIONS = [1, 2, 20, 21, 22, 23] as const;
+// Backups taken before core migration 23 record only migrations 1, 2, 20, 21
+// and 22 without observations.provenance; before migration 22 they record only
+// migrations 1, 2, 20 and 21 without hosted_sessions; before migration 21 they
+// record only 1, 2 and 20 without identity_bindings; before migration 20 only
+// 1 and 2 without memberships.revoked_at. All remain valid to back up and
+// restore; running migrate() afterwards applies the missing core migrations.
+const LEGACY_P02_MIGRATIONS = [[1, 2], [1, 2, 20], [1, 2, 20, 21], [1, 2, 20, 21, 22]] as const;
+const FULL_MIGRATIONS = [1, 2, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23] as const;
+const P02_COUNT_KEYS = [
+  'schema_migrations', 'observations', 'connector_cursors', 'cases', 'case_changes',
+] as const;
+const FULL_COUNT_KEYS = [
+  ...P02_COUNT_KEYS,
+  'p08_action_decisions', 'p08_action_rechecks', 'p08_action_recoveries', 'p08_action_requests',
+  'p08_actions', 'p08_authority_changes', 'p08_authority_grants', 'p08_owner_notifications',
+  'p08_pause_changes', 'p08_pauses', 'p08_recheck_runs', 'p08_tool_calls',
+  'p08_tool_turn_requests', 'p08_tool_turns',
+  'p09_charge_requests', 'p09_payment_links', 'p09_payment_steps', 'p09_payments',
+  'p09_reconciliations', 'p09_settlement_jobs',
+  'p10_chat_messages', 'p10_draft_requests', 'p10_drafts', 'p10_findings', 'p10_grant_revisions',
+  'p10_handoff_acks', 'p10_handoffs', 'p10_precedent_requests', 'p10_precedent_revisions',
+  'p10_precedents', 'p10_takeovers',
+] as const;
+
+function profileOf(value: BackupProfile | undefined): BackupProfile {
+  return value ?? 'p02';
+}
+
+function supportedMigrationsFor(profile: BackupProfile): readonly (readonly number[])[] {
+  return profile === 'full' ? [FULL_MIGRATIONS] : [P02_MIGRATIONS, ...LEGACY_P02_MIGRATIONS];
+}
+
+function isSupportedMigrations(profile: BackupProfile, migrations: unknown): boolean {
+  return Array.isArray(migrations) &&
+    supportedMigrationsFor(profile).some((allowed) => isDeepStrictEqual(migrations, [...allowed]));
+}
+
+function countKeysFor(profile: BackupProfile): readonly string[] {
+  if (profile === 'full') return FULL_COUNT_KEYS;
+  return P02_COUNT_KEYS;
+}
 
 export class RecoveryError extends Error {
   constructor(readonly reason: string) {
@@ -24,18 +72,22 @@ export class RecoveryError extends Error {
 
 type DbEndpoint = { socket: string; port: number; user: string; database: string };
 type FileDigest = { sha256: string; bytes: number };
-type Counts = { schema_migrations: number; observations: number; connector_cursors: number; cases: number; case_changes: number };
+type Counts = Record<string, number>;
 type CursorRow = { lab_id: string; connector_id: string; org_id: string; source: string; cursor: number; ref: string };
 type DbInfo = { database: string; db_role: string; tcp_listen_addresses: string; unix_socket_directories: string;
   data_directory: string; server_version: string; connected_by_unix_socket: boolean };
+type Queryable = Pick<pg.Pool, 'query'>;
 type SourceSnapshot = { checkpoint: { bytes: Buffer; sha256: string; ack: ConnectorAck }; info: DbInfo;
   migrations: number[]; counts: Counts; cursor: CursorRow; observation: unknown };
+type FullSnapshotState = { info: DbInfo; migrations: number[]; counts: Counts; cursor: CursorRow;
+  observation: unknown; ack: ConnectorAck };
 type Availability = { available: boolean; reason?: string; format?: string; verified_at?: string; cursor?: number;
   observation_ref?: string; checkpoint_sha256?: string; backup_sha256?: string };
 
 export type BackupManifest = {
   format: string;
   created_at: string;
+  profile?: BackupProfile;
   app: {
     name: string; version: string; contract: string; schema_migrations: number[];
     node: string; postgres_server_version: string; pg_dump: string; gpg: string;
@@ -48,8 +100,10 @@ export type BackupManifest = {
   files: Record<string, FileDigest>;
 };
 
-export type BackupOptions = { db: DbEndpoint; checkpointDir: string; output: string; passphraseFile: string };
-export type RestoreOptions = { db: DbEndpoint; backupFile: string; passphraseFile: string; stateDir: string };
+export type BackupOptions = { db: DbEndpoint; profile?: BackupProfile; checkpointDir?: string; output: string;
+  passphraseFile: string };
+export type RestoreOptions = { db: DbEndpoint; profile?: BackupProfile; backupFile: string; passphraseFile: string;
+  stateDir: string };
 
 function repoFile(...parts: string[]) {
   return fileURLToPath(new URL(parts.join('/'), new URL('../../../', import.meta.url)));
@@ -118,8 +172,8 @@ function poolFor(db: DbEndpoint) {
   });
 }
 
-async function inspectDb(pool: pg.Pool, db: DbEndpoint) {
-  const { rows: [info] } = await pool.query<DbInfo>(`SELECT
+async function inspectDb(db: Queryable, endpoint: DbEndpoint) {
+  const { rows: [info] } = await db.query<DbInfo>(`SELECT
     current_database() AS database, current_user AS db_role,
     current_setting('listen_addresses') AS tcp_listen_addresses,
     current_setting('unix_socket_directories') AS unix_socket_directories,
@@ -127,24 +181,21 @@ async function inspectDb(pool: pg.Pool, db: DbEndpoint) {
     current_setting('server_version') AS server_version,
     inet_server_addr() IS NULL AS connected_by_unix_socket`);
   if (!info.connected_by_unix_socket || info.tcp_listen_addresses !== '' ||
-      info.database !== db.database || info.db_role !== db.user) {
+      info.database !== endpoint.database || info.db_role !== endpoint.user) {
     throw new RecoveryError('database_not_local');
   }
   return info;
 }
 
-async function schemaVersions(pool: pg.Pool) {
-  const { rows } = await pool.query<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version');
+async function schemaVersions(db: Queryable) {
+  const { rows } = await db.query<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version');
   return rows.map((row) => row.version);
 }
 
-async function dbCounts(pool: pg.Pool) {
-  const { rows: [counts] } = await pool.query<Counts>(`SELECT
-    (SELECT count(*)::int FROM schema_migrations) AS schema_migrations,
-    (SELECT count(*)::int FROM observations) AS observations,
-    (SELECT count(*)::int FROM connector_cursors) AS connector_cursors,
-    (SELECT count(*)::int FROM cases) AS cases,
-    (SELECT count(*)::int FROM case_changes) AS case_changes`);
+async function dbCounts(db: Queryable, profile: BackupProfile) {
+  const keys = countKeysFor(profile);
+  const { rows: [counts] } = await db.query<Counts>(`SELECT
+    ${keys.map((key) => `(SELECT count(*)::int FROM ${key}) AS ${key}`).join(',\n    ')}`);
   return counts;
 }
 
@@ -229,8 +280,8 @@ async function snapshotSource(pool: pg.Pool, db: DbEndpoint, checkpointDir: stri
   try {
     const info = await inspectDb(pool, db);
     const migrations = await schemaVersions(pool);
-    if (!isDeepStrictEqual(migrations, [1, 2])) throw new RecoveryError('unsupported_schema');
-    const counts = await dbCounts(pool);
+    if (!isSupportedMigrations('p02', migrations)) throw new RecoveryError('unsupported_schema');
+    const counts = await dbCounts(pool, 'p02');
     const { rows: cursorRows } = await pool.query<CursorRow>(`SELECT
       lab_id, connector_id, org_id, source, cursor, ref::text AS ref
       FROM connector_cursors WHERE ref::text = $1 AND cursor = $2`,
@@ -250,6 +301,38 @@ async function snapshotSource(pool: pg.Pool, db: DbEndpoint, checkpointDir: stri
       ? { ...row.record, ref: row.ref, received_at: row.received_at.toISOString() } : null;
     if (!isDeepStrictEqual(observation, checkpoint.ack.observation)) throw new RecoveryError('source_checkpoint_mismatch');
     return { checkpoint, info, migrations, counts, cursor, observation };
+  } catch (error) {
+    if (error instanceof RecoveryError) throw error;
+    throw new RecoveryError('source_database_invalid');
+  }
+}
+
+// Full-stack profile: every read below happens inside one exported snapshot transaction,
+// so the manifest state and the pg_dump taken with --snapshot describe the exact same
+// committed state while the source keeps accepting new records.
+async function snapshotFullState(db: Queryable, endpoint: DbEndpoint): Promise<FullSnapshotState> {
+  try {
+    const info = await inspectDb(db, endpoint);
+    const migrations = await schemaVersions(db);
+    if (!isSupportedMigrations('full', migrations)) throw new RecoveryError('unsupported_schema');
+    const counts = await dbCounts(db, 'full');
+    const { rows: cursorRows } = await db.query<CursorRow>(`SELECT
+      lab_id, connector_id, org_id, source, cursor, ref::text AS ref
+      FROM connector_cursors ORDER BY lab_id, connector_id, org_id, source`);
+    if (cursorRows.length !== 1) throw new RecoveryError('source_checkpoint_mismatch');
+    const cursor = cursorRows[0];
+    const { rows: observations } = await db.query<{ ref: string; record: unknown; received_at: Date }>(`
+      SELECT ref::text AS ref, record, received_at FROM observations
+      WHERE lab_id = $1 AND ref::text = $2`, [cursor.lab_id, cursor.ref]);
+    if (observations.length !== 1) throw new RecoveryError('source_checkpoint_mismatch');
+    const [row] = observations;
+    const observation = typeof row.record === 'object' && row.record !== null
+      ? { ...row.record, ref: row.ref, received_at: row.received_at.toISOString() } : null;
+    const ack: unknown = {
+      v: '1.0', accepted_cursor: cursor.cursor, observation, duplicate: false,
+    };
+    if (!Value.Check(ConnectorAck, ack)) throw new RecoveryError('source_checkpoint_mismatch');
+    return { info, migrations, counts, cursor, observation, ack };
   } catch (error) {
     if (error instanceof RecoveryError) throw error;
     throw new RecoveryError('source_database_invalid');
@@ -290,13 +373,14 @@ async function digestFile(path: string): Promise<FileDigest> {
 function validateManifest(value: unknown): BackupManifest {
   if (typeof value !== 'object' || value === null) throw new RecoveryError('manifest_invalid');
   const manifest = value as Partial<BackupManifest>;
+  const profile = manifest.profile === undefined ? 'p02' : manifest.profile;
+  if (profile !== 'p02' && profile !== 'full') throw new RecoveryError('manifest_invalid');
   if (manifest.format !== FORMAT || typeof manifest.created_at !== 'string' || !Number.isFinite(Date.parse(manifest.created_at))) {
     throw new RecoveryError('manifest_invalid');
   }
   const app = manifest.app;
   if (!app || typeof app !== 'object' || typeof app.name !== 'string' || typeof app.version !== 'string' ||
-      app.contract !== '1.0' || !Array.isArray(app.schema_migrations) ||
-      !isDeepStrictEqual(app.schema_migrations, [1, 2]) || typeof app.node !== 'string' ||
+      app.contract !== '1.0' || !isSupportedMigrations(profile, app.schema_migrations) || typeof app.node !== 'string' ||
       typeof app.postgres_server_version !== 'string' || typeof app.pg_dump !== 'string' ||
       typeof app.gpg !== 'string' || !app.gpg ||
       !app.image_pins || typeof app.image_pins !== 'object' ||
@@ -307,11 +391,13 @@ function validateManifest(value: unknown): BackupManifest {
     throw new RecoveryError('manifest_invalid');
   }
   const state = manifest.state;
+  const countKeys = countKeysFor(profile);
+  const stateCounts = (state && typeof state === 'object') ? state.counts : undefined;
   if (!state || typeof state !== 'object' || typeof state.lab_id !== 'string' || typeof state.connector_id !== 'string' ||
       typeof state.org_id !== 'string' || typeof state.source !== 'string' || !Number.isInteger(state.cursor) ||
-      state.cursor < 1 || typeof state.ref !== 'string' || !state.counts || typeof state.counts !== 'object' ||
-      !['schema_migrations', 'observations', 'connector_cursors', 'cases', 'case_changes']
-        .every((key) => Number.isInteger(state.counts?.[key as keyof Counts]) && (state.counts?.[key as keyof Counts] ?? -1) >= 0) ||
+      state.cursor < 1 || typeof state.ref !== 'string' || !stateCounts || typeof stateCounts !== 'object' ||
+      !isDeepStrictEqual(Object.keys(stateCounts).sort(), [...countKeys].sort()) ||
+      !countKeys.every((key) => Number.isInteger(stateCounts[key]) && stateCounts[key] >= 0) ||
       !state.checkpoint || typeof state.checkpoint !== 'object' || state.checkpoint.file !== 'checkpoint/accepted.json' ||
       state.checkpoint.accepted_cursor !== state.cursor || state.checkpoint.observation_ref !== state.ref ||
       typeof state.checkpoint.duplicate !== 'boolean') {
@@ -333,8 +419,10 @@ function validateManifest(value: unknown): BackupManifest {
 }
 
 export async function createBackup(options: BackupOptions) {
+  const profile = profileOf(options.profile);
+  if (profile !== 'p02' && profile !== 'full') throw new RecoveryError('invalid_arguments');
   await privateDirectory(options.db.socket, 'untrusted_database_socket');
-  await privateDirectory(options.checkpointDir, 'untrusted_checkpoint');
+  if (profile === 'p02') await privateDirectory(options.checkpointDir ?? '', 'untrusted_checkpoint');
   await privateFile(options.passphraseFile, 'untrusted_passphrase', 4096);
   if (!options.output || await lstat(options.output).then(() => true, () => false)) throw new RecoveryError('backup_exists');
   const stage = await mkdtemp(join(tmpdir(), 'ares-b-'));
@@ -343,32 +431,84 @@ export async function createBackup(options: BackupOptions) {
   try {
     await mkdir(join(stage, 'checkpoint'), { mode: 0o700 });
     await mkdir(gnupg, { mode: 0o700 });
-    const before = await snapshotSource(pool, options.db, options.checkpointDir);
     const dump = join(stage, 'database.dump');
     const checkpointFile = join(stage, 'checkpoint', CHECKPOINT_NAME);
-    await writePrivate(checkpointFile, before.checkpoint.bytes);
-    run('pg_dump', ['--format=custom', '--no-owner', '--no-privileges', '--no-password',
-      '--host', options.db.socket, '--port', String(options.db.port), '--username', options.db.user,
-      '--dbname', options.db.database, '--file', dump], 'pg_dump_failed');
-    await chmod(dump, 0o600);
-    const after = await snapshotSource(pool, options.db, options.checkpointDir);
-    if (!isDeepStrictEqual(before, after)) throw new RecoveryError('source_changed_during_export');
-    const files: Record<string, FileDigest> = {
-      'database.dump': await digestFile(dump),
-      'checkpoint/accepted.json': await digestFile(checkpointFile),
-    };
-    const manifest: BackupManifest = {
-      format: FORMAT, created_at: new Date().toISOString(), app: await appPins(after.info, after.migrations),
-      state: {
-        lab_id: after.cursor.lab_id, connector_id: after.cursor.connector_id,
-        org_id: after.cursor.org_id, source: after.cursor.source,
-        cursor: after.checkpoint.ack.accepted_cursor, ref: after.checkpoint.ack.observation.ref,
-        counts: after.counts,
-        checkpoint: { file: 'checkpoint/accepted.json', accepted_cursor: after.checkpoint.ack.accepted_cursor,
-          observation_ref: after.checkpoint.ack.observation.ref, duplicate: after.checkpoint.ack.duplicate },
-      },
-      files,
-    };
+    let manifest: BackupManifest;
+    let observation: ConnectorAck['observation'];
+    let checkpointSha: string;
+    if (profile === 'p02') {
+      // Quiescent base-only proof: the live connector checkpoint must match the database
+      // before and after pg_dump, and no record may arrive while the dump runs.
+      const before = await snapshotSource(pool, options.db, options.checkpointDir!);
+      await writePrivate(checkpointFile, before.checkpoint.bytes);
+      run('pg_dump', ['--format=custom', '--no-owner', '--no-privileges', '--no-password',
+        '--host', options.db.socket, '--port', String(options.db.port), '--username', options.db.user,
+        '--dbname', options.db.database, '--file', dump], 'pg_dump_failed');
+      await chmod(dump, 0o600);
+      const after = await snapshotSource(pool, options.db, options.checkpointDir!);
+      if (!isDeepStrictEqual(before, after)) throw new RecoveryError('source_changed_during_export');
+      const files: Record<string, FileDigest> = {
+        'database.dump': await digestFile(dump),
+        'checkpoint/accepted.json': await digestFile(checkpointFile),
+      };
+      manifest = {
+        format: FORMAT, created_at: new Date().toISOString(), app: await appPins(after.info, after.migrations),
+        state: {
+          lab_id: after.cursor.lab_id, connector_id: after.cursor.connector_id,
+          org_id: after.cursor.org_id, source: after.cursor.source,
+          cursor: after.checkpoint.ack.accepted_cursor, ref: after.checkpoint.ack.observation.ref,
+          counts: after.counts,
+          checkpoint: { file: 'checkpoint/accepted.json', accepted_cursor: after.checkpoint.ack.accepted_cursor,
+            observation_ref: after.checkpoint.ack.observation.ref, duplicate: after.checkpoint.ack.duplicate },
+        },
+        files,
+      };
+      observation = after.checkpoint.ack.observation;
+      checkpointSha = files['checkpoint/accepted.json'].sha256;
+    } else {
+      // Full-stack profile: take one exported snapshot, read its state and pg_dump from that
+      // exact snapshot while the live source keeps accepting new records, and derive the
+      // connector checkpoint from the snapshot cursor and observation.
+      const client = await pool.connect();
+      let discard = false;
+      try {
+        await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        const { rows: [{ snapshot }] } = await client.query<{ snapshot: string }>(
+          'SELECT pg_export_snapshot() AS snapshot');
+        const state = await snapshotFullState(client, options.db);
+        await writePrivate(checkpointFile, Buffer.from(JSON.stringify(state.ack) + '\n'));
+        run('pg_dump', ['--format=custom', '--no-owner', '--no-privileges', '--no-password',
+          '--snapshot', snapshot,
+          '--host', options.db.socket, '--port', String(options.db.port), '--username', options.db.user,
+          '--dbname', options.db.database, '--file', dump], 'pg_dump_failed');
+        await chmod(dump, 0o600);
+        await client.query('COMMIT');
+        const files: Record<string, FileDigest> = {
+          'database.dump': await digestFile(dump),
+          'checkpoint/accepted.json': await digestFile(checkpointFile),
+        };
+        manifest = {
+          format: FORMAT, created_at: new Date().toISOString(), profile: 'full',
+          app: await appPins(state.info, state.migrations),
+          state: {
+            lab_id: state.cursor.lab_id, connector_id: state.cursor.connector_id,
+            org_id: state.cursor.org_id, source: state.cursor.source,
+            cursor: state.ack.accepted_cursor, ref: state.ack.observation.ref,
+            counts: state.counts,
+            checkpoint: { file: 'checkpoint/accepted.json', accepted_cursor: state.ack.accepted_cursor,
+              observation_ref: state.ack.observation.ref, duplicate: state.ack.duplicate },
+          },
+          files,
+        };
+        observation = state.ack.observation;
+        checkpointSha = files['checkpoint/accepted.json'].sha256;
+      } catch (error) {
+        try { await client.query('ROLLBACK'); } catch { discard = true; }
+        throw error;
+      } finally {
+        client.release(discard);
+      }
+    }
     await writePrivate(join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
     const bundle = join(stage, 'bundle.tar');
     run('tar', ['-cf', bundle, '-C', stage, 'manifest.json', 'database.dump', 'checkpoint/accepted.json'], 'bundle_failed');
@@ -384,8 +524,7 @@ export async function createBackup(options: BackupOptions) {
     return {
       status: 'ok', action: 'backup', backup_file: options.output,
       backup_bytes: encryptedDigest.bytes, backup_sha256: encryptedDigest.sha256,
-      manifest, observation: after.checkpoint.ack.observation,
-      checkpoint_sha256: files['checkpoint/accepted.json'].sha256,
+      manifest, observation, checkpoint_sha256: checkpointSha,
     };
   } finally {
     await pool.end();
@@ -428,6 +567,7 @@ export async function restoreBackup(options: RestoreOptions) {
     try { parsed = JSON.parse(manifestBytes.toString('utf8')); }
     catch { throw new RecoveryError('manifest_invalid'); }
     const manifest = validateManifest(parsed);
+    const profile = manifest.profile === undefined ? 'p02' : manifest.profile;
     for (const name of ['database.dump', 'checkpoint/accepted.json']) {
       if (!isDeepStrictEqual(await digestFile(join(extract, name)), manifest.files[name])) {
         throw new RecoveryError('manifest_hash_mismatch');
@@ -451,7 +591,7 @@ export async function restoreBackup(options: RestoreOptions) {
     let observations: { ref: string; record: unknown; received_at: Date }[];
     try {
       migrations = await schemaVersions(pool);
-      counts = await dbCounts(pool);
+      counts = await dbCounts(pool, profile);
       const result = await pool.query<CursorRow>(`SELECT
         lab_id, connector_id, org_id, source, cursor, ref::text AS ref
         FROM connector_cursors WHERE lab_id = $1 AND connector_id = $2 AND org_id = $3 AND source = $4`,
@@ -508,7 +648,7 @@ function parseCli(argv: string[]): { action: 'backup'; options: BackupOptions } 
   const [action, ...rest] = argv;
   if (action !== 'backup' && action !== 'restore') throw new RecoveryError('invalid_arguments');
   const allowed = action === 'backup'
-    ? ['db-socket', 'db-port', 'db-user', 'db-name', 'checkpoint-dir', 'output', 'passphrase-file']
+    ? ['db-socket', 'db-port', 'db-user', 'db-name', 'checkpoint-dir', 'output', 'passphrase-file', 'profile']
     : ['backup', 'db-socket', 'db-port', 'db-user', 'db-name', 'state-dir', 'passphrase-file'];
   if (rest.length % 2 !== 0) throw new RecoveryError('invalid_arguments');
   const opts: Record<string, string> = {};
@@ -519,12 +659,22 @@ function parseCli(argv: string[]): { action: 'backup'; options: BackupOptions } 
     if (!allowed.includes(name) || Object.hasOwn(opts, name)) throw new RecoveryError('invalid_arguments');
     opts[name] = rest[index + 1];
   }
-  if (allowed.some((name) => !Object.hasOwn(opts, name) || !opts[name])) throw new RecoveryError('invalid_arguments');
+  const profileValue = opts.profile;
+  if (profileValue !== undefined && profileValue !== 'p02' && profileValue !== 'full') {
+    throw new RecoveryError('invalid_arguments');
+  }
+  const profile = profileValue as BackupProfile | undefined;
+  const required = action === 'backup'
+    ? ['db-socket', 'db-port', 'db-user', 'db-name', 'output', 'passphrase-file',
+        ...(profile === 'full' ? [] : ['checkpoint-dir'])]
+    : allowed;
+  if (required.some((name) => !Object.hasOwn(opts, name) || !opts[name])) throw new RecoveryError('invalid_arguments');
   const port = Number(opts['db-port']);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RecoveryError('invalid_arguments');
   const db = { socket: opts['db-socket'], port, user: opts['db-user'], database: opts['db-name'] };
   if (action === 'backup') {
-    return { action, options: { db, checkpointDir: opts['checkpoint-dir'], output: opts.output, passphraseFile: opts['passphrase-file'] } };
+    return { action, options: { db, profile, checkpointDir: opts['checkpoint-dir'], output: opts.output,
+      passphraseFile: opts['passphrase-file'] } };
   }
   return { action, options: { db, backupFile: opts.backup, passphraseFile: opts['passphrase-file'], stateDir: opts['state-dir'] } };
 }

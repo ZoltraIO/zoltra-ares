@@ -1,0 +1,9 @@
+# BuildKit picks <Dockerfile>.dockerignore for custom-named Dockerfiles.
+.p09-private/
+p09.env
+secrets.env
+*.env
+*.log
+__pycache__/
+*.pyc
+.DS_Store

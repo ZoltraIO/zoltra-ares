@@ -15,25 +15,54 @@ const Status = Type.Union([Type.Literal('open'), Type.Literal('resolved')]);
 export const Subject = Type.Object({
   org_id: Id, source: Id, native_invoice_id: Id,
 }, Closed);
-export const SourceRecord = Type.Object({
+const RecordBase = {
   v: Version, subject: Subject, native_id: Id, source_revision: Revision,
   occurred_at: Time, actor: Type.Union([Id, Type.Null()]),
   actor_kind: Type.Union([Type.Literal('human'), Type.Literal('service'), Type.Literal('unknown')]),
+};
+export const InvoiceDisputeRecord = Type.Object({
+  ...RecordBase,
   operation: Type.Literal('invoice.dispute.recorded'), result: Type.Literal('recorded'),
   facts: Type.Object({
     invoice_number: Id, amount_minor: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
     currency: Type.String({ pattern: '^[A-Z]{3}$' }),
   }, Closed),
 }, Closed);
-export const Observation = Type.Object({
-  ...SourceRecord.properties, ref: Id, received_at: Time,
+// Legacy controlled synthetic episode source record and local fixture record.
+// The static episode replay that produced these records was removed; the shape
+// stays readable so previously persisted records and local fixture-only P07
+// coverage tests remain schema-valid. Normal lab ingress emits invoice-dispute
+// records, and hosted qualifying coverage excludes these fixture/replay records.
+export const SimulatedEpisodeRecord = Type.Object({
+  ...RecordBase,
+  record_kind: Type.Literal('simulated_episode_source'),
+  operation: Type.String({ minLength: 1, maxLength: 120, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$' }),
+  result: Type.String({ minLength: 1, maxLength: 80, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$' }),
+  facts: Type.Record(Id, Type.String({ minLength: 1, maxLength: 400, pattern: '\\S' })),
 }, Closed);
+export const SourceRecord = Type.Union([InvoiceDisputeRecord, SimulatedEpisodeRecord]);
+const ObservationRef = { ref: Id, received_at: Time };
+export const InvoiceObservation = Type.Object({
+  ...InvoiceDisputeRecord.properties, ...ObservationRef,
+}, Closed);
+const SimulatedEpisodeObservation = Type.Object({
+  ...SimulatedEpisodeRecord.properties, ...ObservationRef,
+}, Closed);
+export const Observation = Type.Union([InvoiceObservation, SimulatedEpisodeObservation]);
+export function isInvoiceDisputeRecord(record: SourceRecord): record is InvoiceDisputeRecord {
+  return !('record_kind' in record);
+}
+export function isInvoiceObservation(observation: Observation): observation is Static<typeof InvoiceObservation> {
+  return !('record_kind' in observation);
+}
 // Local observation-only connector slice: one record per contiguous source sequence.
+// The connector path stays limited to invoice-dispute records; legacy/fixture
+// source records are readable only through the local Store fixture boundary.
 export const ConnectorUpload = Type.Object({
-  v: Version, cursor: Type.Integer({ minimum: 1, maximum: 2147483647 }), record: SourceRecord,
+  v: Version, cursor: Type.Integer({ minimum: 1, maximum: 2147483647 }), record: InvoiceDisputeRecord,
 }, Closed);
 export const ConnectorAck = Type.Object({
-  v: Version, accepted_cursor: ConnectorUpload.properties.cursor, observation: Observation,
+  v: Version, accepted_cursor: ConnectorUpload.properties.cursor, observation: InvoiceObservation,
   duplicate: Type.Boolean(),
 }, Closed);
 export const ConnectorPoll = Type.Object({ v: Version }, Closed);
@@ -59,6 +88,10 @@ export const ResolveCase = Type.Object({
   v: Version, request_id: Id, expected_revision: Revision, kind: Type.Literal('resolve'),
   disposition: Type.Literal('routine_dispute'), reason: Reason,
 }, Closed);
+export const TakeoverCase = Type.Object({
+  v: Version, request_id: Id, expected_revision: Revision, kind: Type.Literal('takeover'),
+  reason: Reason,
+}, Closed);
 export const ManualProfile = Type.Object({
   v: Version, lab_id: Id, principal_id: Id,
   role: Type.Union([Type.Literal('viewer'), Type.Literal('operator'), Type.Literal('owner')]),
@@ -71,6 +104,7 @@ export const CaseRead = Type.Object({
     change: Type.Union([
       Type.Object({ target: Type.Null(), input: OpenCase }, Closed),
       Type.Object({ target: Id, input: ResolveCase }, Closed),
+      Type.Object({ target: Id, input: TakeoverCase }, Closed),
     ]),
   }, Closed)),
 }, Closed);
@@ -83,41 +117,96 @@ export const CaseDecisionConflict = Type.Union([
   Type.Object({ error: Type.Literal('request_conflict') }, Closed),
 ]);
 const Empty = Type.Array(Id, { maxItems: 0 });
+const Seq = Type.Integer({ minimum: 1, maximum: 2147483647 });
+export const ObserveGapState = Type.Union([
+  Type.Literal('pending'), Type.Literal('failed'), Type.Literal('cancelled'),
+  Type.Literal('stale'), Type.Literal('blocked'),
+]);
+export const ObserveGap = Type.Object({
+  gap_id: Id, source: Id,
+  first_seq: Seq, last_seq: Seq, through_seq: Seq,
+  state: ObserveGapState,
+  refs: Type.Array(Id, { minItems: 1, uniqueItems: true }),
+}, Closed);
 export const ObservePacket = Type.Object({
   v: Version, lab_id: Id, turn_id: Id, created_at: Time, kind: Type.Literal('observe'),
   commander_id: Id, context_id: Id, authority_revision: Type.Literal(0),
   batch: Type.Object({
-    batch_id: Id, part: Type.Literal(1), parts: Type.Literal(1),
-    first_seq: Type.Literal(1), last_seq: Type.Literal(1), through_seq: Type.Literal(1),
+    batch_id: Id, part: Seq, parts: Seq,
+    first_seq: Seq, last_seq: Seq, through_seq: Seq,
   }, Closed),
   cases: Type.Array(CaseSnapshot, { maxItems: 20 }),
-  observations: Type.Array(Observation, { minItems: 1, maxItems: 1 }),
-  inputs: Empty, precedents: Empty, grants: Empty, capabilities: Empty, gaps: Empty,
+  observations: Type.Array(Observation, { minItems: 1, maxItems: 20 }),
+  inputs: Empty, precedents: Empty, grants: Empty, capabilities: Empty,
+  gaps: Type.Array(ObserveGap),
 }, Closed);
+// Chat work packet. Only a `message` turn carries `conversation`; it names the
+// analyst's private thread, the message being answered and the optional selected
+// reference. Cases and observations stay bounded to the same scoped case view.
+export const MessageConversation = Type.Object({
+  thread_id: Id, analyst_id: Id, message_id: Id,
+  text: Type.String({ minLength: 1, maxLength: 2000, pattern: '\\S' }),
+  object_ref: Type.Union([Id, Type.Null()]),
+}, Closed);
+export const MessagePacket = Type.Object({
+  v: Version, lab_id: Id, turn_id: Id, created_at: Time, kind: Type.Literal('message'),
+  commander_id: Id, context_id: Id, authority_revision: Type.Literal(0),
+  cases: Type.Array(CaseSnapshot, { maxItems: 20 }),
+  observations: Type.Array(Observation, { minItems: 1, maxItems: 20 }),
+  inputs: Empty, precedents: Empty, grants: Empty, capabilities: Empty,
+  gaps: Type.Array(ObserveGap),
+  conversation: MessageConversation,
+}, Closed);
+export const DefenderPacket = Type.Union([ObservePacket, MessagePacket]);
 export const Finding = Type.Object({
   output_id: Id, type: Type.Literal('finding'), evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 1 }),
   subject: Subject, observed_behavior: Reason, severity: Type.Literal('informational'),
   why: Reason, contrary_evidence: Empty, uncertainty: Reason, mappings: Empty,
 }, Closed);
+// Chat turn output. It names the analyst thread and message being answered and
+// carries visible record citations drawn from the packet's observations. A chat
+// turn accepts only this output; it carries no approval, write or authority.
+export const Message = Type.Object({
+  output_id: Id, type: Type.Literal('message'),
+  thread_id: Id, message_id: Id,
+  answer: Type.String({ minLength: 1, maxLength: 1800, pattern: '\\S' }),
+  evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+}, Closed);
 const TurnIdentity = {
   v: Version, lab_id: Id, turn_id: Id, updated_at: Time,
 };
+export const TurnFailure = Type.Object({
+  code: Id, retryable: Type.Boolean(), summary: Reason,
+}, Closed);
 export const TurnDocument = Type.Union([
   Type.Object({ ...TurnIdentity, status: Type.Literal('accepted') }, Closed),
+  Type.Object({ ...TurnIdentity, status: Type.Literal('running') }, Closed),
   Type.Object({ ...TurnIdentity, status: Type.Literal('cancelling') }, Closed),
   Type.Object({ ...TurnIdentity, status: Type.Literal('completed'),
-    outputs: Type.Array(Finding, { minItems: 1, maxItems: 1 }) }, Closed),
+    outputs: Type.Array(Type.Union([Finding, Message]), { minItems: 1, maxItems: 1 }) }, Closed),
+  Type.Object({ ...TurnIdentity, status: Type.Literal('failed'), error: TurnFailure }, Closed),
   Type.Object({ ...TurnIdentity, status: Type.Literal('cancelled') }, Closed),
 ]);
 
 export type SourceRecord = Static<typeof SourceRecord>;
+export type InvoiceDisputeRecord = Static<typeof InvoiceDisputeRecord>;
+export type SimulatedEpisodeRecord = Static<typeof SimulatedEpisodeRecord>;
+export type InvoiceObservation = Static<typeof InvoiceObservation>;
 export type Observation = Static<typeof Observation>;
 export type EvidenceQuery = Static<typeof EvidenceQuery>;
 export type Subject = Static<typeof Subject>;
 export type CaseSnapshot = Static<typeof CaseSnapshot>;
 export type OpenCase = Static<typeof OpenCase>;
 export type ResolveCase = Static<typeof ResolveCase>;
+export type TakeoverCase = Static<typeof TakeoverCase>;
 export type CaseRead = Static<typeof CaseRead>;
 export type CaseRevisionConflict = Static<typeof CaseRevisionConflict>;
+export type ObserveGapState = Static<typeof ObserveGapState>;
+export type ObserveGap = Static<typeof ObserveGap>;
 export type ObservePacket = Static<typeof ObservePacket>;
+export type MessageConversation = Static<typeof MessageConversation>;
+export type MessagePacket = Static<typeof MessagePacket>;
+export type DefenderPacket = Static<typeof DefenderPacket>;
+export type Message = Static<typeof Message>;
+export type TurnFailure = Static<typeof TurnFailure>;
 export type TurnDocument = Static<typeof TurnDocument>;

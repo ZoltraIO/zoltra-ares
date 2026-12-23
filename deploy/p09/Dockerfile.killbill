@@ -1,0 +1,10 @@
+# Pinned Kill Bill image for the P09 live payment-path proof.
+#
+# Base (pinned by immutable digest, never a moved tag):
+#   killbill/killbill@sha256:e135615bd14f8ff52d258a4b6a936b4cd0276e30a874a7e2c4690f7a1e28f7f1
+#   Kill Bill 0.24.22
+# Overlay: Payment Test plugin 8.0.1, downloaded from Maven Central and verified by SHA-256
+#   (see README.md); plugin/ is ignored by git and provision.sh verifies the exact hash.
+FROM killbill/killbill@sha256:e135615bd14f8ff52d258a4b6a936b4cd0276e30a874a7e2c4690f7a1e28f7f1
+LABEL ares.pin.killbill="0.24.22" ares.pin.payment-test-plugin="8.0.1"
+COPY --chown=tomcat:tomcat plugin/payment-test-plugin-8.0.1.jar /var/lib/killbill/bundles/plugins/java/payment-test-plugin/8.0.1/payment-test-plugin-8.0.1.jar

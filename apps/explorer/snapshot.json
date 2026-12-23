@@ -1,0 +1,217 @@
+{
+  "v": "1.0",
+  "frozen": {
+    "kind": "approved_frozen_case",
+    "label": "Approved frozen, redacted case",
+    "exported_at": "2026-12-22T18:46:31Z",
+    "exported_date": "22 December 2026",
+    "read_only": true,
+    "notice": "Frozen snapshot. No live query, account, writes or model calls."
+  },
+  "case": {
+    "alias": "ref-002",
+    "lab": "lab-explorer",
+    "org": "org-north",
+    "invoice": "PI-WIDE-0001",
+    "status": "open",
+    "owner": "operator-1",
+    "opened_at": "2026-12-22T18:46:32.186Z",
+    "revision": 0,
+    "evidence_ref": "ref-001",
+    "observed": "A billing clerk recorded a dispute on supplier invoice PI-WIDE-0001.",
+    "why_related": "The billed amount and invoice number match the same invoice record in org-north.",
+    "what_changed": "The approval on file names a different payee from the current invoice record.",
+    "business_impact": "The invoice was paused before a payment run without moving money or changing any other invoice.",
+    "human_decision": "A lab owner approved one narrow hold, then approved its release after review. No standing grant covered either step."
+  },
+  "evidence": {
+    "ref": "ref-001",
+    "operation": "invoice.dispute.recorded",
+    "result": "recorded",
+    "occurred_at": "2026-12-22T04:30:00.000Z",
+    "received_at": "2026-12-22T18:46:31.988Z",
+    "actor": "source-actor-1",
+    "actor_kind": "human",
+    "native_record": "source-record-1",
+    "source_revision": 1,
+    "org": "org-north",
+    "source": "billing",
+    "invoice": "PI-WIDE-0001",
+    "amount_minor": 21000,
+    "currency": "USD",
+    "gap": "The source record does not show whether the payee change was confirmed with the supplier."
+  },
+  "finding": {
+    "alias": "fnd-ref-003",
+    "subject": "Supplier invoice PI-WIDE-0001 at org-north",
+    "observed_behavior": "Billing recorded a dispute on an invoice whose approved payee differs from the current supplier record.",
+    "severity": "medium",
+    "why": "A changed payee on an approved invoice is how a redirected supplier payment usually starts.",
+    "contrary_evidence": [
+      "The billing clerk raised the dispute, which a fraudster would not usually do."
+    ],
+    "uncertainty": "No one has confirmed the payee change with the supplier yet.",
+    "evidence_refs": [
+      "ref-001"
+    ],
+    "authored_by": "operator-1",
+    "recorded_at": "2026-12-22T18:46:32.189Z"
+  },
+  "actions": [
+    {
+      "alias": "act-ref-004",
+      "capability": "bill.hold",
+      "target_ref": "org-north:ap:PI-WIDE-0001",
+      "peer_ref": "org-north:ap:PI-LEGIT-0001",
+      "hold_action": null,
+      "purpose": "Approval and payee evidence differ from the current invoice record.",
+      "expected_effect": "Exclude only this invoice from the next eligible payment run.",
+      "impact": "One supplier payment may be delayed while Finance reviews the changed payee.",
+      "undo": "Finance review and release under its own authorized identity.",
+      "no_reply": "Do not broaden the hold or change any other invoice.",
+      "recheck_at": "2026-12-22T19:16:32.194Z",
+      "requested_at": "2026-12-22T18:46:32.197Z",
+      "requested_by": "operator-1",
+      "waiting": {
+        "status": "awaiting_decision",
+        "reason": "outside_standing_grant",
+        "decision_state": "awaiting_operator",
+        "decision_gap": "Outside any applicable standing grant, awaiting an operator decision; silence never grants permission."
+      },
+      "decided": {
+        "status": "executed",
+        "decision_state": "approved",
+        "decided_by": "owner-1",
+        "decided_at": "2026-12-22T18:46:32.460Z",
+        "reason": "The approval names a different payee. Hold only this invoice while Finance reviews it.",
+        "authorization": "operator_decision",
+        "outcome": "held",
+        "workflow_action": "Approve Hold",
+        "approval_ref": "approval-record-1",
+        "detail": null,
+        "before": {
+          "name": "PI-WIDE-0001",
+          "bill_no": "SUP-W1001",
+          "supplier": "Fixture Supplier One",
+          "workflow_state": "Pending Hold Review",
+          "on_hold": false,
+          "outstanding_amount": 210,
+          "grand_total": 210,
+          "status": "Unpaid",
+          "modified_at": "2026-12-19T14:17:00.333444Z",
+          "modified_by": "fixture-author",
+          "observed_at": "2026-12-22T18:46:32.472000Z"
+        },
+        "after": {
+          "name": "PI-WIDE-0001",
+          "bill_no": "SUP-W1001",
+          "supplier": "Fixture Supplier One",
+          "workflow_state": "Approved Hold",
+          "on_hold": true,
+          "outstanding_amount": 210,
+          "grand_total": 210,
+          "status": "Unpaid",
+          "modified_at": "2026-12-22T18:46:32.478000Z",
+          "modified_by": "erp-finance-actor",
+          "observed_at": "2026-12-22T18:46:32.479000Z"
+        },
+        "release": null
+      }
+    },
+    {
+      "alias": "act-ref-005",
+      "capability": "bill.release",
+      "target_ref": "org-north:ap:PI-WIDE-0001",
+      "peer_ref": "org-north:ap:PI-LEGIT-0001",
+      "hold_action": "act-ref-004",
+      "purpose": "Release only the hold this system placed after Finance review.",
+      "expected_effect": "Return the invoice to its prior payable workflow state without moving money.",
+      "impact": "The supplier invoice becomes payable again; no payment is created.",
+      "undo": "Finance may place its own hold under its own authorized identity.",
+      "no_reply": "Silence never authorizes a release.",
+      "recheck_at": "2026-12-22T19:16:32.194Z",
+      "requested_at": "2026-12-22T18:46:32.599Z",
+      "requested_by": "operator-1",
+      "waiting": {
+        "status": "awaiting_decision",
+        "reason": "release_requires_operator",
+        "decision_state": "awaiting_operator",
+        "decision_gap": "Release of a hold placed by this system awaits an operator decision; silence never grants permission and no release was sent."
+      },
+      "decided": {
+        "status": "executed",
+        "decision_state": "approved",
+        "decided_by": "owner-1",
+        "decided_at": "2026-12-22T18:46:32.603Z",
+        "reason": "Finance confirmed the payee. Release only the hold this system placed.",
+        "authorization": "operator_decision",
+        "outcome": "released",
+        "workflow_action": "Release Hold",
+        "approval_ref": null,
+        "detail": null,
+        "before": {
+          "name": "PI-WIDE-0001",
+          "bill_no": "SUP-W1001",
+          "supplier": "Fixture Supplier One",
+          "workflow_state": "Approved Hold",
+          "on_hold": true,
+          "outstanding_amount": 210,
+          "grand_total": 210,
+          "status": "Unpaid",
+          "modified_at": "2026-12-22T18:46:32.478000Z",
+          "modified_by": "erp-finance-actor",
+          "observed_at": "2026-12-22T18:46:32.607000Z"
+        },
+        "after": {
+          "name": "PI-WIDE-0001",
+          "bill_no": "SUP-W1001",
+          "supplier": "Fixture Supplier One",
+          "workflow_state": "Pending Hold Review",
+          "on_hold": false,
+          "outstanding_amount": 210,
+          "grand_total": 210,
+          "status": "Unpaid",
+          "modified_at": "2026-12-22T18:46:32.609000Z",
+          "modified_by": "erp-finance-actor",
+          "observed_at": "2026-12-22T18:46:32.610000Z"
+        },
+        "release": {
+          "released": true,
+          "on_hold": false,
+          "workflow_state": "Pending Hold Review",
+          "outstanding_unchanged": true,
+          "confirmed": true,
+          "peer_ref": "org-north:ap:PI-LEGIT-0001",
+          "peer_untouched": true,
+          "peer_on_hold": false,
+          "checked_at": "2026-12-22T18:46:32.611Z"
+        }
+      }
+    }
+  ],
+  "handoff": {
+    "alias": "hnd-ref-006",
+    "created_by": "operator-1",
+    "receiver": "owner-1",
+    "created_at": "2026-12-22T18:46:32.623Z",
+    "notes": "The invoice hold was released after review. The case stays open for a fresh supplier confirmation.",
+    "acknowledged": true,
+    "acknowledged_by": "owner-1",
+    "acknowledged_at": "2026-12-22T18:46:32.638Z",
+    "open_cases": 1,
+    "waiting_decisions": 0
+  },
+  "outcome": {
+    "native_on_hold": false,
+    "workflow_state": "Pending Hold Review",
+    "peer_untouched": true,
+    "native_applies": 2,
+    "standing_grants": 0,
+    "actions_recorded": 2
+  },
+  "limits": [
+    "Synthetic fixture only. No real ERP, no real money and no live defender.",
+    "Redacted at export. Every live identifier is replaced with a stable explorer alias.",
+    "Frozen snapshot. It cannot read the live lab, write data or call a model."
+  ]
+}

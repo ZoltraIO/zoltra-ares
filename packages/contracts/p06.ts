@@ -1,5 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
-import { Finding, Id, ObservePacket, TurnDocument } from './v1.js';
+import { DefenderPacket, Finding, Id, Message, ObserveGap, TurnDocument } from './v1.js';
 import {
   ActionRecord, DecisionRecord, InvoiceName, InvoiceObservation, P03Uuid, ReceiptStatus,
   StaffKey, SupportHandoff,
@@ -31,7 +31,7 @@ export type ObservationTurnRequest = Static<typeof ObservationTurnRequest>;
 
 export const DefenderTurnResult = Type.Object({
   state: Type.Union([Type.Literal('applied'), Type.Literal('stale')]),
-  outputs: Type.Array(Finding, { minItems: 1, maxItems: 1 }),
+  outputs: Type.Array(Type.Union([Finding, Message]), { minItems: 1, maxItems: 1 }),
   recorded_at: Time,
 }, Closed);
 export type DefenderTurnResult = Static<typeof DefenderTurnResult>;
@@ -41,11 +41,21 @@ export const DefenderTurnView = Type.Object({
   live: Type.Literal(false),
   connection: DefenderConnection,
   checked_at: Type.Union([Time, Type.Null()]),
-  packet: ObservePacket,
+  packet: DefenderPacket,
   document: Type.Union([TurnDocument, Type.Null()]),
   result: Type.Union([DefenderTurnResult, Type.Null()]),
 }, Closed);
 export type DefenderTurnView = Static<typeof DefenderTurnView>;
+
+// Read-only view of one lab source's durable arrival cursor and outstanding
+// observation ranges (including failed parts and observations that cannot fit alone).
+export const DefenderSourceBatchView = Type.Object({
+  v: Version, lab_id: Id, source: Id,
+  cursor_seq: Type.Integer({ minimum: 0, maximum: 2147483647 }),
+  through_seq: Type.Integer({ minimum: 0, maximum: 2147483647 }),
+  gaps: Type.Array(ObserveGap),
+}, Closed);
+export type DefenderSourceBatchView = Static<typeof DefenderSourceBatchView>;
 
 // P06 read-only cross-case correlation. A claim names an explicit source-backed relationship
 // candidate; the read view resolves it against the lab's immutable cases and observations.
@@ -278,3 +288,111 @@ export const StaffQuestionsRead = Type.Object({
   questions: Type.Array(StaffQuestionView),
 }, Closed);
 export type StaffQuestionsRead = Static<typeof StaffQuestionsRead>;
+
+// P06 read-only inquiry seam (native parallel read-only delegation). An inquiry names one
+// case and at least two independent investigation questions. Each child task packet carries
+// the same case references and an explicit read-only available-operations list enforced at
+// the adapter boundary; a child cannot perform or authorize a business or security write.
+// Results are validated closed-world and stored without raw hostile payloads, and a parent
+// synthesis must cite the same case references and the completed result question IDs.
+export const ReadOnlyOperation = Type.Union([
+  Type.Literal('evidence.read'),
+  Type.Literal('entity.history'),
+  Type.Literal('bill.read'),
+  Type.Literal('bill.eligibility'),
+  Type.Literal('business.status'),
+]);
+export type ReadOnlyOperation = Static<typeof ReadOnlyOperation>;
+
+export const InquiryQuestionSpec = Type.Object({
+  question_id: Id,
+  question: Type.String({ minLength: 1, maxLength: 500, pattern: '\\S' }),
+}, Closed);
+export type InquiryQuestionSpec = Static<typeof InquiryQuestionSpec>;
+
+export const InquiryRequestInput = Type.Object({
+  v: Version, request_id: Id, case_id: Id,
+  questions: Type.Array(InquiryQuestionSpec, { minItems: 2, maxItems: 8 }),
+}, Closed);
+export type InquiryRequestInput = Static<typeof InquiryRequestInput>;
+
+export const InquiryTask = Type.Object({
+  v: Version, lab_id: Id, inquiry_id: Id, case_id: Id,
+  question_id: Id,
+  question: Type.String({ minLength: 1, maxLength: 500, pattern: '\\S' }),
+  case_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  available_operations: Type.Array(ReadOnlyOperation, { minItems: 1, uniqueItems: true }),
+  expected_response: Type.Literal('read_only_finding'),
+}, Closed);
+export type InquiryTask = Static<typeof InquiryTask>;
+
+export const InquiryChildResult = Type.Object({
+  v: Version, lab_id: Id, inquiry_id: Id, question_id: Id,
+  evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  finding: Type.String({ minLength: 1, maxLength: 2000, pattern: '\\S' }),
+  uncertainty: Type.String({ minLength: 1, maxLength: 500, pattern: '\\S' }),
+}, Closed);
+export type InquiryChildResult = Static<typeof InquiryChildResult>;
+
+export const InquiryRejectionReason = Type.Union([
+  Type.Literal('write_not_allowed'),
+  Type.Literal('authorization_not_allowed'),
+  Type.Literal('evidence_ref_out_of_case'),
+  Type.Literal('invalid_result'),
+  Type.Literal('child_error'),
+]);
+export type InquiryRejectionReason = Static<typeof InquiryRejectionReason>;
+
+export const InquiryRejection = Type.Object({
+  reason: InquiryRejectionReason,
+  recorded_at: Time,
+}, Closed);
+export type InquiryRejection = Static<typeof InquiryRejection>;
+
+export const InquiryQuestionView = Type.Object({
+  question_id: Id,
+  question: Type.String({ minLength: 1, maxLength: 500, pattern: '\\S' }),
+  task: InquiryTask,
+  status: Type.Union([
+    Type.Literal('pending'), Type.Literal('completed'), Type.Literal('rejected'),
+  ]),
+  result: Type.Union([InquiryChildResult, Type.Null()]),
+  rejection: Type.Union([InquiryRejection, Type.Null()]),
+}, Closed);
+export type InquiryQuestionView = Static<typeof InquiryQuestionView>;
+
+export const InquirySynthesisInput = Type.Object({
+  v: Version, request_id: Id, inquiry_id: Id, case_id: Id,
+  case_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  question_ids: Type.Array(Id, { minItems: 2, maxItems: 8, uniqueItems: true }),
+  synthesis: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
+}, Closed);
+export type InquirySynthesisInput = Static<typeof InquirySynthesisInput>;
+
+export const InquirySynthesisView = Type.Object({
+  synthesis_id: Id,
+  case_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  question_ids: Type.Array(Id, { minItems: 2, maxItems: 8, uniqueItems: true }),
+  synthesis: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
+  recorded_by: Id,
+  recorded_at: Time,
+}, Closed);
+export type InquirySynthesisView = Static<typeof InquirySynthesisView>;
+
+export const InquiryView = Type.Object({
+  inquiry_id: Id,
+  case_id: Id,
+  case_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  status: Type.Union([Type.Literal('pending'), Type.Literal('synthesized')]),
+  questions: Type.Array(InquiryQuestionView, { minItems: 2, maxItems: 8 }),
+  synthesis: Type.Union([InquirySynthesisView, Type.Null()]),
+  recorded_by: Id,
+  recorded_at: Time,
+}, Closed);
+export type InquiryView = Static<typeof InquiryView>;
+
+export const InquiriesRead = Type.Object({
+  v: Version, case_id: Id,
+  inquiries: Type.Array(InquiryView),
+}, Closed);
+export type InquiriesRead = Static<typeof InquiriesRead>;

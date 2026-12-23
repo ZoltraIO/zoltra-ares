@@ -46,6 +46,14 @@ The tests use PostgreSQL and the same in-process API as the manual command. The 
 
 The local defender turn, cross-case link, source-backed job chain and scoped staff question slice is documented in [local-p06.md](local-p06.md) and checked with `npm run test:p06`.
 
-The P01 fixture does not implement a live connector, a hosted identity adapter, a defender worker, authorization grants for business actions, or the full analyst UI.
+The local pinned ATT&CK/ATLAS catalog mapping and read-only fixture coverage slice with exact citation checks, persisted case/source-record linkage and the technique query returning exact case reads is documented in [local-p07.md](local-p07.md) and checked with `npm run test:p07`.
+
+The local bounded autonomous response slice (standing-grant invoice hold, wider operator-approved action and dispatch refusal for revoked, stale or expired grants) is documented in [local-p08.md](local-p08.md) and checked with `npm run test:p08`. It uses local fake data and fake money only and does not satisfy the live ERPNext payment-path proof gate.
+
+The P10 slice 1 intervene and handoff backend (live takeover, grant revision history, precedents, findings, private shared chat, drafts, shift handoffs, stale and sustained states) is documented in [local-p10.md](local-p10.md) and checked with `npm run test:p10`. The P10 analyst UI is a later slice.
+
+The P11 self-host manual walkthrough runs one complete synthetic case from evidence through finding, a hold and a release that both wait for a lab owner decision, and a shift handoff. From a clean clone run `npm run walkthrough`. It starts and removes its own scratch PostgreSQL cluster and loopback ERP fixture, needs no hosted inference or account, and is described in [local-p11.md](local-p11.md).
+
+The P01 fixture does not implement a live connector, a hosted identity adapter, a defender worker, authorization grants for business actions on a real ERP site, or the full analyst UI.
 
 Implementation references: [Fastify request validation](https://fastify.dev/docs/latest/Reference/Validation-and-Serialization/), [in-process testing](https://fastify.dev/docs/latest/Guides/Testing/), [node-postgres transactions](https://node-postgres.com/features/transactions), and [PostgreSQL 16 cluster control](https://www.postgresql.org/docs/16/app-pg-ctl.html).

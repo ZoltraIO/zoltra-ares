@@ -5,6 +5,7 @@ import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { privateConnectorDirectory } from '../connector/boundary.js';
 import { Id } from '../../packages/contracts/v1.js';
+import { WorkflowConfig } from '../../packages/contracts/p03.js';
 
 const Closed = { additionalProperties: false };
 const Port = Type.Integer({ minimum: 1, maximum: 65535 });
@@ -22,6 +23,26 @@ const PrivateDB = Type.Object({ host: Type.String({ pattern: '^[a-z0-9-]+[.]rail
 const Edge = Type.Object({ mode: Type.Literal('r3'), port: Port, db: PrivateDB, scope: Scope }, Closed);
 const Outbound = Type.Object({ mode: Type.Literal('r3'), origin: Path, state: Path }, Closed);
 const Migration = Type.Object({ mode: Type.Literal('r3'), db: PrivateDB, scope: Scope, runtimeUser: Id }, Closed);
+const WorkerErp = Type.Object({
+  site_id: Id, host_header: Type.String({ minLength: 1, maxLength: 200 }), port: Port,
+  company: Type.String({ minLength: 1, maxLength: 200 }), time_zone: Type.String({ minLength: 1, maxLength: 80 }),
+  workflow_state_field: Type.String({ pattern: '^[a-z][a-z0-9_]{0,63}$' }),
+  workflow: WorkflowConfig, action: Type.String({ minLength: 1, maxLength: 120 }),
+  finance_user_id: Type.String({ minLength: 1, maxLength: 200 }),
+  finance_credential: Type.String({ minLength: 1, maxLength: 600, pattern: '\\S' }),
+  billing_user_id: Type.String({ minLength: 1, maxLength: 200 }),
+  billing_credential: Type.String({ minLength: 1, maxLength: 600, pattern: '\\S' }),
+}, Closed);
+const WorkerZammad = Type.Object({
+  base_url: Path, organization_id: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+  support_token: Type.String({ minLength: 1, maxLength: 600, pattern: '\\S' }),
+  support_user_id: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+  support_login: Type.String({ minLength: 1, maxLength: 120 }),
+}, Closed);
+const Worker = Type.Object({
+  mode: Type.Literal('r3-worker'), origin: Path, state: Path,
+  erp: WorkerErp, zammad: WorkerZammad,
+}, Closed);
 
 export class ConfigError extends Error {}
 
@@ -36,7 +57,7 @@ async function privateFile(directory: string, name: string) {
   } finally { await fd.close(); }
 }
 
-async function readConfig(role: 'receiver' | 'connector' | 'migration', args: string[]) {
+async function readConfig(role: 'receiver' | 'connector' | 'migration' | 'worker', args: string[]) {
   if (args.length !== 1) throw new ConfigError();
   const [directory] = args;
   await privateConnectorDirectory(directory);
@@ -49,7 +70,7 @@ async function readConfig(role: 'receiver' | 'connector' | 'migration', args: st
   };
   if (role === 'migration') {
     if (!Value.Check(Migration, settings) || settings.runtimeUser === settings.db.user) throw new ConfigError();
-    return { role, settings, password: await password() } as const;
+    return { role: 'migration', settings, password: await password() } as const;
   }
   const token = (await file('token')).toString('utf8').replace(/\r?\n$/, '');
   if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token) || /[\r\n]/.test(token)) throw new ConfigError();
@@ -57,7 +78,7 @@ async function readConfig(role: 'receiver' | 'connector' | 'migration', args: st
     if (Value.Check(Edge, settings)) return { role: 'edge', settings, token, password: await password() } as const;
     if (!Value.Check(Receiver, settings)) throw new ConfigError();
     await privateConnectorDirectory(settings.db.socket);
-    return { role, settings, token, tls: { cert: await file('tls-cert.pem'), key: await file('tls-key.pem') } } as const;
+    return { role: 'receiver', settings, token, tls: { cert: await file('tls-cert.pem'), key: await file('tls-key.pem') } } as const;
   }
   if (Value.Check(Outbound, settings)) {
     await privateConnectorDirectory(settings.state);
@@ -66,13 +87,21 @@ async function readConfig(role: 'receiver' | 'connector' | 'migration', args: st
       ca: url.hostname.endsWith('.test') ? await file('ca.pem') : undefined,
       input: JSON.parse((await file('observation.json')).toString('utf8')) as unknown } as const;
   }
+  if (Value.Check(Worker, settings)) {
+    if (settings.erp.site_id !== settings.erp.workflow.site_id) throw new ConfigError();
+    await privateConnectorDirectory(settings.state);
+    const url = new URL(settings.origin);
+    if (url.protocol !== 'https:') throw new ConfigError();
+    return { role: 'worker', settings, token,
+      ca: url.hostname.endsWith('.test') ? await file('ca.pem') : undefined } as const;
+  }
   if (!Value.Check(Connector, settings)) throw new ConfigError();
   await privateConnectorDirectory(settings.state);
   const input: unknown = JSON.parse((await file('observation.json')).toString('utf8'));
-  return { role, settings, token, ca: await file('ca.pem'), input } as const;
+  return { role: 'connector', settings, token, ca: await file('ca.pem'), input } as const;
 }
 
-export async function config(role: 'receiver' | 'connector' | 'migration', args: string[]) {
+export async function config(role: 'receiver' | 'connector' | 'migration' | 'worker', args: string[]) {
   try { return await readConfig(role, args); }
   catch { throw new ConfigError(); }
 }

@@ -196,6 +196,7 @@ let trail = [];
 let at = -1;
 let clickedKey = null;
 let returningFrom = null;
+let clickedTarget = null;
 // A place to restore once a read brings it back: { key, scroll, holder }.
 let wanted = null;
 // This page restores scroll itself. The browser's own restore could land after ours.
@@ -373,11 +374,14 @@ function repaint(fallback = null) {
 function returnControl() {
   const origin = trail[at - 1];
   if (!origin) return `<a class="return" href="${links.queue()}" data-key="return">Go to queue</a>`;
-  const { screen, params } = parse(origin.hash);
+  const { screen, rest, params } = parse(origin.hash);
   const tab = params.get('tab');
-  const place = screen === 'cases' ? (['evidence', 'timeline'].includes(tab) ? tab : 'investigation')
+  const place = screen === 'cases' ? (['evidence', 'timeline', 'response', 'findings'].includes(tab) ? tab : 'investigation')
     : screen === 'search' ? (params.has('native_invoice_id') ? 'results' : 'search')
-      : screen === 'entities' ? 'entity' : screen === 'queue' ? 'queue' : 'shift';
+      : screen === 'entities' ? 'entity' : screen === 'queue' ? 'queue' : screen === 'authority' ? (rest[0] === 'grants' ? 'grant' : 'authority')
+        : screen === 'handoffs' ? (rest[0] ? 'handoff' : 'handoffs') : screen === 'context' ? 'saved context'
+          : screen === 'conversation' ? 'messages'
+        : screen === 'coverage' ? (rest.length === 3 ? 'technique' : rest.length === 2 ? 'tactic' : 'coverage') : 'shift';
   return `<button type="button" class="return" data-action="return" data-key="return">
     <span aria-hidden="true">←</span> Back to ${place}</button>`;
 }
@@ -420,6 +424,9 @@ async function load({ evidence = true } = {}) {
     if (result.observation) setObservation(result.observation);
     const news = adoptCase(result.read);
     phase = 'ready';
+    // A live refresh reads the response state and the open thread too. Neither moves a draft.
+    if (response) readResponse(true);
+    if (chat.read) readChat();
     repaint('outcome');
     announce(news || (before === null ? `Case loaded at revision ${view.case.revision}.`
       : before === view.case.revision ? `No changes. The case is at revision ${before}.`
@@ -628,6 +635,7 @@ function shiftScreen() {
         </section>
       </div>
       <aside aria-label="Shift context">
+        ${shiftHandoff()}
         <section class="side">
           <h2>Data source</h2>
           <p>${chip(words.source)}</p>
@@ -714,7 +722,7 @@ function evidenceLink(key, item = observation) {
     ${body}</a>` : `<div class="evidence-link">${body}</div>`;
 }
 
-const tabs = { summary: 'Summary', timeline: 'Timeline', evidence: 'Evidence', entities: 'Entities' };
+const tabs = { summary: 'Summary', timeline: 'Timeline', evidence: 'Evidence', entities: 'Entities', response: 'Response', findings: 'Findings' };
 
 function caseScreen({ rest, params }) {
   if (rest.length !== 1 || rest[0] !== caseId) return missingScreen();
@@ -722,7 +730,12 @@ function caseScreen({ rest, params }) {
   const wanted = params.get('observation');
   const body = tab === 'timeline' ? timelinePanel()
     : tab === 'evidence' ? evidencePanel(!wanted || wanted === observation.ref)
-      : tab === 'entities' ? entitiesPanel() : summaryPanel();
+      : tab === 'entities' ? entitiesPanel() : tab === 'response' ? responsePanel()
+        : tab === 'findings' ? findingsPanel(params) : summaryPanel();
+  const takeover = takeoverOf();
+  // On Response, the aside is the 440px decision sheet whenever an action is chosen or waiting.
+  const aside = tab === 'response' ? decisionSheet(params) : dispositionPanel();
+  const sheet = aside.includes('class="sheet"');
   return {
     name: `${tabs[tab]}, ${TITLE}`,
     crumbs: ['Investigation', caseId],
@@ -733,14 +746,15 @@ function caseScreen({ rest, params }) {
           <h1 class="case-title" tabindex="-1" ${tab === 'summary' ? 'data-start' : ''}>${TITLE}</h1>
           <p class="id-line">${mono(view.case.case_id)}</p>
         </div>
-        <div class="chips">${statusChip()}${chip(`Revision ${view.case.revision}`, 'chip-mono')}</div>
-        <button type="button" class="jump" data-action="jump" data-key="jump">Go to disposition</button>
+        <div class="chips">${statusChip()}${chip(`Revision ${view.case.revision}`, 'chip-mono')}${takeover
+    ? `<span class="chip chip-pause" data-key="takeover-chip">Taken over by ${esc(takeover.principal_id)}</span>` : ''}</div>
+        <button type="button" class="jump" data-action="jump" data-key="jump">${sheet ? 'Go to decision' : 'Go to disposition'}</button>
       </header>
       <nav class="tabs" aria-label="Investigation sections">${Object.entries(tabs).map(([id, label]) =>
     `<a href="${links.investigation(id)}" data-replace data-key="tab-${id}" ${id === tab ? 'aria-current="page"' : ''}>${label}</a>`).join('')}</nav>
-      <div class="columns columns-case">
+      <div class="columns ${sheet ? 'columns-sheet' : 'columns-case'}">
         <div>${body}</div>
-        <aside aria-label="Ownership and disposition">${dispositionPanel()}</aside>
+        <aside aria-label="${sheet ? 'Decision' : 'Ownership and disposition'}">${aside}</aside>
       </div>
     </div>`,
   };
@@ -790,9 +804,11 @@ function timelinePanel() {
     at: when, rank: revision + 1, html: `<li data-at="${esc(when)}">
         <div class="timeline-mark mono">r${revision}</div>
         <div>
-          <p class="timeline-title"><strong>${input.kind === 'resolve' ? 'Case resolved' : 'Case opened'}</strong>${simulated}</p>
+          <p class="timeline-title"><strong>${input.kind === 'resolve' ? 'Case resolved' : input.kind === 'takeover' ? 'Case taken over' : 'Case opened'}</strong>${simulated}</p>
           <p class="quiet">${mono(by)} · ${stamp(when)}</p>
-          ${input.kind === 'resolve' ? `<p>Routine dispute</p><blockquote>${esc(input.reason)}</blockquote>` : `<p>${words.opened}</p>`}
+          ${input.kind === 'resolve' ? `<p>Routine dispute</p><blockquote>${esc(input.reason)}</blockquote>`
+    : input.kind === 'takeover' ? `<p>Taken over by ${mono(by)}</p><blockquote>${esc(input.reason)}</blockquote>`
+      : `<p>${words.opened}</p>`}
           ${manual ? `<p class="quiet">Request ${mono(input.request_id)}</p>` : ''}
         </div></li>`,
   }));
@@ -1092,7 +1108,1563 @@ function missingScreen() {
   };
 }
 
-const screens = { shift: shiftScreen, queue: queueScreen, cases: caseScreen, search: searchScreen, entities: entityScreen };
+// ---------- Bounded response (browser test only: the P08 routes in apps/api/manual.ts) ----------
+
+// Agent requests inside a standing grant act without waiting. This screen never adds an approval step;
+// it shows what happened and asks for a decision only on actions the API holds for one.
+const CAPABILITY_WORDS = { 'bill.hold': 'Hold one invoice', 'bill.batch_hold': 'Hold several invoices', 'bill.release': 'Release a hold' };
+const STATUS_WORDS = {
+  requested: 'Requested', awaiting_decision: 'Waiting for a decision', dispatching: 'Sending to Finance now',
+  unknown: 'Result unknown', executed: 'Done', refused: 'Refused', declined: 'Declined', partial: 'Partly done',
+  needs_investigation: 'Needs investigation',
+};
+const OUTCOME_WORDS = {
+  held: 'Held, confirmed by readback', held_from_readback: 'Held, seen in readback after a failed reply',
+  released: 'Released, confirmed by readback', released_from_readback: 'Released, seen in readback after a failed reply',
+  denied: 'Denied by Finance', rejected: 'Rejected by Finance', unknown: 'Unknown', ineligible: 'Not eligible',
+  not_attempted: 'Not attempted',
+};
+// After a conflicting recheck the hold is no longer current, so its line reads as a past
+// confirmation rather than a fresh "Held, confirmed by readback".
+function outcomeWords(action, item) {
+  const conflict = action.recheck.conflict;
+  if (conflict && (item.outcome === 'held' || item.outcome === 'held_from_readback')) {
+    const at = action.recheck.last_confirmed_at ?? action.protection?.checked_at ?? item.completed_at;
+    return at ? `Was held, confirmed by readback at ${stamp(at)}; a later check found a change`
+      : 'Was held, confirmed by readback; a later check found a change';
+  }
+  return OUTCOME_WORDS[item.outcome];
+}
+const DECISION_WORDS = {
+  read: 'Read only', allowed_by_grant: 'Allowed by a standing grant', approved_by_operator: 'Approved by an operator',
+  waiting: 'Waiting for a decision', denied: 'Denied', unknown: 'Unknown',
+};
+const CONFLICT_WORDS = { released_by_finance: 'Finance released it', paid: 'It was paid', edited: 'It was edited in Finance' };
+const CHANGED_FIELDS = ['on_hold', 'workflow_state', 'status', 'is_paid', 'outstanding_amount', 'grand_total', 'bill_no',
+  'supplier', 'modified_by', 'modified_at'];
+const ERP_NOTE = 'Fake invoices in a local test ERP. Nothing here moves money.';
+const RELEASE_TEXT = {
+  expected_effect: (name) => `Return ${name} to its prior payable workflow state without moving money.`,
+  impact: 'The supplier invoice becomes payable again. No payment is created.',
+  undo: 'Finance may place its own hold under its own authorized identity.',
+  no_reply: 'Silence never authorizes a release.',
+};
+
+let response = null;      // { state, kind, at, actions, grants, pauses, turns, containment, stop }
+let responseNote = '';    // What the last write did, in words
+let writing = null;       // The control whose write is on its way
+const drafts = { sheet: '', sheetFor: null, choice: null, pause: '', release: '', revoke: {} };
+
+const canWrite = () => manual && who?.role !== 'viewer';
+const isOwner = () => manual && who?.role === 'owner';
+const statusChipFor = (status) => chip(STATUS_WORDS[status], status === 'awaiting_decision' ? 'chip-open' : `status-${status}`);
+const targetsOf = (action) => action.request.target_names.map(mono).join(', ');
+const actionLink = (id, extra = '') => `${links.investigation('response')}&action=${encodeURIComponent(id)}${extra}`;
+
+function readResponse(force = false) {
+  if (response && !force) return response;
+  response?.stop.abort();
+  // A read again keeps the last picture on screen until the new one is complete, so open forms stay put.
+  const last = response?.state === 'done' ? response : null;
+  const mine = response = last ? { ...last, refreshing: true, stop: new AbortController() } : { state: 'loading', stop: new AbortController() };
+  const { signal } = mine.stop;
+  Promise.all([manual.actions(caseId, signal), manual.authority(signal), manual.pauses(signal), manual.caseTurns(caseId, signal),
+    manual.caseState(caseId, signal), manual.findings(caseId, signal), manual.precedents(signal), manual.handoffs(signal),
+    manual.drafts(caseId, signal)])
+    .then(async (replies) => {
+      if (response !== mine) return;
+      const [actions, authority, pauses, turns, caseState, findings, precedents, handoffs, drafts] = replies;
+      let failed = replies.find((item) => !item.ok);
+      let checks = [];
+      if (!failed) {
+        // Recurrence: each operation on this case, with the identities that asked for it.
+        const groups = new Map();
+        for (const item of actions.value.actions.filter((one) => one.case_id === caseId)) {
+          groups.set(item.request.capability, (groups.get(item.request.capability) ?? new Set()).add(item.requested.by));
+        }
+        const results = await Promise.all([...groups].map(([operation, ids]) =>
+          manual.checkPrecedents({ case_id: caseId, operation, identities: [...ids].sort() }, signal)));
+        if (response !== mine) return;
+        if (results.some((item) => item.kind !== 'done')) failed = { kind: 'unavailable' };
+        else checks = results.map((item) => item.value);
+      }
+      // One failed read shows none of it. A partial picture could hide a pause or a waiting decision.
+      Object.assign(mine, failed ? { state: 'failed', kind: failed.kind } : {
+        state: 'done', actions: actions.value.actions.filter((item) => item.case_id === caseId), allActions: actions.value.actions,
+        grants: authority.value.grants, pauses: pauses.value, turns: turns.value.turns, containment: turns.value.containment,
+        caseState: caseState.value, findings: findings.value.findings, precedents: precedents.value.precedents,
+        handoffs: handoffs.value.handoffs, checks,
+      }, { at: new Date().toISOString(), refreshing: false });
+      if (!failed) adoptDrafts(drafts.value.drafts);
+      if (showsResponse()) repaint('response-read');
+      paintChat();
+    });
+  return mine;
+}
+
+function responseReadLine(read) {
+  const again = '<button type="button" data-action="response-again" data-key="response-again">Read again</button>';
+  if (read.state === 'loading') return `<p class="quiet read-state" data-key="response-read" tabindex="-1">Reading actions, pauses and grants.</p>`;
+  if (read.state === 'failed') return `<p class="alert read-state" data-key="response-read" tabindex="-1">Couldn't read actions, pauses
+    and grants at ${clockTime(read.at)}. ${problem({ kind: read.kind, what: 'the response state' })} Nothing is shown until a read succeeds.</p>
+    <div class="actions">${again}</div>`;
+  return `<div class="coverage-read"><p class="quiet" data-key="response-read" tabindex="-1">${read.refreshing ? 'Reading again. Showing the read from'
+    : 'Read from the local test API at'} ${clockTime(read.at)}.</p>${again}</div>`;
+}
+
+function offlineResponse() {
+  return `<section><h2 tabindex="-1" data-start data-key="response">Response</h2>
+    <p class="lead">Actions, pauses and grants come from the local test API. The offline fixture has none, so nothing is shown here.</p></section>`;
+}
+
+// Four states that must never look alike: a pause here, a pause everywhere, a defender that is down
+// or out of touch, and a live action waiting for someone.
+function stateBlock(read) {
+  const { pauses, actions, caseState: state } = read;
+  const casePause = pauses.cases.find((item) => item.case_id === caseId);
+  const waiting = actions.filter((item) => item.status === 'awaiting_decision');
+  const pauseLine = (pause) => `Paused by ${mono(pause.paused_by)} at ${stamp(pause.paused_at)}. ${esc(pause.reason)}`;
+  const checked = state.defender_checked_at;
+  const latest = { connection: state.defender_connection };
+  const defender = {
+    connected: `Connected at the last check, ${checked ? stamp(checked) : 'time not recorded'}.`,
+    disconnected: `Down. The last check${checked ? ` at ${stamp(checked)}` : ''} couldn't reach it.`,
+    unknown: 'Unknown. No check has reached the defender yet.',
+    manual: 'No defender has run in this lab. Work here is manual.' }[state.defender_connection];
+  const rows = [
+    ['state-case', 'This case', casePause ? chip('Paused here', 'chip-pause') : chip('Running', ''), casePause ? pauseLine(casePause) : 'Autonomous writes on this case can run.'],
+    ['state-global', 'Whole lab', pauses.global ? chip('Paused everywhere', 'chip-pause-global') : chip('Running', ''),
+      pauses.global ? pauseLine(pauses.global) : 'No lab-wide pause.'],
+    ['state-defender', 'Defender', chip({ connected: 'Connected', disconnected: 'Down', unknown: 'Not reached', manual: 'Manual' }[latest.connection],
+      latest.connection === 'connected' ? '' : 'chip-down'), defender],
+    ['state-waiting', 'Waiting on a person', chip(waiting.length ? `${waiting.length} waiting` : 'None', waiting.length ? 'chip-open' : ''),
+      waiting.length ? waiting.map((item) => `<a class="text-link" href="${actionLink(item.action_id)}" data-replace
+        data-key="waiting-${esc(item.action_id)}">${esc(CAPABILITY_WORDS[item.request.capability] ?? item.request.capability)}</a>`).join(', ')
+        : 'No live action on this case is waiting for a decision.'],
+    ...freshnessRows(state),
+  ];
+  return `<dl class="state-grid">${rows.map(([key, label, badge, text]) => `<div data-key="${key}"><dt>${label}</dt>
+    <dd>${badge}<span>${text}</span></dd></div>`).join('')}</dl>
+    ${pauseControls(casePause, pauses.global)}`;
+}
+
+function disabled(label, reason, key) {
+  return `<span class="disabled-control"><button type="button" disabled aria-describedby="${key}-why" data-key="${key}">${label}</button>
+    <span class="quiet" id="${key}-why">Not available: ${mono(reason)}</span></span>`;
+}
+
+function pauseControls(casePause, globalPause) {
+  if (!canWrite()) return '<p class="quiet">You can read these states. Only an operator or owner can pause or resume.</p>';
+  const busy = writing?.startsWith('pause');
+  const button = (kind, scope, label) => `<button type="submit" name="pause" value="${kind}:${scope}" data-key="pause-${kind}-${scope}" ${busy ? 'disabled' : ''}>${label}</button>`;
+  return `<form id="pause-form" class="pause-form" novalidate data-no-enter>
+    <label for="pause-reason">Reason for pausing or resuming</label>
+    <input id="pause-reason" data-key="pause-reason" maxlength="400" autocomplete="off" value="${esc(drafts.pause)}" aria-describedby="pause-error pause-note">
+    <p class="field-error" id="pause-error"></p>
+    <div class="actions">
+      ${casePause ? button('resume', 'case', 'Resume this case') : button('pause', 'case', 'Pause this case')}
+      ${!globalPause ? button('pause', 'global', 'Pause autonomous writes everywhere')
+    : isOwner() ? button('resume', 'global', 'Resume everywhere') : disabled('Resume everywhere', 'owner_required', 'pause-resume-global')}
+    </div>
+    <p class="quiet" id="pause-note">A pause stops the next autonomous write. It does not undo anything already sent.</p>
+  </form>`;
+}
+
+// A hold this system placed on the case's invoice, confirmed from readback.
+function confirmedHold(action) {
+  if (!['bill.hold', 'bill.batch_hold'].includes(action.request.capability) || !['executed', 'partial'].includes(action.status)) return null;
+  const name = view.case.scope.native_invoice_id;
+  return action.protection?.targets.find((item) => item.invoice_name === name && item.held) ?? null;
+}
+
+function releaseOf(read, hold) {
+  return read.actions.filter((item) => item.request.capability === 'bill.release' && item.request.hold_action_id === hold.action_id).at(-1) ?? null;
+}
+
+function recheckLine(action) {
+  const { recheck } = action;
+  if (!recheck.last_checked_at && recheck.last_result === 'not_executed') return '';
+  const at = recheck.last_checked_at ? stamp(recheck.last_checked_at) : 'an unrecorded time';
+  if (recheck.last_result === 'conflict' && recheck.conflict) {
+    const { previous_readback: before, current_readback: now } = recheck.conflict;
+    const changed = CHANGED_FIELDS.filter((key) => before[key] !== now[key]);
+    return `<div class="conflict-box" data-key="recheck-${esc(action.action_id)}"><p><strong>Changed since the confirmed readback.</strong>
+      ${CONFLICT_WORDS[recheck.conflict.kind]} at ${stamp(recheck.conflict.appeared_at)}. Seen at ${stamp(recheck.conflict.observed_at)}.</p>
+      <dl class="citations">${changed.map((key) => `<div><dt class="mono">${key}</dt><dd class="mono breakable">${esc(before[key])} → ${esc(now[key])}</dd></div>`).join('')}</dl>
+      <p class="quiet">${esc(recheck.conflict.detail)}</p></div>`;
+  }
+  const words = {
+    held: `Still held at the last check, ${at}. Nothing has changed since the confirmed readback.`,
+    released: `Still released at the last check, ${at}. Nothing has changed since the confirmed readback.`,
+    unknown: `Couldn't read Finance at ${at}. The state is unknown since ${recheck.unknown_since ? stamp(recheck.unknown_since) : at}.`,
+    not_held: `Not held at ${at}.`, not_released: `Not released at ${at}.`, not_executed: 'Not executed, so there is nothing to recheck.',
+  }[recheck.last_result];
+  return `<p class="recheck-line" data-key="recheck-${esc(action.action_id)}">${words}</p>`;
+}
+
+function actionCard(read, action) {
+  const hold = confirmedHold(action);
+  const release = hold && releaseOf(read, action);
+  const auth = action.authorization;
+  const by = action.requested.kind === 'agent' ? `defender agent ${mono(action.requested.by)}` : mono(action.requested.by);
+  const busy = writing === `recheck-${action.action_id}`;
+  const controls = [];
+  if (action.status === 'awaiting_decision') controls.push(`<a class="button" href="${actionLink(action.action_id)}" data-replace data-key="open-${esc(action.action_id)}">Open decision</a>`);
+  if (canWrite() && (action.recheck.last_checked_at || action.targets.some((item) => item.after)))
+    controls.push(`<button type="button" data-action="recheck" data-id="${esc(action.action_id)}" data-key="recheck-now-${esc(action.action_id)}" ${busy ? 'disabled' : ''}>${busy ? 'Rechecking' : 'Recheck now'}</button>`);
+  if (hold && !release && canWrite()) controls.push(`<a class="button" href="${actionLink(action.action_id, '&release=1')}" data-replace data-key="release-${esc(action.action_id)}">Request release</a>`);
+  return `<article class="action-card" data-key="action-${esc(action.action_id)}">
+    <div class="title-line"><h3>${esc(CAPABILITY_WORDS[action.request.capability] ?? action.request.capability)}</h3>${statusChipFor(action.status)}</div>
+    <p>${targetsOf(action)} at ${mono(action.request.target_ref.split(':')[0])}. Requested by ${by} at ${stamp(action.requested.at)}.</p>
+    <p class="quiet">${auth?.kind === 'standing_grant' ? `Ran under standing grant ${mono(auth.grant_id)} revision ${mono(auth.grant_revision)}, checked at ${stamp(auth.checked_at)}. No one had to approve it.`
+    : auth ? `Approved once by ${mono(auth.decided_by)} at ${stamp(auth.decided_at)}.` : action.decision.state === 'declined'
+      ? `Declined by ${mono(action.decision.principal_id)}. ${esc(action.decision.reason ?? '')}` : 'Not authorized to run yet.'}
+      ${action.reason ? ` Reason code ${mono(action.reason)}.` : ''}</p>
+    ${action.targets.length ? `<ul class="plain-list">${action.targets.map((item) => `<li>${mono(item.invoice_name)}: ${outcomeWords(action, item)}${item.detail ? ` (${mono(item.detail)})` : ''}</li>`).join('')}</ul>` : ''}
+    ${action.refused ? `<p class="alert">Refused: ${mono(action.refused.code)}${action.refused.detail ? `. ${esc(action.refused.detail)}` : ''}</p>` : ''}
+    ${action.interruption ? `<p class="alert">Interrupted by a ${action.interruption.kind === 'case_paused' ? 'case' : 'lab-wide'} pause at ${mono(action.interruption.phase)}: ${mono(action.interruption.outcome)}.
+      ${action.interruption.in_flight ? 'The call had already been sent. It was not recalled or undone.' : ''}</p>` : ''}
+    ${release ? `<p>Release ${release.status === 'executed' ? `confirmed by readback at ${release.release?.checked_at ? stamp(release.release.checked_at) : 'an unrecorded time'}`
+      : `requested: ${esc(STATUS_WORDS[release.status])}`}. <a class="text-link" href="${actionLink(release.action_id)}" data-replace data-key="see-release-${esc(action.action_id)}">See the release</a></p>` : ''}
+    ${recheckLine(action)}
+    ${controls.length ? `<div class="actions">${controls.join('')}</div>` : ''}
+  </article>`;
+}
+
+function turnsBlock(read) {
+  const { containment, turns } = read;
+  const contained = containment.confirmed
+    ? `<p data-key="containment"><strong>Confirmed from committed records.</strong> Action ${mono(containment.action_id)} shows the invoice held${containment.checked_at ? `, checked at ${stamp(containment.checked_at)}` : ''}. Business health ${mono(containment.business_health)}.</p>`
+    : `<p data-key="containment"><strong>Not confirmed.</strong> No committed action record shows this invoice held. Business health ${mono(containment.business_health)}.</p>`;
+  return `<section class="block"><h2>Containment</h2>${contained}
+    <p class="quiet">Only committed action records set this. The defender's own words never do.</p></section>
+    <section class="block"><h2>Defender turns (${turns.length})</h2>
+    ${turns.length ? turns.map((turn) => {
+      const prose = turn.document?.status === 'completed' ? turn.document.prose : '';
+      return `<article class="action-card" data-key="turn-${esc(turn.turn_id)}">
+        <div class="title-line"><h3>Turn ${mono(turn.turn_id)}</h3>${chip(turn.result?.state === 'stale' ? 'Stale, nothing applied' : turn.document ? `Document ${turn.document.status}` : 'No document')}</div>
+        <p class="quiet">Agent ${mono(turn.agent_id)} · started ${stamp(turn.created_at)} · defender ${esc(turn.connection)}</p>
+        <table class="calls"><thead><tr><th scope="col">Tool</th><th scope="col">Decision</th><th scope="col">Reason</th><th scope="col">Committed record</th></tr></thead>
+        <tbody>${turn.calls.map((item) => `<tr data-key="call-${esc(item.call_id)}"><td>${mono(item.tool)}</td><td>${DECISION_WORDS[item.decision]}</td>
+          <td>${item.reason ? mono(item.reason) : '<span class="missing">None</span>'}</td>
+          <td>${item.action ? `${esc(STATUS_WORDS[item.action.status])}${item.action.readback_confirmed ? ', readback confirmed' : ''}` : '<span class="missing">No action</span>'}</td></tr>`).join('')}</tbody></table>
+        ${prose ? `<div class="prose"><p class="title-line"><strong>What the defender wrote</strong>${chip('Unverified', 'chip-sim')}</p>
+          <blockquote data-key="prose-${esc(turn.turn_id)}">${esc(prose)}</blockquote>
+          <p class="quiet">Shown as text only. It is not a status and doesn't change the case.</p></div>` : ''}
+      </article>`;
+    }).join('') : '<p class="quiet">No defender turn on this case.</p>'}</section>`;
+}
+
+function responsePanel() {
+  if (!manual) return offlineResponse();
+  const read = readResponse();
+  return `<section><h2 tabindex="-1" data-start data-key="response">Response</h2>
+    <p class="lab-note">${chip('Synthetic', 'chip-sim')}<span>${ERP_NOTE}</span></p>
+    ${responseReadLine(read)}
+    ${responseNote ? `<p class="note" data-key="response-note" role="status">${responseNote}</p>` : ''}
+    ${read.state === 'done' ? `<section class="block"><h2>Autonomous writes</h2>${stateBlock(read)}</section>
+      ${takeoverBlock(read)}
+      <section class="block"><h2>Actions on this case (${read.actions.length})</h2>
+      ${read.actions.length ? [...read.actions].reverse().map((item) => actionCard(read, item)).join('') : '<p class="quiet">No action on this case.</p>'}</section>
+      ${recurrenceBlock(read)}
+      ${turnsBlock(read)}` : ''}
+  </section>`;
+}
+
+// The 440px sheet beside the case. Nothing is chosen for the analyst and Enter never decides.
+function decisionSheet(params) {
+  if (!manual || response?.state !== 'done') return dispositionPanel();
+  const wanted = params.get('action');
+  const action = wanted ? response.actions.find((item) => item.action_id === wanted)
+    : response.actions.find((item) => item.status === 'awaiting_decision');
+  if (!action) return dispositionPanel();
+  if (params.get('release') === '1') return releaseSheet(action);
+  if (drafts.sheetFor !== action.action_id) Object.assign(drafts, { sheetFor: action.action_id, sheet: '', choice: null });
+  // The reason is kept on the server per action. The choice is never kept, so nothing is ever chosen for the analyst.
+  const keptReason = keptDraft('action_decision', action.action_id);
+  if (keptReason && !keptReason.dirty && !keptReason.saving) drafts.sheet = keptReason.body.reason ?? '';
+  const changed = changedNote('action_decision', action.action_id, action.revision, 'decision');
+  const { request } = action;
+  const org = request.target_ref.split(':')[0];
+  const waiting = action.status === 'awaiting_decision';
+  const rows = [
+    ['Target', `${targetsOf(action)} at ${mono(org)}`],
+    ['Exact change', `${mono(request.capability)} on ${request.target_revisions.map((item) => `${mono(item.invoice_name)} at revision ${mono(item.expected_revision)}`).join(', ')}. ${esc(request.expected_effect)}`],
+    ['Who is affected', esc(request.impact)],
+    ['Undo', esc(request.undo)],
+    ['Deadline', `Recheck at ${stamp(request.recheck_at)}`],
+    ['If no one responds', esc(request.no_reply)],
+    ['Current state', `${esc(STATUS_WORDS[action.status])}${action.reason ? `, ${mono(action.reason)}` : ''}. Revision ${mono(action.revision)}.`],
+    ['Requested by', `${action.requested.kind === 'agent' ? 'Defender agent ' : ''}${mono(action.requested.by)} at ${stamp(action.requested.at)}`],
+    ['Purpose', esc(request.purpose)],
+  ];
+  const busy = writing === `decide-${action.action_id}`;
+  const label = { approve: 'Approve this scope once', decline: 'Decline', takeover: 'Take over and pause this case' }[drafts.choice];
+  const form = !waiting ? `<p data-key="sheet-status">In flight status: ${statusChipFor(action.status)}</p>
+      ${action.targets.length ? `<ul class="plain-list">${action.targets.map((item) => `<li>${mono(item.invoice_name)}: ${outcomeWords(action, item)}${item.detail ? ` (${mono(item.detail)})` : ''}</li>`).join('')}</ul>` : ''}
+      ${action.decision.state === 'approved' || action.decision.state === 'declined' ? `<p class="quiet">${capital(action.decision.state)} by ${mono(action.decision.principal_id)}: ${esc(action.decision.reason ?? '')}</p>` : ''}
+      ${action.refused ? `<p class="alert">Refused: ${mono(action.refused.code)}</p>` : ''}
+      ${changed}${drafts.sheet.trim() && canWrite() ? `<p data-key="sheet-kept">Your unsent reason is kept:</p><blockquote>${esc(drafts.sheet)}</blockquote>` : ''}`
+    : !canWrite() ? '<p class="quiet" data-key="sheet-readonly">You can read this decision. Only an operator or owner can decide.</p>'
+      : `<form id="decision-form" novalidate>
+      <fieldset class="choices"><legend>Your decision</legend><p class="quiet">Nothing is chosen for you.</p>
+        ${[['approve', 'Approve this scope once', 'Runs this exact change one time. It grants nothing for later.'],
+    ['decline', 'Decline', 'Nothing runs. Your reason is recorded.'],
+    ['takeover', 'Take over', 'Pauses autonomous writes on this case and leaves the work with you. Nothing already sent is undone.']].map(([value, title, help]) =>
+    `<label class="choice"><input type="radio" name="sheet-choice" value="${value}" data-key="sheet-${value}" ${drafts.choice === value ? 'checked' : ''}>
+          <span><strong>${title}</strong><span class="quiet">${help}</span></span></label>`).join('')}
+      </fieldset>
+      <label for="sheet-reason">Reason (required)</label>
+      <textarea id="sheet-reason" data-key="sheet-reason" maxlength="400" aria-describedby="sheet-error">${esc(drafts.sheet)}</textarea>
+      <p class="field-error" id="sheet-error"></p>
+      ${changed}${draftLine('action_decision', action.action_id)}
+      ${label ? `<button type="submit" class="primary" data-key="sheet-submit" ${busy ? 'disabled' : ''}>${busy ? 'Sending' : label}</button>`
+    : '<p class="quiet" data-key="sheet-pick">Choose a decision to continue.</p>'}
+    </form>`;
+  return `<section class="sheet" aria-labelledby="sheet-title">
+    <h2 id="sheet-title" tabindex="-1" data-key="sheet">${waiting ? 'Decision needed' : 'Action status'}: ${esc(CAPABILITY_WORDS[request.capability] ?? request.capability)}</h2>
+    <p class="sheet-target">${targetsOf(action)} at ${mono(org)}</p>
+    ${facts(rows)}
+    ${form}
+    <p class="quiet">Pausing never undoes an action. Undo means the step written above, done by Finance.</p>
+  </section>`;
+}
+
+function releaseSheet(hold) {
+  const target = confirmedHold(hold);
+  if (!target || !canWrite() || releaseOf(response, hold)) return `<section class="sheet"><h2 tabindex="-1" data-key="sheet">Release</h2>
+    <p>${!canWrite() ? 'Only an operator or owner can request a release.' : 'There is no confirmed hold here that can be released.'}</p></section>`;
+  const name = target.invoice_name;
+  const busy = writing === `release-${hold.action_id}`;
+  return `<section class="sheet" aria-labelledby="sheet-title">
+    <h2 id="sheet-title" tabindex="-1" data-key="sheet">Request release of ${esc(name)}</h2>
+    <p class="sheet-target">${mono(name)} at ${mono(view.case.scope.org_id)}</p>
+    ${facts([
+    ['Hold', `${mono(hold.action_id)}, placed by this system`],
+    ['Current readback', `${esc(target.workflow_state)}, on hold ${mono(target.on_hold)}, revision ${mono(target.readback.modified_at)}`],
+    ['Exact change', `${mono('bill.release')} on ${mono(name)}. ${esc(RELEASE_TEXT.expected_effect(name))}`],
+    ['Who is affected', esc(RELEASE_TEXT.impact)], ['Undo', esc(RELEASE_TEXT.undo)], ['If no one responds', esc(RELEASE_TEXT.no_reply)],
+  ])}
+    <p>The request waits for an operator decision. It never runs on a standing grant.</p>
+    <form id="release-form" novalidate>
+      <label for="release-reason">Why release it (required)</label>
+      <textarea id="release-reason" data-key="release-reason" maxlength="400" aria-describedby="release-error">${esc(drafts.release)}</textarea>
+      <p class="field-error" id="release-error"></p>
+      <button type="submit" class="primary" data-key="release-submit" data-id="${esc(hold.action_id)}" ${busy ? 'disabled' : ''}>${busy ? 'Sending' : 'Send release request'}</button>
+    </form>
+  </section>`;
+}
+
+function grantState(grant) {
+  if (grant.status === 'revoked') return chip('Revoked');
+  const now = Date.now();
+  if (now < Date.parse(grant.valid_from)) return chip('Not valid yet');
+  if (now > Date.parse(grant.valid_until)) return chip('Expired');
+  return chip('Active', 'chip-open');
+}
+
+function authorityScreen() {
+  const crumbs = ['Authority'];
+  if (!manual) return { name: 'Authority', crumbs, html: `<div class="page narrow-page"><h1 tabindex="-1" data-start>Authority</h1>
+    <p class="lead">Standing grants come from the local test API. The offline fixture has none, so nothing is shown here.</p></div>` };
+  const read = readResponse();
+  const lastUse = (grant) => (read.allActions ?? []).filter((item) => item.authorization?.kind === 'standing_grant'
+    && item.authorization.grant_id === grant.grant_id).at(-1);
+  const control = (grant) => {
+    if (!canWrite()) return '<span class="quiet">Read only</span>';
+    if (grant.status === 'active') return `<form class="revoke-form" data-grant="${esc(grant.grant_id)}" novalidate data-no-enter>
+      <label for="revoke-${esc(grant.grant_id)}">Reason</label>
+      <input id="revoke-${esc(grant.grant_id)}" data-key="revoke-reason-${esc(grant.grant_id)}" maxlength="400" value="${esc(drafts.revoke[grant.grant_id] ?? '')}">
+      <p class="field-error" id="revoke-error-${esc(grant.grant_id)}"></p>
+      <button type="submit" data-key="revoke-${esc(grant.grant_id)}" ${writing === `revoke-${grant.grant_id}` ? 'disabled' : ''}>Revoke</button></form>`;
+    return isOwner() ? `<button type="button" data-action="enable" data-id="${esc(grant.grant_id)}" data-key="enable-${esc(grant.grant_id)}"
+      ${writing === `enable-${grant.grant_id}` ? 'disabled' : ''}>Enable again for 4 hours</button>`
+      : disabled('Enable again', 'owner_required', `enable-${esc(grant.grant_id)}`);
+  };
+  const rows = read.state !== 'done' ? '' : read.grants.map((grant) => {
+    const used = lastUse(grant);
+    return `<tr data-key="grant-${esc(grant.grant_id)}">
+      <td data-label="Action"><div>${mono(grant.action)}<br>${grantState(grant)}<br><span class="quiet mono">${esc(grant.grant_id)} r${grant.revision}</span><br>
+        <a class="text-link" href="${grantLink(grant.grant_id)}" data-key="grant-open-${esc(grant.grant_id)}">History${canWrite() && grant.status === 'active' ? ' and revise' : ''}</a></div></td>
+      <td data-label="Scope"><div>${mono(grant.org_id)}, ${mono(grant.invoice_class)}<br>${grant.allowed_targets.map(mono).join(', ')}<br>
+        <span class="quiet">At most ${grant.limit.max_targets} invoice, up to ${mono(grant.limit.max_amount)} ${mono(grant.limit.currency)}</span></div></td>
+      <td data-label="Exclusions"><div>${grant.exclusions.map(mono).join('<br>')}</div></td>
+      <td data-label="Evidence conditions"><div>${mono(grant.evidence_condition)}</div></td>
+      <td data-label="Validity"><div>${stamp(grant.valid_from)}<br>to ${stamp(grant.valid_until)}<br><span class="quiet">${esc(grant.reversal)}</span></div></td>
+      <td data-label="Allowed impact"><div>${esc(grant.allowed_impact)}</div></td>
+      <td data-label="Grant owner"><div>${mono(grant.grant_owner)}</div></td>
+      <td data-label="Last use"><div>${used ? `${mono(used.action_id)}<br>${esc(STATUS_WORDS[used.status])} at ${stamp(used.authorization.checked_at)}` : '<span class="missing">Not used</span>'}</div></td>
+      <td data-label="Revoke"><div>${grant.revoked ? `<p class="quiet">Revoked by ${mono(grant.revoked.by)} at ${stamp(grant.revoked.at)}. ${esc(grant.revoked.reason)}</p>` : ''}${control(grant)}</div></td>
+    </tr>`;
+  }).join('');
+  return {
+    name: 'Authority', crumbs,
+    html: `<div class="page">
+      ${returnControl()}
+      <h1 tabindex="-1" data-start>Authority</h1>
+      <p class="lead">Standing grants let the defender act inside a fixed scope without waiting. Nothing acts outside a grant unless an operator approves it once.</p>
+      <p class="lab-note">${chip('Synthetic', 'chip-sim')}<span>${ERP_NOTE}</span></p>
+      ${responseReadLine(read)}
+      ${responseNote ? `<p class="note" data-key="response-note" role="status">${responseNote}</p>` : ''}
+      <p class="quiet">${!canWrite() ? 'You have read access. Only an operator or owner sees controls here.'
+    : isOwner() ? 'As owner you can enable, revise and revoke grants.' : 'As operator you can narrow or revoke a grant. Only an owner can enable or widen one.'}</p>
+      ${read.state === 'done' ? (read.grants.length ? `<table class="authority"><thead><tr>${['Action', 'Scope', 'Exclusions', 'Evidence conditions', 'Validity',
+    'Allowed impact', 'Grant owner', 'Last use', 'Revoke'].map((head) => `<th scope="col">${head}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`
+    : '<p data-key="no-grants">No standing grant is configured. Everything waits for an operator.</p>') : ''}
+      ${read.state === 'done' ? precedentsBlock(read) : ''}
+    </div>`,
+  };
+}
+
+// ---------- Coverage (browser test only: GET /api/v1/coverage and its framework/technique query) ----------
+
+// Two separate views. Each tactic has one of four states, and nothing here adds them into one score.
+const FRAMEWORK_NAMES = { 'attack-enterprise': 'ATT&CK Enterprise', atlas: 'ATLAS' };
+const STATE_WORDS = {
+  observed_and_detected: ['Observed and detected', 'state-detected'],
+  telemetry_present_no_detection: ['Telemetry, no detection', 'state-telemetry'],
+  not_observable_in_lab: ['Not observable in this lab', 'state-blind'],
+  no_evidence_yet: ['No evidence yet', 'state-none'],
+};
+const UNRESOLVED_WORDS = {
+  catalog_release_mismatch: 'It names a different catalog release from the pinned one.',
+  technique_not_in_pinned_catalog: "The technique isn't in the pinned catalog.",
+  tactic_not_in_pinned_catalog: "The tactic isn't in the pinned catalog.",
+  tactic_technique_mismatch: "In the pinned catalog this technique doesn't belong to this tactic.",
+  evidence_ref_missing: "It cites evidence that isn't attached to the behavior.",
+  citation_proposal_mismatch: "Its citations don't match the evidence it names.",
+  observed_field_missing: "A field it cites isn't in the evidence.",
+  cited_value_mismatch: "A value it cites doesn't match the evidence.",
+  citation_support_rule_missing: 'No reviewed rule says these fields can support this technique.',
+  citation_does_not_support_technique: "The cited values don't show this technique.",
+};
+const UNLINKED_WORDS = {
+  case_link_missing: 'No investigation case is linked to it.',
+  case_not_found: "The linked case isn't in this lab.",
+  case_evidence_mismatch: 'The linked case was opened on different evidence.',
+  source_record_mismatch: "The stored source record doesn't match the evidence it cites.",
+};
+const LAB_DATA = 'Controlled synthetic lab data. A test fixture wrote these records. Nothing here was seen in a real system.';
+const notCounted = chip('Not counted', 'chip-sim');
+
+const coverageLinks = {
+  home: '#/coverage',
+  tactic: (framework, id) => `#/coverage/${framework}/${encodeURIComponent(id)}`,
+  technique: (framework, id) => `#/coverage/${framework}/techniques/${encodeURIComponent(id)}`,
+};
+
+// One coverage read and one technique read are kept, so going back doesn't read again.
+let coverageRead = null;
+let techniqueRead = null;
+
+function readCoverage(force = false) {
+  if (coverageRead && !force) return coverageRead;
+  coverageRead?.stop.abort();
+  const mine = coverageRead = { state: 'loading', value: coverageRead?.value ?? null, stop: new AbortController() };
+  manual.coverage(mine.stop.signal).then((result) => {
+    if (coverageRead !== mine) return;
+    // A failed read keeps nothing from before on screen. Old coverage could pass for current coverage.
+    Object.assign(mine, result.ok ? { state: 'done', value: result.value } : { state: 'failed', kind: result.kind, value: null },
+      { at: new Date().toISOString() });
+    if (parse(location.hash).screen !== 'coverage') return;
+    repaint('coverage-read');
+    announce(result.ok ? 'Coverage read.' : problem({ kind: result.kind, what: 'coverage' }));
+  });
+  return mine;
+}
+
+function readTechnique(framework, technique, force = false) {
+  const key = `${framework} ${technique}`;
+  if (techniqueRead?.key === key && !force) return techniqueRead;
+  techniqueRead?.stop.abort();
+  const mine = techniqueRead = { key, state: 'loading', stop: new AbortController() };
+  manual.coverageCases(framework, technique, mine.stop.signal).then((result) => {
+    if (techniqueRead !== mine) return;
+    Object.assign(mine, result.ok ? { state: 'done', value: result.value } : { state: 'failed', kind: result.kind },
+      { at: new Date().toISOString() });
+    if (parse(location.hash).screen !== 'coverage') return;
+    repaint('coverage-read');
+    announce(!result.ok ? problem({ kind: result.kind, what: 'the cases for this technique' })
+      : `${result.value.cases.length} ${result.value.cases.length === 1 ? 'case' : 'cases'} read.`);
+  });
+  return mine;
+}
+
+const stateChip = (state) => chip(...STATE_WORDS[state]);
+const refLink = (ref, label = 'MITRE entry') => `<a class="text-link" href="${esc(ref.citation_url)}" target="_blank"
+  rel="noopener noreferrer">${label}<span class="sr"> for ${esc(ref.id)} (opens a new tab)</span></a>`;
+const lab = `<p class="lab-note">${chip('Synthetic', 'chip-sim')}<span>${LAB_DATA}</span></p>`;
+
+// The read line and its button. A failed read says so and shows no coverage at all.
+function coverageReadLine(read, what) {
+  const again = `<button type="button" data-action="coverage-again" data-key="coverage-again">Read ${what} again</button>`;
+  if (read.state === 'loading') return `<p class="quiet read-state" data-key="coverage-read" tabindex="-1">Reading ${what}.</p>`;
+  if (read.state === 'failed') {
+    const why = read.kind === 'invalid' ? `This address doesn't name a framework and technique the console can ask about.`
+      : problem({ kind: read.kind, what });
+    return `<p class="alert read-state" data-key="coverage-read" tabindex="-1">Couldn't read ${what} at ${clockTime(read.at)}. ${why}
+      Nothing is shown until a read succeeds.</p><div class="actions">${again}</div>`;
+  }
+  return `<div class="coverage-read"><p class="quiet" data-key="coverage-read" tabindex="-1">Read from the local test API at ${clockTime(read.at)}.</p>${again}</div>`;
+}
+
+function offlineCoverage(crumbs) {
+  return {
+    name: 'Coverage', crumbs,
+    html: `<div class="page narrow-page">
+      <h1 tabindex="-1" data-start>Coverage</h1>
+      <p class="lead">Coverage comes from the local test API. The offline fixture has no coverage data, so nothing is shown here.</p>
+    </div>`,
+  };
+}
+
+// Runs one write, shows what came back in words, then reads everything again. Never retries by itself.
+async function responseWrite(key, run, done) {
+  if (writing) return;
+  writing = key;
+  responseNote = '';
+  repaint(key);
+  const reply = await run();
+  writing = null;
+  responseNote = reply.kind === 'done' ? done(reply.value)
+    : reply.kind === 'refused' ? `Not done. The API refused it: ${mono(reply.code)}.`
+      : 'No usable reply. It may or may not have happened. Read again to see.';
+  readResponse(true);
+  repaint('response-note');
+  announce(responseNote.replace(/<[^>]+>/g, ''));
+  return reply;
+}
+
+// A malformed escape in an edited address stays as typed, so it reads as not found.
+function readablePart(part) {
+  try { return decodeURIComponent(part); } catch { return part; }
+}
+
+function coverageScreen({ rest }) {
+  const [framework, second, third] = rest;
+  if (rest.length === 0) return coverageHome();
+  if (!Object.hasOwn(FRAMEWORK_NAMES, framework)) return missingScreen();
+  if (rest.length === 2) return tacticScreen(framework, readablePart(second));
+  if (rest.length === 3 && second === 'techniques') return techniqueScreen(framework, readablePart(third));
+  return missingScreen();
+}
+
+function coverageHome() {
+  if (!manual) return offlineCoverage(['Coverage']);
+  const read = readCoverage();
+  return {
+    name: 'Coverage', crumbs: ['Coverage'],
+    html: `<div class="page">
+      <h1 tabindex="-1" data-start>Coverage</h1>
+      <p class="lead">Each tactic shows one of four states. The two frameworks are counted separately, and no single score combines them.</p>
+      ${lab}
+      ${coverageReadLine(read, 'coverage')}
+      ${read.state === 'done' ? `<div class="framework-grid">${read.value.views.map(frameworkView).join('')}</div>` : ''}
+    </div>`,
+  };
+}
+
+function frameworkView(view) {
+  const { framework, catalog, counts } = view;
+  const detected = counts.observed_and_detected;
+  const target = view.minimum_target === null ? ''
+    : `<p class="target" data-key="target-${framework}"><strong>Minimum target ${view.minimum_target} of ${view.tactic_count}: not met.</strong>
+      ${detected} ${detected === 1 ? 'tactic is' : 'tactics are'} observed and detected.</p>`;
+  return `<section class="framework" aria-labelledby="fw-${framework}">
+    <div class="title-line"><h2 id="fw-${framework}">${esc(FRAMEWORK_NAMES[framework])} ${esc(catalog.release)}</h2>${chip('Pinned catalog', 'chip-mono')}</div>
+    <p class="score" data-key="count-${framework}"><span class="mono">${detected}</span> of <span class="mono">${view.tactic_count}</span> tactics observed and detected</p>
+    ${target}
+    <ul class="state-counts">${Object.keys(STATE_WORDS).map((state) =>
+    `<li>${stateChip(state)}<span class="mono">${counts[state]}</span></li>`).join('')}</ul>
+    <ol class="tactics" data-arrows>${view.tactics.map((row) => `<li><a class="tactic-row" href="${coverageLinks.tactic(framework, row.tactic.id)}"
+      data-key="tactic-${esc(row.tactic.id)}"><span class="tactic-name"><strong>${esc(row.tactic.name)}</strong>${mono(row.tactic.id)}</span>
+      ${stateChip(row.state)}</a></li>`).join('')}</ol>
+    ${proposalsBlock(view, view.unresolved_proposals, view.unlinked_mappings)}
+    <details class="pin"><summary>Catalog source and license</summary>${facts([
+    ['Catalog', esc(catalog.name)], ['Release', mono(catalog.release)],
+    ['Source', `<a class="text-link" href="${esc(catalog.release_url)}" target="_blank" rel="noopener noreferrer">Release page</a>`],
+    ['License', `<a class="text-link" href="${esc(catalog.license_url)}" target="_blank" rel="noopener noreferrer">License text</a>`],
+    ['Notice', esc(catalog.notice)], ['Target note', esc(view.target_note)],
+  ])}</details>
+  </section>`;
+}
+
+// Mappings that never fill a tactic. They stay visible so nobody mistakes them for coverage.
+function proposalsBlock(view, unresolved, unlinked) {
+  const { framework } = view;
+  const tacticName = (id) => view.tactics.find((row) => row.tactic.id === id)?.tactic.name;
+  const where = (technique, tactic) => `${mono(technique)} under ${tacticName(tactic) ? esc(tacticName(tactic)) : ''} ${mono(tactic)}`;
+  const items = [
+    ...unresolved.map(({ behavior_id: id, mapping }) => `<li class="uncounted" data-key="unresolved-${esc(id)}">
+      <p class="title-line"><strong>Unresolved proposal</strong>${notCounted}</p>
+      <p>${where(mapping.proposed_technique_id, mapping.proposed_tactic_id)} for behavior ${mono(id)}.</p>
+      <p class="quiet">${UNRESOLVED_WORDS[mapping.reason]}</p></li>`),
+    ...unlinked.map(({ behavior_id: id, mapping, reason }) => `<li class="uncounted" data-key="unlinked-${esc(id)}">
+      <p class="title-line"><strong>Mapping without a verified case</strong>${notCounted}</p>
+      <p>${where(mapping.primary_technique.id, mapping.tactic.id)} for behavior ${mono(id)}.</p>
+      <p class="quiet">${UNLINKED_WORDS[reason]}</p></li>`),
+  ];
+  return `<div class="block"><h3>Not counted as coverage (${items.length})</h3>
+    ${items.length ? `<ul class="uncounted-list" data-key="uncounted-${framework}">${items.join('')}</ul>`
+    : '<p class="quiet">Every mapping in this framework is resolved and linked to a case.</p>'}</div>`;
+}
+
+function coverageView(framework) {
+  const read = readCoverage();
+  return { read, view: read.state === 'done' ? read.value.views.find((item) => item.framework === framework) : null };
+}
+
+function tacticScreen(framework, tacticId) {
+  const crumbs = ['Coverage', tacticId];
+  if (!manual) return offlineCoverage(crumbs);
+  const { read, view } = coverageView(framework);
+  const row = view?.tactics.find((item) => item.tactic.id === tacticId);
+  if (read.state === 'done' && !row) return missingScreen();
+  const heading = row ? `${row.tactic.name} (${tacticId})` : tacticId;
+  return {
+    name: `${heading}, ${FRAMEWORK_NAMES[framework]} coverage`, crumbs,
+    html: `<div class="page narrow-page">
+      ${returnControl()}
+      <div class="title-line"><h1 tabindex="-1" data-start>${esc(heading)}</h1>${row ? stateChip(row.state) : ''}</div>
+      <p class="quiet">${esc(FRAMEWORK_NAMES[framework])} ${view ? `${esc(view.catalog.release)} tactic. ${refLink(row.tactic)}` : 'tactic'}</p>
+      ${lab}
+      ${coverageReadLine(read, 'coverage')}
+      ${row ? tacticBody(framework, view, row) : ''}
+    </div>`,
+  };
+}
+
+function tacticBody(framework, view, row) {
+  const telemetry = row.telemetry_sources.length ? `<ul class="plain-list">${row.telemetry_sources.map(({ source, fields }) =>
+    `<li>Source ${mono(source)} records ${fields.map(mono).join(', ')}</li>`).join('')}</ul>`
+    : '<p class="quiet">No telemetry is declared for this tactic.</p>';
+  const unresolved = view.unresolved_proposals.filter((item) => item.mapping.proposed_tactic_id === row.tactic.id);
+  const unlinked = view.unlinked_mappings.filter((item) => item.mapping.tactic.id === row.tactic.id);
+  return `<section class="block"><h2>Why this state</h2><p>${esc(row.reason)}</p></section>
+    <section class="block"><h2>Declared telemetry</h2>${telemetry}</section>
+    <section class="block"><h2>Detections (${row.detections.length})</h2>
+      ${row.detections.length ? row.detections.map((item, index) => detectionCard(framework, item, index)).join('')
+    : '<p class="quiet">No resolved detection is linked to a case for this tactic.</p>'}</section>
+    ${unresolved.length || unlinked.length ? proposalsBlock(view, unresolved, unlinked) : ''}`;
+}
+
+// What the detection cites, the record it came from and the case opened on that record.
+function detectionCard(framework, item, index) {
+  const record = item.source_record;
+  const technique = item.primary_technique;
+  const kase = item.linked_case;
+  return `<article class="detection" data-key="detection-${index}">
+    <div class="title-line"><h3>${esc(technique.name)} ${mono(technique.id)}</h3>${refLink(technique)}</div>
+    <p>${esc(item.behavior_summary)}</p>
+    <p class="quiet">${esc(item.why)}</p>
+    <h4>Cited fields</h4>
+    <dl class="citations">${item.citations.map(({ field, value }) =>
+    `<div><dt class="mono">${esc(field)}</dt><dd class="mono breakable">${esc(value)}</dd></div>`).join('')}</dl>
+    <h4>Source record</h4>
+    ${facts([
+    ['Kind', `Local fixture source record ${chip('Synthetic', 'chip-sim')}`],
+    ['Record', mono(record.native_id)], ['Operation', mono(record.operation)], ['Result', mono(record.result)],
+    ['Actor', actorOf(record)], ['Organization', mono(record.subject.org_id)], ['Source', mono(record.subject.source)],
+    ['Fixture key', mono(record.subject.native_invoice_id)], ['Happened', stamp(record.occurred_at)],
+    ['Received', stamp(record.received_at)], ['Evidence ref', `<span class="mono breakable">${esc(record.ref)}</span>`],
+  ])}
+    <h4>Linked case</h4>
+    <a class="evidence-link" href="${coverageLinks.technique(framework, technique.id)}" data-key="technique-${index}">
+      <span><strong>Open cases for ${esc(technique.id)}</strong><span class="mono breakable">${esc(kase.case_id)}</span></span>
+      <span class="chips">${chip(kase.status === 'open' ? 'Open' : 'Resolved', kase.status === 'open' ? 'chip-open' : '')}${chip(`Revision ${kase.revision}`, 'chip-mono')}</span></a>
+  </article>`;
+}
+
+function techniqueScreen(framework, techniqueId) {
+  const crumbs = ['Coverage', techniqueId];
+  if (!manual) return offlineCoverage(crumbs);
+  const read = readTechnique(framework, techniqueId);
+  const done = read.state === 'done' ? read.value : null;
+  const heading = done?.technique ? `${done.technique.name} (${techniqueId})` : techniqueId;
+  const body = !done ? '' : !done.technique
+    ? `<p>${mono(techniqueId)} isn't in the pinned ${esc(FRAMEWORK_NAMES[framework])} ${esc(done.release)} catalog. No cases are linked.</p>`
+    : !done.cases.length ? '<p>No case is linked to this technique by a verified detection.</p>'
+      : done.cases.map(fixtureCase).join('');
+  return {
+    name: `${heading}, cases`, crumbs,
+    html: `<div class="page narrow-page">
+      ${returnControl()}
+      <h1 tabindex="-1" data-start>${esc(heading)}</h1>
+      <p class="quiet">${esc(FRAMEWORK_NAMES[framework])} ${done ? esc(done.release) : ''} technique. ${done?.technique ? refLink(done.technique) : ''}</p>
+      ${lab}
+      ${coverageReadLine(read, 'the cases for this technique')}
+      ${done ? `<p class="quiet">Only cases behind a verified detection are listed. Unresolved and unlinked mappings add no case.</p>` : ''}
+      ${body}
+    </div>`,
+  };
+}
+
+// The case header and timeline from the case view, read only. This console records dispositions
+// only on the invoice dispute it loaded, so these cases show no disposition form.
+function fixtureCase({ case: kase, changes }) {
+  const { scope } = kase;
+  return `<article class="fixture-case" data-key="case-${esc(kase.case_id)}">
+    <header class="case-head">
+      <div><h2 class="case-title">Local fixture case</h2><p class="id-line mono breakable">${esc(kase.case_id)}</p></div>
+      <div class="chips">${chip(kase.status === 'open' ? 'Open' : 'Resolved', kase.status === 'open' ? 'chip-open' : '')}${chip(`Revision ${kase.revision}`, 'chip-mono')}${chip('Synthetic', 'chip-sim')}</div>
+    </header>
+    ${facts([
+    ['Owner', mono(kase.owner)], ['Organization', mono(scope.org_id)], ['Source', mono(scope.source)],
+    ['Fixture key', mono(scope.native_invoice_id)],
+    ['Evidence', kase.evidence_refs.map((ref) => `<span class="mono breakable">${esc(ref)}</span>`).join('<br>')],
+  ])}
+    <ol class="timeline">${[...changes].reverse().map(({ revision, principal_id: by, change: { input }, recorded_at: when }) => `<li>
+      <div class="timeline-mark mono">r${revision}</div><div>
+        <p class="timeline-title"><strong>${input.kind === 'resolve' ? 'Case resolved' : input.kind === 'takeover' ? 'Case taken over' : 'Case opened'}</strong></p>
+        <p class="quiet">${mono(by)} · ${stamp(when)}</p>
+        ${input.kind === 'resolve' ? `<blockquote>${esc(input.reason)}</blockquote>`
+    : input.kind === 'takeover' ? `<p>Taken over by ${mono(by)}</p><blockquote>${esc(input.reason)}</blockquote>`
+      : '<p>Opened on one evidence record.</p>'}
+        <p class="quiet">Request ${mono(input.request_id)}</p></div></li>`).join('')}</ol>
+    <p class="quiet">Read only. This console records a disposition only on the invoice dispute it loaded.</p>
+  </article>`;
+}
+
+// ---------- Intervene, save context, hand off (browser test only: the P10 routes in apps/api/manual.ts) ----------
+
+// Saved context is an expectation and never grants anything. Only a narrowing restriction changes a grant,
+// and it does that through the grant control itself. Findings and handoffs are never edited in place.
+const OPERATIONS = ['bill.hold', 'bill.batch_hold', 'bill.release'];
+const SEVERITIES = ['informational', 'low', 'medium', 'high', 'critical'];
+const FACT_WORDS = { identity: 'identity', time: 'time window', scope: 'affected cases', revocation: 'revoked',
+  operation: 'operation', org: 'organization' };
+const capabilityWords = (capability) => CAPABILITY_WORDS[capability] ?? capability;
+const minutesOf = (seconds) => `${Math.round(seconds / 60)} minutes`;
+const toInput = (iso) => iso ? iso.slice(0, 16) : '';
+const fromInput = (value) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) && Number.isFinite(Date.parse(`${value}:00.000Z`))
+  ? `${value}:00.000Z` : null;
+const value = (state, name, fallback = '') => esc(state?.[name] ?? fallback);
+const isBlank = (body) => !body || Object.values(body).every((item) => item === '' || item === null);
+const precedentLink = (id) => `#/context/${encodeURIComponent(id)}`;
+const grantLink = (id) => `#/authority/grants/${encodeURIComponent(id)}`;
+const noteLine = () => responseNote ? `<p class="note" data-key="response-note" role="status">${responseNote}</p>` : '';
+
+// Form fields kept across redraws, keyed by the form's data-state.
+const forms = {};
+function collect(form) {
+  const out = {};
+  for (const field of form.elements) {
+    if (!field.name || field.type === 'submit') continue;
+    if (field.type === 'checkbox') {
+      out[field.name] ??= [];
+      if (field.checked) out[field.name].push(field.value);
+    } else if (field.type === 'radio') {
+      if (field.checked) out[field.name] = field.value;
+    } else out[field.name] = field.value;
+  }
+  return out;
+}
+
+// Keeps what is typed in a stateful form. A finding is also saved as a server draft.
+function keepForm(field) {
+  if (field.id === 'chat-scope') {
+    chat.pick = field.value;
+    return;
+  }
+  const form = field.closest('form');
+  if (!form) return;
+  if (form.id === 'finding-form') {
+    const { evidence = [], ...rest } = collect(form);
+    noteDraft('finding', form.dataset.ref, { ...rest, evidence: evidence.join(',') }, view.case.revision);
+    return;
+  }
+  if (!form.dataset.state) return;
+  forms[form.dataset.state] = collect(form);
+  if (form.id === 'context-form') {
+    // Any change after a preview takes the Save button away until the next preview.
+    const save = form.querySelector('[data-key="cx-save"]');
+    const preview = forms[`${form.dataset.state}:preview`];
+    if (save && preview && preview.sig !== JSON.stringify(contextInput(forms[form.dataset.state], response).input)) {
+      save.outerHTML = '<p class="quiet" data-key="cx-save-wait" id="cx-save-wait">The form changed after the preview. Preview again to save.</p>';
+    }
+  }
+}
+
+// ---------- Drafts kept on the server, per analyst and object ----------
+
+// The revision an analyst started from stays with the draft until they choose to continue from a newer one,
+// so a change underneath is visible and the draft itself is never moved or rewritten.
+const kept = new Map();
+const keptKey = (kind, ref) => `${kind}:${ref}`;
+const keptDraft = (kind, ref) => kept.get(keptKey(kind, ref)) ?? null;
+
+function adoptDrafts(list) {
+  for (const item of list) {
+    const key = keptKey(item.object_kind, item.object_ref);
+    const mine = kept.get(key);
+    if (mine && (mine.dirty || mine.saving)) continue;
+    kept.set(key, { kind: item.object_kind, ref: item.object_ref, body: item.body, base: item.base_revision,
+      revision: item.draft_revision, savedAt: item.updated_at, dirty: false, saving: false, failed: '' });
+  }
+}
+
+function noteDraft(kind, ref, body, base) {
+  if (!canWrite()) return;
+  const key = keptKey(kind, ref);
+  const item = kept.get(key) ?? { kind, ref, body: {}, base, revision: 0, savedAt: null, dirty: false, saving: false, failed: '' };
+  if (isBlank(item.body)) item.base = base;
+  item.body = { ...item.body, ...body };
+  item.dirty = true;
+  kept.set(key, item);
+  clearTimeout(item.timer);
+  item.timer = setTimeout(() => flushDraft(key), 500);
+  paintDraftStatus();
+}
+
+async function flushDraft(key) {
+  const item = kept.get(key);
+  if (!item || !canWrite()) return;
+  clearTimeout(item.timer);
+  if (item.saving) {
+    item.again = true;
+    return;
+  }
+  Object.assign(item, { saving: true, dirty: false, again: false });
+  paintDraftStatus();
+  let reply = await manual.saveDraft({ case_id: caseId, object_kind: item.kind, object_ref: item.ref,
+    expected_draft_revision: item.revision, base_revision: item.base, body: item.body });
+  if (reply.kind === 'refused' && reply.code === 'draft_revision_conflict') {
+    // Another tab saved this draft. Take its revision number and keep what is typed here.
+    const list = await manual.drafts(caseId);
+    const there = list.ok && list.value.drafts.find((draft) => keptKey(draft.object_kind, draft.object_ref) === key);
+    if (there) {
+      item.revision = there.draft_revision;
+      reply = await manual.saveDraft({ case_id: caseId, object_kind: item.kind, object_ref: item.ref,
+        expected_draft_revision: item.revision, base_revision: item.base, body: item.body });
+    }
+  }
+  item.saving = false;
+  if (reply.kind === 'done') Object.assign(item, { revision: reply.value.draft_revision, savedAt: reply.value.updated_at, failed: '' });
+  else Object.assign(item, { failed: reply.kind === 'refused' ? reply.code : 'no_reply', dirty: true });
+  if (item.again) flushDraft(key);
+  paintDraftStatus();
+}
+
+function clearDraft(kind, ref, base) {
+  const item = keptDraft(kind, ref);
+  if (!item) return;
+  Object.assign(item, { body: {}, base, dirty: true });
+  flushDraft(keptKey(kind, ref));
+}
+
+function draftLine(kind, ref) {
+  return `<p class="quiet draft-line" data-draft-status="${esc(keptKey(kind, ref))}" aria-live="polite"></p>`;
+}
+
+function paintDraftStatus() {
+  for (const line of document.querySelectorAll('[data-draft-status]')) {
+    const item = kept.get(line.dataset.draftStatus);
+    line.innerHTML = !item || (isBlank(item.body) && !item.dirty) ? ''
+      : item.saving || item.dirty && !item.failed ? 'Saving your draft.'
+        : item.failed ? `Couldn't save your draft (${mono(item.failed)}). It is still here in this tab.`
+          : `Draft saved at ${clockTime(item.savedAt)}. Only you can see it.`;
+  }
+}
+
+// Shown when the object moved after the analyst started. The draft stays exactly as written.
+function changedNote(kind, ref, current, key) {
+  const item = keptDraft(kind, ref);
+  if (!item || isBlank(item.body) || item.base === current) return '';
+  return `<div class="changed-note" data-key="changed-${key}" role="status">
+    <p><strong>This changed since you started.</strong> You started this draft at revision ${mono(item.base)}. It is now at revision ${mono(current)}.
+    Your draft is kept as you wrote it.</p>
+    ${canWrite() ? `<button type="button" data-action="rebase" data-kind="${kind}" data-ref="${esc(ref)}" data-current="${current}"
+      data-key="rebase-${key}">Continue from revision ${current}</button>` : ''}</div>`;
+}
+
+// ---------- Reads that only some screens need ----------
+
+const histories = new Map();
+function readHistory(kind, id, force = false) {
+  const key = `${kind}:${id}`;
+  const known = histories.get(key);
+  if (known && !force) return known;
+  known?.stop.abort();
+  const mine = { state: 'loading', stop: new AbortController() };
+  histories.set(key, mine);
+  (kind === 'grant' ? manual.grantHistory(id, mine.stop.signal) : manual.precedentHistory(id, mine.stop.signal)).then((reply) => {
+    if (histories.get(key) !== mine) return;
+    Object.assign(mine, reply.ok ? { state: 'done', value: reply.value } : { state: 'failed', kind: reply.kind },
+      { at: new Date().toISOString() });
+    if (showsResponse()) repaint(`history-${kind}`);
+  });
+  return mine;
+}
+
+function showsResponse() {
+  const { screen, params } = parse(location.hash);
+  return ['authority', 'shift', 'handoffs', 'context', 'conversation'].includes(screen)
+    || (screen === 'cases' && ['response', 'findings'].includes(params.get('tab')));
+}
+
+function historyLine(read, what) {
+  if (read.state === 'loading') return `<p class="quiet" data-key="history-read">Reading the history of this ${what}.</p>`;
+  if (read.state === 'failed') return `<p class="alert" data-key="history-read">Couldn't read the history at ${clockTime(read.at)}.
+    ${problem({ kind: read.kind, what: `this ${what}'s history` })}</p>`;
+  return '';
+}
+
+// One row per field that differs between two revisions.
+function diffList(before, after, fields) {
+  const show = (item) => item === null || item === undefined || (Array.isArray(item) && !item.length) ? 'none'
+    : Array.isArray(item) ? item.map((part) => typeof part === 'object' ? JSON.stringify(part) : part).join(', ')
+      : typeof item === 'object' ? JSON.stringify(item) : String(item);
+  const rows = fields.map(([label, pick]) => [label, pick(before), pick(after)])
+    .filter(([, one, other]) => JSON.stringify(one) !== JSON.stringify(other));
+  return rows.length ? `<dl class="citations diff">${rows.map(([label, one, other]) => `<div><dt>${label}</dt>
+    <dd class="mono breakable">${esc(show(one))} → ${esc(show(other))}</dd></div>`).join('')}</dl>` : '<p class="quiet">No field changed.</p>';
+}
+
+// ---------- Takeover, stale and sustained ----------
+
+const takeoverOf = () => view.changes.filter((item) => item.change.input.kind === 'takeover').at(-1) ?? null;
+
+function takeoverBlock(read) {
+  const last = takeoverOf();
+  const casePause = read.pauses.cases.find((item) => item.case_id === caseId);
+  const moving = read.actions.filter((item) => ['requested', 'dispatching', 'unknown'].includes(item.status));
+  const waitingNow = read.actions.filter((item) => item.status === 'awaiting_decision');
+  const record = !last ? '' : `<div class="takeover" data-key="takeover-record">
+    <p><strong>Taken over by ${mono(last.principal_id)} at ${stamp(last.recorded_at)}.</strong> The case is assigned to ${mono(view.case.owner)}.
+    ${casePause ? 'Autonomous writes on this case are paused.' : 'The pause from the takeover has since been lifted.'}</p>
+    <p class="quiet">Reason: ${esc(last.change.input.reason)}</p>
+    ${moving.length ? `<p>Still in flight: ${moving.map((item) => `${esc(capabilityWords(item.request.capability))} ${statusChipFor(item.status)}`).join(', ')}.
+      A takeover doesn't recall it or undo it.</p>` : '<p class="quiet">No action is in flight now. The takeover undid nothing.</p>'}
+    ${waitingNow.length ? `<p>Still waiting: ${waitingNow.map((item) => `${esc(capabilityWords(item.request.capability))} ${statusChipFor(item.status)}`).join(', ')}.
+      ${casePause ? 'If someone approves it while this case is paused, the pause stops it before it reaches Finance.' : ''}</p>` : ''}</div>`;
+  const mineAndPaused = view.case.owner === who.principal_id && casePause;
+  const form = !canWrite() || !isOpen() || mineAndPaused ? '' : `<form id="takeover-form" class="pause-form" novalidate data-no-enter>
+    <label for="takeover-reason">Reason for taking over</label>
+    <input id="takeover-reason" data-key="takeover-reason" maxlength="400" autocomplete="off" value="${esc(drafts.takeover ?? '')}" aria-describedby="takeover-error takeover-help">
+    <p class="field-error" id="takeover-error"></p>
+    <div class="actions"><button type="submit" data-key="takeover-submit" ${writing === 'takeover' ? 'disabled' : ''}>Take over and pause this case</button></div>
+    <p class="quiet" id="takeover-help">Assigns the case to you and pauses its autonomous writes. Anything already sent is not recalled or undone.</p>
+  </form>`;
+  return record || form ? `<section class="block"><h2>Takeover</h2>${record}${form}</section>` : '';
+}
+
+function freshnessRows(state) {
+  const fresh = state.source_read_at
+    ? `Last source read at ${stamp(state.source_read_at)}. Reads older than ${minutesOf(state.stale_after_seconds)} count as stale.`
+    : 'No source read is on record for this invoice.';
+  const basis = { recurring_scope: 'Another case is open on the same invoice.',
+    active_past_threshold: `Open since ${state.incident.active_since ? stamp(state.incident.active_since) : 'an unrecorded time'}, longer than ${minutesOf(state.incident.sustained_after_seconds)}.` };
+  return [
+    ['state-stale', 'Source freshness', state.stale ? chip('Stale', 'chip-stale') : chip('Fresh'),
+      `${state.stale ? 'What you see may be out of date. ' : ''}${fresh}`],
+    ['state-sustained', 'Incident', state.incident.sustained ? chip('Sustained', 'chip-sustained') : chip('Not sustained'),
+      state.incident.sustained ? state.incident.basis.map((item) => basis[item]).join(' ') : 'One case on this invoice, open less than the sustained limit.'],
+  ];
+}
+
+function recurrenceBlock(read) {
+  const items = read.checks.flatMap((check) => [
+    ...check.matched.map((item) => ({ ...item, operation: check.operation, matches: true })),
+    ...check.invalidated.map((item) => ({ ...item, operation: check.operation, matches: false }))]);
+  if (!items.length) return '';
+  return `<section class="block"><h2>Saved context for this case</h2>
+    <p class="quiet">Saved context is an expectation. It grants nothing.</p>
+    <ul class="plain-list context-list">${items.map((item) => `<li data-key="recur-${esc(item.precedent_id)}">
+      ${item.matches ? chip('Matches') : chip('No longer matches', 'chip-stale')}
+      <a class="text-link" href="${precedentLink(item.precedent_id)}" data-key="recur-link-${esc(item.precedent_id)}">${esc(item.instruction)}</a>
+      <span class="quiet">${item.matches ? `Same ${mono(item.operation)} operation, identities, case and time window. Exception: ${esc(item.exception)}`
+    : `Changed fact: ${item.changed_facts.map((fact) => FACT_WORDS[fact] ?? fact).join(', ')}. ${esc(item.detail)}`}</span></li>`).join('')}</ul></section>`;
+}
+
+// ---------- Findings ----------
+
+const findingsLink = (extra = '') => `${links.investigation('findings')}${extra}`;
+
+function evidenceRef(ref) {
+  return ref === observation.ref ? `<a class="text-link mono" href="${links.evidence}" data-key="cite-ev-${esc(ref)}">${esc(ref)}</a>` : mono(ref);
+}
+
+function findingCard(item, byId) {
+  const corrects = item.corrects_finding_id;
+  return `<article class="finding-card" data-key="finding-${esc(item.finding_id)}" tabindex="-1">
+    <div class="title-line"><h3>${esc(item.subject)}</h3>${chip(`${capital(item.severity)} severity`)}
+      ${item.correction_ids.length ? chip('Corrected', 'chip-stale') : ''}${corrects ? chip('Correction') : ''}</div>
+    <p class="quiet">Recorded by ${mono(item.authored_by)} at ${stamp(item.recorded_at)}. Finding ${mono(item.finding_id)}.
+      ${corrects ? `It corrects <button type="button" class="text-button" data-action="show-finding" data-id="${esc(corrects)}"
+        data-key="goto-${esc(item.finding_id)}-${esc(corrects)}">${byId.has(corrects) ? esc(byId.get(corrects).subject) : mono(corrects)}</button>.` : ''}</p>
+    ${facts([
+    ['What was seen', esc(item.observed_behavior)], ['Why it matters', esc(item.why)],
+    ['Contrary evidence', item.contrary_evidence.length ? `<ul class="plain-list">${item.contrary_evidence.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>` : 'None recorded'],
+    ['What is uncertain', esc(item.uncertainty)], ['Evidence', item.evidence_refs.map(evidenceRef).join(', ')],
+  ])}
+    ${item.correction_ids.length ? `<p>Corrected by ${item.correction_ids.map((id) => `<button type="button" class="text-button" data-action="show-finding"
+      data-id="${esc(id)}" data-key="goto-${esc(item.finding_id)}-${esc(id)}">${mono(id)}</button>`).join(', ')}. This record stays as it was written.</p>` : ''}
+    ${canWrite() ? `<div class="actions"><a class="button" href="${findingsLink(`&correct=${encodeURIComponent(item.finding_id)}`)}" data-replace
+      data-key="correct-${esc(item.finding_id)}">Correct this finding</a>
+      ${corrects ? `<a class="button" href="#/context/new?finding=${encodeURIComponent(item.finding_id)}" data-key="context-from-${esc(item.finding_id)}">Save context from this correction</a>` : ''}</div>` : ''}
+  </article>`;
+}
+
+function findingBody(basis) {
+  return basis ? { subject: basis.subject, observed: basis.observed_behavior, severity: basis.severity, why: basis.why,
+    contrary: basis.contrary_evidence.join('\n'), uncertainty: basis.uncertainty, evidence: basis.evidence_refs.join(',') } : {};
+}
+
+function findingForm(basis) {
+  if (!canWrite()) return '<p class="quiet" data-key="finding-readonly">You can read findings. Only an operator or owner can record one.</p>';
+  const ref = basis ? basis.finding_id : caseId;
+  const item = keptDraft('finding', ref);
+  const body = item && !isBlank(item.body) ? item.body : findingBody(basis);
+  const picked = (body.evidence ?? '').split(',').filter(Boolean);
+  const field = (name, label, control) => `<div class="field"><label for="fd-${name}">${label}</label>${control}
+    <p class="field-error" id="fd-${name}-error"></p></div>`;
+  const area = (name, max, rows = 3) => `<textarea id="fd-${name}" name="${name}" data-key="fd-${name}" maxlength="${max}" rows="${rows}"
+    aria-describedby="fd-${name}-error">${value(body, name)}</textarea>`;
+  return `<form id="finding-form" class="stack-form" data-ref="${esc(ref)}" data-corrects="${esc(basis?.finding_id ?? '')}" novalidate data-no-enter>
+    <h3 tabindex="-1" data-key="finding-form-title">${basis ? `Correct “${esc(basis.subject)}”` : 'Record a finding'}</h3>
+    <p class="quiet">${basis ? 'Your correction is a new record linked to the original. The original is never edited.'
+    : 'A recorded finding is never edited. To change it later, record a correction.'}</p>
+    ${changedNote('finding', ref, view.case.revision, 'finding')}
+    ${field('subject', 'Subject', `<input id="fd-subject" name="subject" data-key="fd-subject" maxlength="300" autocomplete="off" value="${value(body, 'subject')}" aria-describedby="fd-subject-error">`)}
+    ${field('observed', 'What was seen', area('observed', 1000))}
+    ${field('severity', 'Severity', `<select id="fd-severity" name="severity" data-key="fd-severity" aria-describedby="fd-severity-error">
+      <option value="">Choose a severity</option>${SEVERITIES.map((level) => `<option value="${level}" ${body.severity === level ? 'selected' : ''}>${capital(level)}</option>`).join('')}</select>`)}
+    ${field('why', 'Why it matters', area('why', 1000))}
+    ${field('contrary', 'Contrary evidence, one per line (optional)', area('contrary', 4000, 2))}
+    ${field('uncertainty', 'What is uncertain', area('uncertainty', 600, 2))}
+    <fieldset class="field"><legend>Evidence it cites</legend>
+      ${view.case.evidence_refs.map((ref2) => `<label class="check"><input type="checkbox" name="evidence" value="${esc(ref2)}" data-key="fd-ev-${esc(ref2)}"
+        ${picked.includes(ref2) ? 'checked' : ''}> ${mono(ref2)}</label>`).join('')}
+      <p class="field-error" id="fd-evidence-error"></p></fieldset>
+    ${draftLine('finding', ref)}
+    <div class="actions"><button type="submit" class="primary" data-key="finding-submit" ${writing === 'finding' ? 'disabled' : ''}>${basis ? 'Record correction' : 'Record finding'}</button>
+      ${basis ? `<a class="button" href="${findingsLink()}" data-replace data-key="finding-cancel">Stop correcting</a>` : ''}</div>
+  </form>`;
+}
+
+function findingsPanel(params) {
+  if (!manual) return `<section><h2 tabindex="-1" data-start data-key="findings">Findings</h2>
+    <p class="lead">Findings come from the local test API. The offline fixture has none, so nothing is shown here.</p></section>`;
+  const read = readResponse();
+  const head = `<h2 tabindex="-1" data-start data-key="findings">Findings</h2>${responseReadLine(read)}${noteLine()}`;
+  if (read.state !== 'done') return `<section>${head}</section>`;
+  const byId = new Map(read.findings.map((item) => [item.finding_id, item]));
+  const basis = byId.get(params.get('correct')) ?? null;
+  return `<section>${head}
+    <section class="block"><h2>Recorded (${read.findings.length})</h2>
+      ${read.findings.length ? read.findings.map((item) => findingCard(item, byId)).join('') : '<p class="quiet" data-key="no-findings">No finding is recorded on this case.</p>'}</section>
+    <section class="block">${findingForm(basis)}</section></section>`;
+}
+
+// ---------- Save context ----------
+
+const identitiesOf = (text) => text.split(/[\s,]+/).filter(Boolean);
+
+function knownCases(read, extra = []) {
+  const latest = [...read.handoffs].sort((one, other) => other.created_at.localeCompare(one.created_at))[0];
+  const known = new Map([[caseId, view.case.scope.native_invoice_id]]);
+  for (const item of latest?.open_cases ?? []) known.set(item.case_id, item.native_invoice_id);
+  for (const id of extra) if (!known.has(id)) known.set(id, null);
+  return [...known];
+}
+
+function contextDefaults(read, params, precedent) {
+  if (precedent) return { instruction: precedent.instruction, org_id: precedent.org_id, identities: precedent.identities.join(', '),
+    operation: precedent.operation, exception: precedent.exception, valid_from: toInput(precedent.valid_from),
+    valid_until: toInput(precedent.valid_until), cases: [...precedent.affected_cases], grant: '', remove: [], max_amount: '', r_from: '', r_until: '' };
+  const finding = read.findings.find((item) => item.finding_id === params.get('finding'));
+  const agents = [...new Set(read.actions.filter((item) => item.requested.kind === 'agent').map((item) => item.requested.by))];
+  const now = Date.now();
+  return { instruction: finding ? finding.observed_behavior.slice(0, 400) : '', org_id: view.case.scope.org_id,
+    identities: agents.join(', '), operation: 'bill.hold', exception: '', valid_from: toInput(new Date(now).toISOString()),
+    valid_until: toInput(new Date(now + 24 * 3_600_000).toISOString()), cases: [caseId], grant: params.get('grant') ?? '',
+    remove: [], max_amount: '', r_from: '', r_until: '' };
+}
+
+// The exact input the API gets, or the first problem with it.
+function contextInput(state, read) {
+  const problems = {};
+  const input = { instruction: state.instruction.trim(), org_id: state.org_id.trim(), identities: identitiesOf(state.identities),
+    operation: state.operation, exception: state.exception.trim(), valid_from: fromInput(state.valid_from),
+    valid_until: fromInput(state.valid_until), affected_cases: [...(state.cases ?? [])] };
+  if (!input.instruction) problems.instruction = 'Enter the instruction.';
+  if (!ID.test(input.org_id)) problems.org_id = 'Enter one organization ID.';
+  if (input.identities.length > 12) problems.identities = 'Name at most 12 identities.';
+  if (!input.exception) problems.exception = 'Enter the exception, or write that there is none.';
+  if (!input.valid_from) problems.valid_from = 'Enter a start time.';
+  if (!input.valid_until) problems.valid_until = 'Enter an end time.';
+  else if (input.valid_from && input.valid_until <= input.valid_from) problems.valid_until = 'The end must come after the start.';
+  if (state.grant) {
+    const grant = read.grants.find((item) => item.grant_id === state.grant);
+    const restriction = { grant_id: state.grant };
+    if ((state.remove ?? []).length && grant) restriction.remove_targets = [grant.allowed_targets[0]];
+    if (state.max_amount !== '') {
+      const amount = Number(state.max_amount);
+      if (!Number.isFinite(amount) || amount < 0) problems.max_amount = 'Enter an amount in USD, or leave it empty.';
+      else restriction.max_amount = amount;
+    }
+    for (const [name, key] of [['r_from', 'valid_from'], ['r_until', 'valid_until']]) {
+      if (!state[name]) continue;
+      if (fromInput(state[name])) restriction[key] = fromInput(state[name]);
+      else problems[name] = 'Enter a full date and time, or leave it empty.';
+    }
+    input.restriction = restriction;
+  }
+  return { input, problems };
+}
+
+function previewBlock(preview, input) {
+  if (!preview) return '';
+  if (preview.state === 'loading') return '<p class="quiet" data-key="preview-state">Asking the API what this would cover.</p>';
+  if (preview.state === 'refused') return `<p class="alert" data-key="preview-state">The API refused this preview: ${mono(preview.code)}.
+    ${preview.code === 'restriction_not_enforceable' ? 'A restriction can only remove the target, lower the amount limit, start later or end earlier.' : ''}</p>`;
+  if (preview.state !== 'done') return '<p class="alert" data-key="preview-state">No usable reply to the preview. Nothing was saved.</p>';
+  const { matching_cases: cases, authority_effect: effect } = preview.value;
+  return `<section class="preview" data-key="preview-state" tabindex="-1" aria-labelledby="preview-title">
+    <h3 id="preview-title">Preview</h3>
+    <p>${input.affected_cases.length ? `Cases it names (${cases.length})` : `It names no case, so it applies to every case at ${mono(input.org_id)}. These match now (${cases.length})`}:</p>
+    ${cases.length ? `<table class="calls"><thead><tr><th scope="col">Case</th><th scope="col">Invoice</th><th scope="col">Owner</th><th scope="col">Status</th><th scope="col">Revision</th></tr></thead>
+      <tbody>${cases.map((item) => `<tr data-key="preview-case-${esc(item.case_id)}"><td class="mono breakable">${esc(item.case_id)}</td><td>${mono(item.native_invoice_id)}</td>
+        <td>${mono(item.owner)}</td><td>${capital(item.status)}</td><td>${mono(item.revision)}</td></tr>`).join('')}</tbody></table>` : '<p class="quiet">No case matches.</p>'}
+    ${effect.kind === 'none' ? `<p class="grants-nothing" data-key="preview-effect"><strong>Expectation only.</strong> It grants nothing and changes no grant.
+        ${effect.grant_id ? ` Grant ${mono(effect.grant_id)} is missing or revoked, so nothing about it changes.` : ''}</p>`
+    : `<div class="enforced" data-key="preview-effect"><p><strong>Enforced change to grant ${mono(effect.grant_id)}</strong>, revision ${mono(effect.from_revision)} to ${mono(effect.to_revision_preview)}.
+        It only narrows the grant. The saved context itself grants nothing.</p>
+      ${facts([['Targets removed', effect.targets_removed.length ? effect.targets_removed.map(mono).join(', ') : 'None'],
+    ['New amount limit', `${mono(effect.max_amount)} ${mono('USD')}`],
+    ['New time window', `${stamp(effect.valid_from)} to ${stamp(effect.valid_until)}`]])}</div>`}
+  </section>`;
+}
+
+function contextForm(mode, read, params, precedent) {
+  const key = mode === 'edit' ? `ctx:${precedent.precedent_id}` : 'ctx:new';
+  forms[key] ??= contextDefaults(read, params, precedent);
+  const state = forms[key];
+  const { input, problems } = contextInput(state, read);
+  const preview = forms[`${key}:preview`];
+  const current = JSON.stringify(input);
+  const ready = preview?.state === 'done' && preview.sig === current && !Object.keys(problems).length;
+  const shown = forms[`${key}:errors`] ?? {};
+  const error = (name) => `<p class="field-error" id="cx-${name}-error">${esc(shown[name] ?? '')}</p>`;
+  const text = (name, label, max, help = '') => `<div class="field"><label for="cx-${name}">${label}</label>${help}
+    <input id="cx-${name}" name="${name}" data-key="cx-${name}" maxlength="${max}" autocomplete="off" value="${value(state, name)}" aria-describedby="cx-${name}-error">${error(name)}</div>`;
+  const when = (name, label) => `<div class="field"><label for="cx-${name}">${label}</label>
+    <input id="cx-${name}" name="${name}" type="datetime-local" data-key="cx-${name}" value="${value(state, name)}" aria-describedby="cx-${name}-error">${error(name)}</div>`;
+  const active = read.grants.filter((item) => item.status === 'active');
+  const grant = active.find((item) => item.grant_id === state.grant);
+  return `<form id="context-form" class="stack-form" data-state="${esc(key)}" data-mode="${mode}" novalidate data-no-enter>
+    <div class="field"><label for="cx-instruction">Instruction, in your words</label>
+      <textarea id="cx-instruction" name="instruction" data-key="cx-instruction" maxlength="400" rows="3" aria-describedby="cx-instruction-error">${value(state, 'instruction')}</textarea>${error('instruction')}</div>
+    <div class="two">${text('org_id', 'Organization', 80)}
+      <div class="field"><label for="cx-operation">Operation</label><select id="cx-operation" name="operation" data-key="cx-operation">
+        ${OPERATIONS.map((item) => `<option value="${item}" ${state.operation === item ? 'selected' : ''}>${esc(capabilityWords(item))} (${item})</option>`).join('')}</select></div></div>
+    ${text('identities', 'Identities it covers, separated by commas', 1700, '<p class="quiet">The defender or people whose actions this is about.</p>')}
+    <div class="field"><label for="cx-exception">Exception</label>
+      <textarea id="cx-exception" name="exception" data-key="cx-exception" maxlength="400" rows="2" aria-describedby="cx-exception-error">${value(state, 'exception')}</textarea>${error('exception')}</div>
+    <div class="two">${when('valid_from', 'Start (UTC)')}${when('valid_until', 'End (UTC)')}</div>
+    <fieldset class="field"><legend>Affected cases</legend><p class="quiet">Leave all unticked to cover every case at the organization.</p>
+      ${knownCases(read, state.cases).map(([id, invoice]) => `<label class="check"><input type="checkbox" name="cases" value="${esc(id)}" data-key="cx-case-${esc(id)}"
+        ${(state.cases ?? []).includes(id) ? 'checked' : ''}> <span class="mono breakable">${esc(id)}</span>${invoice ? ` ${mono(invoice)}` : ''}${id === caseId ? ' (this case)' : ''}</label>`).join('')}</fieldset>
+    <fieldset class="field restriction"><legend>Narrow a standing grant (optional)</legend>
+      <p class="quiet">This is the only part that changes what the defender may do, and it can only take authority away.</p>
+      <div class="field"><label for="cx-grant">Grant</label><select id="cx-grant" name="grant" data-key="cx-grant">
+        <option value="">No grant change</option>${active.map((item) => `<option value="${esc(item.grant_id)}" ${state.grant === item.grant_id ? 'selected' : ''}>${esc(item.grant_id)}</option>`).join('')}</select></div>
+      ${grant ? `<label class="check"><input type="checkbox" name="remove" value="target" data-key="cx-remove" ${(state.remove ?? []).length ? 'checked' : ''}>
+          Remove its target ${mono(grant.allowed_targets[0])}</label>
+        ${text('max_amount', `New amount limit in USD, now ${esc(grant.limit.max_amount)} (optional)`, 20)}
+        <div class="two">${when('r_from', 'Start the grant later (UTC, optional)')}${when('r_until', 'End the grant earlier (UTC, optional)')}</div>` : ''}
+    </fieldset>
+    <div class="actions"><button type="submit" name="go" value="preview" data-key="cx-preview">Preview</button>
+      ${ready ? `<button type="submit" name="go" value="save" class="primary" data-key="cx-save" ${writing === 'context' ? 'disabled' : ''}>${mode === 'edit' ? 'Save this edit' : 'Save context'}</button>`
+    : `<p class="quiet" data-key="cx-save-wait" id="cx-save-wait">${preview?.state === 'done' ? 'The form changed after the preview. Preview again to save.' : 'Preview what it covers before you save.'}</p>`}</div>
+    ${previewBlock(preview, input)}
+  </form>`;
+}
+
+function contextScreen({ rest, params }) {
+  const crumbs = ['Saved context', ...(rest[0] ? [rest[0]] : [])];
+  if (!manual) return { name: 'Saved context', crumbs, html: `<div class="page narrow-page"><h1 tabindex="-1" data-start>Saved context</h1>
+    <p class="lead">Saved context comes from the local test API. The offline fixture has none, so nothing is shown here.</p></div>` };
+  const read = readResponse();
+  const head = (title) => `${returnControl()}<h1 tabindex="-1" data-start>${title}</h1>${responseReadLine(read)}${noteLine()}`;
+  if (rest[0] === 'new' || !rest[0]) {
+    return { name: 'Save context', crumbs: ['Saved context', 'new'], html: `<div class="page narrow-page">${head('Save context')}
+      <p class="lead">Write down what you expect, for whom, and for how long. It informs later cases and grants nothing.</p>
+      ${!canWrite() ? '<p class="quiet" data-key="context-readonly">Only an operator or owner can save context.</p>'
+    : read.state === 'done' ? contextForm('new', read, params, null) : ''}</div>` };
+  }
+  const precedent = read.state === 'done' ? read.precedents.find((item) => item.precedent_id === rest[0]) : null;
+  if (read.state === 'done' && !precedent) return { name: 'Saved context', crumbs, html: `<div class="page narrow-page">${head('Saved context')}
+    <p data-key="context-missing">The last read has no saved context with this ID.</p></div>` };
+  if (!precedent) return { name: 'Saved context', crumbs, html: `<div class="page narrow-page">${head('Saved context')}</div>` };
+  const history = readHistory('precedent', precedent.precedent_id);
+  const fields = [['Instruction', (item) => item.instruction], ['Organization', (item) => item.org_id], ['Identities', (item) => item.identities],
+    ['Operation', (item) => item.operation], ['Exception', (item) => item.exception], ['Start', (item) => item.valid_from],
+    ['End', (item) => item.valid_until], ['Affected cases', (item) => item.affected_cases], ['Status', (item) => item.status],
+    ['Grant changes', (item) => item.restrictions_applied.map((one) => `${one.grant_id} r${one.from_revision}→r${one.to_revision}`)]];
+  const revisions = history.state === 'done' ? history.value.revisions : [];
+  const editing = params.get('edit') === '1' && canWrite() && precedent.status === 'active';
+  return {
+    name: 'Saved context', crumbs,
+    html: `<div class="page narrow-page">${head(esc(precedent.instruction))}
+      <p>${precedent.status === 'active' ? chip('Active') : chip('Revoked', 'chip-stale')} <span class="quiet">Revision ${mono(precedent.revision)}. It grants nothing.</span></p>
+      ${precedent.revoked ? `<p class="alert">Revoked by ${mono(precedent.revoked.by)} at ${stamp(precedent.revoked.at)}. ${esc(precedent.revoked.reason)}</p>` : ''}
+      ${facts([['Organization', mono(precedent.org_id)], ['Identities', precedent.identities.length ? precedent.identities.map(mono).join(', ') : 'None named'],
+    ['Operation', `${esc(capabilityWords(precedent.operation))} ${mono(precedent.operation)}`], ['Exception', esc(precedent.exception)],
+    ['Valid', `${stamp(precedent.valid_from)} to ${stamp(precedent.valid_until)}`],
+    ['Affected cases', precedent.affected_cases.length ? precedent.affected_cases.map((id) => `<span class="mono breakable">${esc(id)}</span>`).join(', ') : 'Every case at the organization'],
+    ['Saved by', `${mono(precedent.author)} at ${stamp(precedent.created_at)}`],
+    ['Grant changes', precedent.restrictions_applied.length ? precedent.restrictions_applied.map((item) => `<a class="text-link" href="${grantLink(item.grant_id)}"
+      data-key="ctx-grant-${esc(item.grant_id)}">${esc(item.grant_id)}</a> narrowed from revision ${mono(item.from_revision)} to ${mono(item.to_revision)}`).join('<br>') : 'None. Expectation only.']])}
+      ${canWrite() && precedent.status === 'active' ? `<div class="actions">${editing ? `<a class="button" href="${precedentLink(precedent.precedent_id)}" data-replace data-key="ctx-edit-stop">Stop editing</a>`
+    : `<a class="button" href="${precedentLink(precedent.precedent_id)}?edit=1" data-replace data-key="ctx-edit">Edit</a>`}</div>` : ''}
+      ${editing ? `<section class="block"><h2>Edit</h2><p class="quiet">Saving makes a new revision. Earlier revisions stay in the history.</p>${contextForm('edit', read, params, precedent)}</section>` : ''}
+      ${canWrite() && precedent.status === 'active' && !editing ? `<section class="block"><h2>Revoke</h2>
+        <form id="precedent-revoke-form" class="pause-form" data-id="${esc(precedent.precedent_id)}" novalidate data-no-enter>
+          <label for="pr-reason">Reason</label><input id="pr-reason" data-key="pr-reason" maxlength="400" autocomplete="off" value="${esc(drafts.precedentRevoke ?? '')}" aria-describedby="pr-error">
+          <p class="field-error" id="pr-error"></p>
+          <div class="actions"><button type="submit" data-key="pr-submit" ${writing === 'precedent-revoke' ? 'disabled' : ''}>Revoke this context</button></div>
+          <p class="quiet">Revoking leaves any grant change it made in place. Revise the grant to change that.</p></form></section>` : ''}
+      <section class="block"><h2 data-key="history-precedent" tabindex="-1">History (${revisions.length})</h2>${historyLine(history, 'context')}
+        <ol class="history">${[...revisions].reverse().map((item) => {
+    const before = revisions.find((other) => other.revision === item.revision - 1);
+    return `<li data-key="ctx-rev-${item.revision}"><p><strong>Revision ${item.revision}</strong>, ${esc(item.change_kind)} by ${mono(item.author)} at ${stamp(item.recorded_at)}</p>
+            ${before ? diffList(before, item, fields) : '<p class="quiet">First version.</p>'}</li>`;
+  }).join('')}</ol></section>
+    </div>`,
+  };
+}
+
+// ---------- Grant history and revision ----------
+
+const GRANT_FIELDS = [['Target', (item) => item.allowed_targets], ['Amount limit', (item) => item.limit.max_amount],
+  ['Start', (item) => item.valid_from], ['End', (item) => item.valid_until], ['Exclusions', (item) => item.exclusions],
+  ['Status', (item) => item.status], ['Allowed impact', (item) => item.allowed_impact], ['Revoked', (item) => item.revoked?.reason ?? null]];
+
+function reviseForm(grant) {
+  if (!canWrite()) return '<p class="quiet" data-key="revise-readonly">You can read this grant. Only an operator or owner can revise it.</p>';
+  if (grant.status !== 'active') return '<p class="quiet" data-key="revise-revoked">This grant is revoked, so it can’t be revised.</p>';
+  const key = `rev:${grant.grant_id}:${grant.revision}`;
+  forms[key] ??= { target: grant.allowed_targets[0], max_amount: String(grant.limit.max_amount), valid_from: toInput(grant.valid_from),
+    valid_until: toInput(grant.valid_until), exclusion: '' };
+  const state = forms[key];
+  const shown = forms[`${key}:errors`] ?? {};
+  const error = (name) => `<p class="field-error" id="rv-${name}-error">${esc(shown[name] ?? '')}</p>`;
+  const owner = isOwner();
+  return `<form id="revise-form" class="stack-form" data-state="${esc(key)}" data-grant="${esc(grant.grant_id)}" novalidate data-no-enter>
+    <p class="quiet">${owner ? 'As owner you can widen or narrow this grant.' : 'As operator you can narrow this grant: lower the limit, shorten the window or add an exclusion.'}</p>
+    ${owner ? `<div class="field"><label for="rv-target">Target</label><input id="rv-target" name="target" data-key="rv-target" maxlength="220" autocomplete="off" value="${value(state, 'target')}" aria-describedby="rv-target-error">${error('target')}</div>`
+    : `<div class="widen" data-key="widen-controls"><p>Widening needs the owner.</p>
+        ${disabled('Raise the limit', 'owner_required', 'widen-limit')}${disabled('Extend the window', 'owner_required', 'widen-window')}${disabled('Change the target', 'owner_required', 'widen-target')}</div>`}
+    <div class="field"><label for="rv-max_amount">${owner ? 'Amount limit in USD' : `Amount limit in USD, at most ${esc(grant.limit.max_amount)}`}</label>
+      <input id="rv-max_amount" name="max_amount" inputmode="decimal" data-key="rv-max_amount" value="${value(state, 'max_amount')}" aria-describedby="rv-max_amount-error">${error('max_amount')}</div>
+    <div class="two"><div class="field"><label for="rv-valid_from">Start (UTC)</label><input id="rv-valid_from" name="valid_from" type="datetime-local" data-key="rv-valid_from" value="${value(state, 'valid_from')}" aria-describedby="rv-valid_from-error">${error('valid_from')}</div>
+      <div class="field"><label for="rv-valid_until">End (UTC)</label><input id="rv-valid_until" name="valid_until" type="datetime-local" data-key="rv-valid_until" value="${value(state, 'valid_until')}" aria-describedby="rv-valid_until-error">${error('valid_until')}</div></div>
+    <div class="field"><label for="rv-exclusion">Add an exclusion code (optional)</label><input id="rv-exclusion" name="exclusion" data-key="rv-exclusion" maxlength="120" autocomplete="off" value="${value(state, 'exclusion')}" aria-describedby="rv-exclusion-error">${error('exclusion')}</div>
+    <div class="actions"><button type="submit" class="primary" data-key="rv-submit" ${writing === `revise-${grant.grant_id}` ? 'disabled' : ''}>Save revision</button></div>
+    <p class="quiet">Saving makes revision ${grant.revision + 1}. Holds already placed stay in place.</p>
+  </form>`;
+}
+
+// The full revise input from the form, or the problems with it. An operator's widening is caught here and by the API.
+function reviseInput(grant, state) {
+  const problems = {};
+  const amount = Number(state.max_amount);
+  // The time fields show minutes. A field left as it was keeps the grant's exact time.
+  const timeOf = (field, exact) => state[field] === toInput(exact) ? exact : fromInput(state[field]);
+  const from = timeOf('valid_from', grant.valid_from);
+  const until = timeOf('valid_until', grant.valid_until);
+  const exclusion = state.exclusion.trim();
+  const target = isOwner() ? state.target.trim() : grant.allowed_targets[0];
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}:ap:[A-Za-z0-9][A-Za-z0-9_.-]{0,139}$/.test(target)) problems.target = 'Enter one target like org-a:ap:INVOICE.';
+  if (state.max_amount.trim() === '' || !Number.isFinite(amount) || amount < 0) problems.max_amount = 'Enter an amount in USD.';
+  if (!from) problems.valid_from = 'Enter a start time.';
+  if (!until) problems.valid_until = 'Enter an end time.';
+  else if (from && until <= from) problems.valid_until = 'The end must come after the start.';
+  if (exclusion && !/^[a-z][a-z0-9_]{0,119}$/.test(exclusion)) problems.exclusion = 'Use lowercase letters, numbers and underscores.';
+  if (!isOwner()) {
+    if (!problems.max_amount && amount > grant.limit.max_amount) problems.max_amount = 'Raising the limit widens the grant. Only the owner can do that.';
+    if (from && Date.parse(from) < Date.parse(grant.valid_from)) problems.valid_from = 'Starting earlier widens the grant. Only the owner can do that.';
+    if (until && Date.parse(until) > Date.parse(grant.valid_until)) problems.valid_until = 'Ending later widens the grant. Only the owner can do that.';
+  }
+  const exclusions = exclusion && !grant.exclusions.includes(exclusion) ? [...grant.exclusions, exclusion] : [...grant.exclusions];
+  const { v: _v, lab_id: _l, revision, status: _s, grant_owner: _o, revoked: _r, created_at: _c, updated_at: _u, ...policy } = grant;
+  const input = { ...policy, kind: 'revise_grant', expected_revision: revision, allowed_targets: [target], exclusions,
+    limit: { ...grant.limit, max_amount: amount }, valid_from: from, valid_until: until };
+  const same = target === grant.allowed_targets[0] && amount === grant.limit.max_amount && from === grant.valid_from
+    && until === grant.valid_until && exclusions.length === grant.exclusions.length;
+  if (same && !Object.keys(problems).length) problems.max_amount = 'Nothing changed. Change a field to make a revision.';
+  return { input, problems };
+}
+
+function grantScreen(id) {
+  const crumbs = ['Authority', id];
+  if (!manual) return { name: 'Grant', crumbs, html: `<div class="page narrow-page"><h1 tabindex="-1" data-start>Grant <span class="mono breakable">${esc(id)}</span></h1>
+    <p class="lead">Standing grants come from the local test API. The offline fixture has none, so nothing is shown here.</p></div>` };
+  const read = readResponse();
+  const grant = read.state === 'done' ? read.grants.find((item) => item.grant_id === id) : null;
+  const head = `${returnControl()}<h1 tabindex="-1" data-start>Grant <span class="mono breakable">${esc(id)}</span></h1>${responseReadLine(read)}${noteLine()}`;
+  if (!grant) return { name: 'Grant', crumbs, html: `<div class="page narrow-page">${head}
+    ${read.state === 'done' ? '<p data-key="grant-missing">The last read has no grant with this ID.</p>' : ''}</div>` };
+  const history = readHistory('grant', id);
+  const revisions = history.state === 'done' ? history.value.revisions : [];
+  return {
+    name: 'Grant', crumbs,
+    html: `<div class="page narrow-page">${head}
+      <p>${grantState(grant)} <span class="quiet">Revision ${mono(grant.revision)}. Owner ${mono(grant.grant_owner)}.</span></p>
+      ${facts([['Action', mono(grant.action)], ['Target', grant.allowed_targets.map(mono).join(', ')],
+    ['Amount limit', `${mono(grant.limit.max_amount)} ${mono(grant.limit.currency)}, at most ${grant.limit.max_targets} invoice`],
+    ['Valid', `${stamp(grant.valid_from)} to ${stamp(grant.valid_until)}`], ['Exclusions', grant.exclusions.map(mono).join(', ')],
+    ['Allowed impact', esc(grant.allowed_impact)]])}
+      <p><a class="text-link" href="#/context/new?grant=${encodeURIComponent(id)}" data-key="grant-context">Save context that narrows this grant</a></p>
+      <section class="block"><h2>Revise</h2>${reviseForm(grant)}</section>
+      <section class="block"><h2 data-key="history-grant" tabindex="-1">History (${revisions.length})</h2>${historyLine(history, 'grant')}
+        <ol class="history">${[...revisions].reverse().map((item) => {
+    const before = revisions.find((other) => other.revision === item.revision - 1);
+    return `<li data-key="grant-rev-${item.revision}"><p><strong>Revision ${item.revision}</strong>, ${esc(item.change_kind)} by ${mono(item.author)} at ${stamp(item.recorded_at)}</p>
+            ${before ? diffList(before.grant, item.grant, GRANT_FIELDS) : `<p class="quiet">First version: ${mono(item.grant.allowed_targets[0])}, up to ${mono(item.grant.limit.max_amount)} USD.</p>`}</li>`;
+  }).join('')}</ol></section>
+    </div>`,
+  };
+}
+
+function precedentsBlock(read) {
+  return `<section class="block"><div class="title-line"><h2>Saved context (${read.precedents.length})</h2>
+      ${canWrite() ? '<a class="button" href="#/context/new?from=authority" data-key="authority-context">Save context</a>' : ''}</div>
+    <p class="quiet">Expectations about who does what, and when. None of them grants anything.</p>
+    ${read.precedents.length ? `<ul class="plain-list context-list">${read.precedents.map((item) => `<li data-key="precedent-${esc(item.precedent_id)}">
+      ${item.status === 'active' ? chip('Active') : chip('Revoked', 'chip-stale')}
+      <a class="text-link" href="${precedentLink(item.precedent_id)}" data-key="precedent-link-${esc(item.precedent_id)}">${esc(item.instruction)}</a>
+      <span class="quiet">${mono(item.operation)} at ${mono(item.org_id)}, revision ${item.revision}, until ${stamp(item.valid_until)}.</span></li>`).join('')}</ul>`
+    : '<p class="quiet">No context is saved.</p>'}</section>`;
+}
+
+// ---------- Shift handoff ----------
+
+const handoffLink = (id) => `#/handoffs/${encodeURIComponent(id)}`;
+const newestFirst = (list) => [...list].sort((one, other) => other.created_at.localeCompare(one.created_at));
+const ackChip = (item) => item.acknowledged ? chip('Acknowledged') : chip(`Waiting for ${item.receiver_principal_id}`, 'chip-open');
+
+function handoffForm() {
+  if (!canWrite()) return '<p class="quiet" data-key="handoff-readonly">You can read handoffs. Only an operator or owner can leave one.</p>';
+  const state = forms.handoff ?? {};
+  const shown = forms['handoff:errors'] ?? {};
+  return `<form id="handoff-form" class="stack-form" data-state="handoff" novalidate data-no-enter>
+    <div class="field"><label for="hd-receiver">Who takes over next</label>
+      <input id="hd-receiver" name="receiver" data-key="hd-receiver" maxlength="80" autocomplete="off" value="${value(state, 'receiver')}" aria-describedby="hd-receiver-error">
+      <p class="field-error" id="hd-receiver-error">${esc(shown.receiver ?? '')}</p></div>
+    <div class="field"><label for="hd-notes">Notes: the risk that is still open and the next step</label>
+      <textarea id="hd-notes" name="notes" data-key="hd-notes" maxlength="2000" rows="4" aria-describedby="hd-notes-error">${value(state, 'notes')}</textarea>
+      <p class="field-error" id="hd-notes-error">${esc(shown.notes ?? '')}</p></div>
+    <div class="actions"><button type="submit" class="primary" data-key="hd-submit" ${writing === 'handoff' ? 'disabled' : ''}>Record handoff</button></div>
+    <p class="quiet">Records a copy of the lab as it is now: open cases, waiting decisions, pauses, active grants, open payment reconciliations and your notes. The copy never changes.</p>
+  </form>`;
+}
+
+function snapshotBlock(item) {
+  const table = (heads, rows) => `<table class="calls"><thead><tr>${heads.map((head) => `<th scope="col">${head}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`;
+  const none = (what) => `<p class="quiet">No ${what}.</p>`;
+  const pauses = [...(item.pauses.global ? [['Whole lab', item.pauses.global]] : []), ...item.pauses.cases.map((pause) => [`Case ${pause.case_id}`, pause])];
+  return `<section class="block"><h2>Open cases (${item.open_cases.length})</h2>
+      ${item.open_cases.length ? table(['Case', 'Invoice', 'Owner', 'Revision', 'Opened'], item.open_cases.map((one) => `<tr>
+        <td class="mono breakable">${esc(one.case_id)}</td><td>${mono(one.native_invoice_id)}</td><td>${mono(one.owner)}</td><td>${mono(one.revision)}</td><td>${stamp(one.opened_at)}</td></tr>`).join('')) : none('open case')}</section>
+    <section class="block"><h2>Waiting decisions (${item.waiting_decisions.length})</h2>
+      ${item.waiting_decisions.length ? table(['Action', 'Case', 'What', 'Requested'], item.waiting_decisions.map((one) => `<tr>
+        <td class="mono breakable">${esc(one.action_id)}</td><td class="mono breakable">${esc(one.case_id)}</td><td>${esc(capabilityWords(one.capability))}</td>
+        <td>${mono(one.requested_by)} at ${stamp(one.requested_at)}</td></tr>`).join('')) : none('waiting decision')}</section>
+    <section class="block"><h2>Pauses (${pauses.length})</h2>
+      ${pauses.length ? `<ul class="plain-list">${pauses.map(([where, pause]) => `<li>${esc(where)}: paused by ${mono(pause.paused_by)} at ${stamp(pause.paused_at)}. ${esc(pause.reason)}</li>`).join('')}</ul>` : none('pause')}</section>
+    <section class="block"><h2>Active grants (${item.active_grants.length})</h2>
+      ${item.active_grants.length ? table(['Grant', 'Target', 'Limit', 'Until'], item.active_grants.map((one) => `<tr>
+        <td class="mono breakable">${esc(one.grant_id)} r${one.revision}</td><td>${one.allowed_targets.map(mono).join(', ')}</td>
+        <td>${mono(one.limit.max_amount)} ${mono(one.limit.currency)}</td><td>${stamp(one.valid_until)}</td></tr>`).join('')) : none('active grant')}</section>
+    <section class="block"><h2>Open payment reconciliations (${item.unresolved_reconciliations.length})</h2>
+      ${item.unresolved_reconciliations.length ? table(['Payment', 'Case', 'Amount', 'State', 'Updated'], item.unresolved_reconciliations.map((one) => `<tr>
+        <td class="mono breakable">${esc(one.business_payment_ref)}</td><td class="mono breakable">${one.case_id ? esc(one.case_id) : 'None'}</td>
+        <td>${mono((one.amount_minor / 100).toFixed(2))} ${mono(one.currency)}</td>
+        <td>${mono(one.workflow_status)}${one.reconciliation_reason ? `<br><span class="quiet mono">${esc(one.reconciliation_reason)}</span>` : ''}</td><td>${stamp(one.updated_at)}</td></tr>`).join('')) : none('open reconciliation')}</section>`;
+}
+
+function handoffsScreen({ rest }) {
+  const crumbs = ['Handoffs', ...(rest[0] ? [rest[0]] : [])];
+  if (!manual) return { name: 'Handoffs', crumbs, html: `<div class="page narrow-page"><h1 tabindex="-1" data-start>Handoffs</h1>
+    <p class="lead">Handoffs come from the local test API. The offline fixture has none, so nothing is shown here.</p></div>` };
+  const read = readResponse();
+  const head = (title) => `${returnControl()}<h1 tabindex="-1" data-start>${title}</h1>${responseReadLine(read)}${noteLine()}`;
+  if (rest[0]) {
+    const item = read.state === 'done' ? read.handoffs.find((one) => one.handoff_id === rest[0]) : null;
+    if (!item) return { name: 'Handoff', crumbs, html: `<div class="page narrow-page">${head('Handoff')}
+      ${read.state === 'done' ? '<p data-key="handoff-missing">The last read has no handoff with this ID.</p>' : ''}</div>` };
+    const mine = item.receiver_principal_id === who.principal_id;
+    return {
+      name: 'Handoff', crumbs,
+      html: `<div class="page narrow-page">${head(`Handoff from ${esc(item.created_by)} to ${esc(item.receiver_principal_id)}`)}
+        <p>${ackChip(item)} <span class="quiet">A copy of the lab at ${stamp(item.created_at)}. It doesn't update.</span></p>
+        <section class="block"><h2>Notes</h2><blockquote data-key="handoff-notes">${esc(item.notes)}</blockquote></section>
+        ${item.acknowledged ? `<p class="takeover" data-key="handoff-ack">Acknowledged by ${mono(item.acknowledgement.acknowledged_by)} at ${stamp(item.acknowledgement.acknowledged_at)}. This handoff is read-only now.</p>`
+    : mine && canWrite() ? `<form id="ack-form" data-id="${esc(item.handoff_id)}" novalidate><div class="actions">
+          <button type="submit" class="primary" data-key="ack-submit" ${writing === 'ack' ? 'disabled' : ''}>Acknowledge handoff</button></div>
+          <p class="quiet">Acknowledging says you have read it and the shift is yours. After that the handoff is read-only.</p></form>`
+      : `<p class="quiet" data-key="handoff-waiting">Only ${mono(item.receiver_principal_id)} can acknowledge it.</p>`}
+        ${snapshotBlock(item)}
+      </div>`,
+    };
+  }
+  const list = read.state === 'done' ? newestFirst(read.handoffs) : [];
+  return {
+    name: 'Handoffs', crumbs,
+    html: `<div class="page narrow-page">${head('Handoffs')}
+      <section class="block"><h2>Leave a handoff</h2>${handoffForm()}</section>
+      <section class="block"><h2>Recorded (${list.length})</h2>
+        ${list.length ? `<ul class="plain-list handoff-list" data-arrows>${list.map((item) => `<li>${ackChip(item)}
+          <a class="text-link" href="${handoffLink(item.handoff_id)}" data-key="handoff-${esc(item.handoff_id)}">From ${esc(item.created_by)} to ${esc(item.receiver_principal_id)}</a>
+          <span class="quiet">at ${stamp(item.created_at)}. ${item.open_cases.length} open cases, ${item.waiting_decisions.length} waiting decisions.</span></li>`).join('')}</ul>`
+    : read.state === 'done' ? '<p class="quiet">No handoff is recorded.</p>' : ''}</section>
+    </div>`,
+  };
+}
+
+// Shown once the response state has been read on another screen. Shift itself starts no extra reads.
+function shiftHandoff() {
+  if (!manual || response?.state !== 'done') return '';
+  const read = response;
+  const item = newestFirst(read.handoffs).find((one) => one.receiver_principal_id === who.principal_id);
+  return `<section class="side"><h2>Handoff for you</h2>${item ? `<p>${ackChip(item)}</p>
+    <p>From ${mono(item.created_by)} at ${stamp(item.created_at)}.</p><blockquote>${esc(item.notes)}</blockquote>
+    <p><a class="text-link" href="${handoffLink(item.handoff_id)}" data-key="shift-handoff">Open handoff</a></p>` : '<p class="quiet">No handoff is addressed to you.</p>'}</section>`;
+}
+
+// ---------- Private chat: a 408px overlay and a full-screen view of the same thread ----------
+
+// The topic changes only when the analyst picks a new one. A refresh never moves an unsent draft.
+const chat = { open: false, scope: null, pick: null, read: null, back: null, note: '' };
+
+function chatScope() {
+  chat.scope ??= caseId;
+  return chat.scope;
+}
+
+function scopeLabel(ref) {
+  if (ref === caseId) return `This case <span class="mono breakable">${esc(caseId)}</span>`;
+  const action = response?.actions?.find((item) => item.action_id === ref);
+  return action ? `${esc(capabilityWords(action.request.capability))} <span class="mono breakable">${esc(ref)}</span>` : mono(ref);
+}
+
+function readChat() {
+  if (!manual || phase !== 'ready') return;
+  chat.read?.stop.abort();
+  const ref = chatScope();
+  const mine = chat.read = { state: chat.read?.state === 'done' && chat.read.ref === ref ? 'done' : 'loading', ref,
+    messages: chat.read?.ref === ref ? chat.read.messages : [], stop: new AbortController() };
+  manual.conversation(caseId, ref, mine.stop.signal).then((reply) => {
+    if (chat.read !== mine) return;
+    Object.assign(mine, reply.ok ? { state: 'done', messages: reply.value.messages } : { state: 'failed', kind: reply.kind },
+      { at: new Date().toISOString() });
+    const draft = reply.ok && reply.value.draft;
+    if (draft) adoptDrafts([{ object_kind: 'chat', object_ref: draft.object_ref, body: draft.body, base_revision: draft.base_revision,
+      draft_revision: draft.draft_revision, updated_at: draft.updated_at }]);
+    paintChat();
+    if (parse(location.hash).screen === 'conversation') repaint('chat-title');
+  });
+}
+
+function chatPanel(full) {
+  const ref = chatScope();
+  const read = chat.read?.ref === ref ? chat.read : null;
+  const messages = read?.messages ?? [];
+  const shown = full ? messages : messages.slice(-6);
+  const options = [caseId, ...(response?.actions ?? []).map((item) => item.action_id)];
+  const pick = chat.pick ?? ref;
+  const text = keptDraft('chat', ref)?.body.text ?? '';
+  return `<div class="chat-head"><h2 id="chat-title" tabindex="-1" data-key="chat-title">Messages</h2>
+      ${full ? '' : `<a class="button" href="#/conversation" data-key="chat-full">Full screen</a>
+      <button type="button" class="icon-button" data-action="chat-close" data-key="chat-close" aria-label="Close messages" title="Close messages (Escape)">×</button>`}</div>
+    <p class="private-line" data-key="chat-private">Only you can see this thread.</p>
+    <p class="chip-line">About <span class="object-chip" data-key="chat-object">${scopeLabel(ref)}</span></p>
+    <form id="scope-form" class="scope-form" novalidate>
+      <label for="chat-scope">Talk about</label>
+      <select id="chat-scope" data-key="chat-scope">${options.map((item) => `<option value="${esc(item)}" ${item === pick ? 'selected' : ''}>${item === caseId ? 'This case' : esc(item)}</option>`).join('')}</select>
+      <button type="submit" data-key="chat-scope-apply">Change topic</button>
+    </form>
+    ${chat.note ? `<p class="note" data-key="chat-note" role="status">${chat.note}</p>` : ''}
+    ${!read || read.state === 'loading' ? '<p class="quiet" data-key="chat-read">Reading your thread.</p>'
+    : read.state === 'failed' ? `<p class="alert" data-key="chat-read">Couldn't read your thread at ${clockTime(read.at)}. ${problem({ kind: read.kind, what: 'your thread' })}</p>` : ''}
+    ${read?.state === 'done' ? (shown.length ? `<ol class="messages" data-key="chat-messages">${messages.length > shown.length ? `<li class="quiet">${messages.length - shown.length} earlier messages are in the full-screen view.</li>` : ''}
+      ${shown.map((item) => `<li data-key="msg-${esc(item.message_id)}"><p class="msg-meta">${mono(item.author_id)} at ${clockTime(item.created_at)}</p>
+        <p class="msg-body">${esc(item.body)}</p>${item.object_ref ? `<a class="object-link" href="${item.object_ref === caseId ? links.investigation('response') : actionLink(item.object_ref)}"
+          data-key="msg-ref-${esc(item.message_id)}">About ${scopeLabel(item.object_ref)}</a>` : ''}</li>`).join('')}</ol>`
+      : '<p class="quiet" data-key="chat-empty">No messages about this yet.</p>') : ''}
+    ${canWrite() ? `<form id="chat-form" novalidate>
+      <label for="chat-body">Message</label>
+      <textarea id="chat-body" data-key="chat-body" maxlength="2000" rows="${full ? 5 : 3}" aria-describedby="chat-error">${esc(text)}</textarea>
+      <p class="field-error" id="chat-error"></p>
+      ${changedNote('chat', ref, view.case.revision, 'chat')}
+      ${draftLine('chat', ref)}
+      <div class="actions"><button type="submit" class="primary" data-key="chat-send" ${chat.sending ? 'disabled' : ''}>Send</button></div>
+      <p class="quiet">A message is a note. It can't approve, run or upload anything.</p></form>`
+    : '<p class="quiet" data-key="chat-readonly">You can read this thread. Only an operator or owner can write here.</p>'}`;
+}
+
+let chatHtml = '';
+function paintChat() {
+  const box = $('#chat');
+  const hidden = !chat.open || phase !== 'ready' || parse(location.hash).screen === 'conversation';
+  if (hidden) {
+    box.hidden = true;
+    box.innerHTML = chatHtml = '';
+    return;
+  }
+  const html = chatPanel(false);
+  box.hidden = false;
+  if (html === chatHtml) return;
+  const active = box.contains(document.activeElement) ? document.activeElement : null;
+  const key = active?.closest('[data-key]')?.dataset.key;
+  const caret = active?.matches('textarea, input') ? [active.selectionStart, active.selectionEnd] : null;
+  box.innerHTML = chatHtml = html;
+  const again = key && box.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  if (again) {
+    again.focus({ preventScroll: true });
+    if (caret && again.matches('textarea, input')) again.setSelectionRange(...caret);
+  }
+  paintDraftStatus();
+}
+
+function openChat(fromButton = false) {
+  // Offline there is no thread. The button goes to the page that says so; the shortcut does nothing.
+  if (!manual) {
+    if (fromButton) go('#/conversation');
+    return;
+  }
+  if (phase !== 'ready') return;
+  if (parse(location.hash).screen === 'conversation') return $('#chat-body')?.focus();
+  if (!chat.open) chat.back = document.activeElement?.closest('[data-key]')?.dataset.key ?? null;
+  chat.open = true;
+  readResponse();
+  readChat();
+  paintChat();
+  ($('#chat #chat-body') ?? $('#chat-title')).focus();
+}
+
+function closeChat(restore = true) {
+  const inside = $('#chat').contains(document.activeElement);
+  chat.open = false;
+  paintChat();
+  if (restore || inside) (findKey(chat.back) ?? main).focus();
+}
+
+function conversationScreen() {
+  const crumbs = ['Messages'];
+  if (!manual) return { name: 'Messages', crumbs, html: `<div class="page narrow-page"><h1 tabindex="-1" data-start>Messages</h1>
+    <p class="lead">Messages need the local test API. The offline fixture has none, so nothing is shown here.</p></div>` };
+  readResponse();
+  if (!chat.read) readChat();
+  return { name: 'Messages', crumbs, html: `<div class="page narrow-page">${returnControl()}
+    <h1 class="sr" tabindex="-1" data-start>Messages</h1><section class="chat chat-full">${chatPanel(true)}</section></div>` };
+}
+
+const screens = { shift: shiftScreen, queue: queueScreen, cases: caseScreen, search: searchScreen, entities: entityScreen,
+  authority: (route) => route.rest[0] === 'grants' && route.rest[1] ? grantScreen(route.rest[1]) : authorityScreen(route),
+  coverage: coverageScreen, context: contextScreen, handoffs: handoffsScreen, conversation: conversationScreen };
 
 // The page ships with the fixture's rail links and names. In the browser test, these come from
 // the API, and until it answers the links that need a case lead nowhere.
@@ -1120,8 +2692,10 @@ function render() {
   $('#crumbs').innerHTML = screen.crumbs.map((part, index) => index ? mono(part) : `<span>${esc(part)}</span>`)
     .join('<span class="slash" aria-hidden="true">/</span>');
 
+  paintChat();
+  paintDraftStatus();
   const active = route.screen === 'cases' ? (route.params.get('tab') === 'evidence' ? 'evidence' : 'investigation')
-    : route.screen === 'entities' ? 'entity' : route.screen;
+    : route.screen === 'entities' ? 'entity' : route.screen === 'context' ? 'authority' : route.screen;
   for (const link of document.querySelectorAll('[data-nav]')) {
     if (link.dataset.nav === active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -1159,7 +2733,7 @@ const actions = {
   'close-preview': () => go(links.queue(parse(location.hash).params.get('view') ?? 'open'),
     { replace: true, focus: `row-${caseId}` }),
   jump() {
-    const heading = $('[data-key="disposition"]');
+    const heading = $('[data-key="sheet"]') ?? $('[data-key="disposition"]');
     heading.scrollIntoView({ block: 'start' });
     heading.focus({ preventScroll: true });
   },
@@ -1184,6 +2758,51 @@ const actions = {
   check: () => load({ evidence: false }),
   retry: () => send(),
   stop: () => sendStop.abort(),
+  'response-again'() {
+    readResponse(true);
+    responseNote = '';
+    refresh('response-read');
+  },
+  recheck() {
+    const id = clickedTarget?.dataset.id;
+    const action = response?.actions?.find((item) => item.action_id === id);
+    if (!action) return;
+    responseWrite(`recheck-${id}`, () => manual.recheck(action), (value) =>
+      `Rechecked at ${clockTime(value.recheck.last_checked_at ?? value.updated_at)}. Result ${mono(value.recheck.last_result)}. No write was sent.`);
+  },
+  enable() {
+    const grant = response?.grants?.find((item) => item.grant_id === clickedTarget?.dataset.id);
+    if (!grant || !isOwner()) return;
+    const { v, lab_id: _lab, revision, status: _s, grant_owner: _o, revoked: _r, created_at: _c, updated_at: _u, ...policy } = grant;
+    const now = Date.now();
+    responseWrite(`enable-${grant.grant_id}`, () => manual.changeAuthority({ ...policy, kind: 'enable_grant', expected_revision: revision,
+      valid_from: new Date(now).toISOString(), valid_until: new Date(now + 4 * 3_600_000).toISOString() }),
+    (value) => `Grant ${mono(value.grant_id)} is active again at revision ${mono(value.revision)}, until ${stamp(value.valid_until)}.`);
+  },
+  chat: () => openChat(true),
+  'chat-close': () => closeChat(),
+  // Keeps the draft text and moves its starting point to the object as it is now.
+  rebase() {
+    const { kind, ref, current } = clickedTarget.dataset;
+    const item = keptDraft(kind, ref);
+    if (!item || !canWrite()) return;
+    Object.assign(item, { base: Number(current), dirty: true });
+    flushDraft(keptKey(kind, ref));
+    if (kind === 'chat') paintChat();
+    refresh(kind === 'chat' ? null : kind === 'finding' ? 'fd-subject' : 'sheet-reason');
+  },
+  'show-finding'() {
+    const card = findKey(`finding-${clickedTarget.dataset.id}`);
+    if (!card) return;
+    card.scrollIntoView({ block: 'start' });
+    card.focus({ preventScroll: true });
+  },
+  'coverage-again'() {
+    const { rest } = parse(location.hash);
+    if (rest.length === 3) readTechnique(rest[0], readablePart(rest[2]), true);
+    else readCoverage(true);
+    refresh('coverage-read');
+  },
   'search-again'() {
     search?.stop.abort();
     search = null;
@@ -1238,6 +2857,7 @@ document.addEventListener('click', (event) => {
   // Leave new-tab and new-window clicks to the browser.
   if (target.matches('a') && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
   clickedKey = target.dataset.key ?? null;
+  clickedTarget = target;
   const action = target.dataset.action;
   if (action) {
     event.preventDefault();
@@ -1256,20 +2876,302 @@ document.addEventListener('click', (event) => {
 document.addEventListener('focusin', () => { clickedKey = null; });
 
 document.addEventListener('change', (event) => {
+  keepForm(event.target);
+  // Picking a grant shows the narrowing fields for it.
+  if (event.target.id === 'cx-grant') {
+    refresh('cx-grant');
+    return;
+  }
+  if (event.target.name === 'sheet-choice') {
+    drafts.choice = event.target.value;
+    refresh(`sheet-${drafts.choice}`);
+    return;
+  }
   if (event.target.name !== 'choice') return;
   choice = event.target.value;
   refresh(`choice-${choice}`);
 });
 
 document.addEventListener('input', (event) => {
-  if (event.target.id !== 'reason') return;
+  // Typed reasons survive a redraw after a read.
+  const { id, value } = event.target;
+  keepForm(event.target);
+  if (id === 'sheet-reason') {
+    drafts.sheet = value;
+    const action = response?.actions?.find((item) => item.action_id === drafts.sheetFor);
+    if (action) noteDraft('action_decision', action.action_id, { reason: value }, action.revision);
+  } else if (id === 'release-reason') drafts.release = value;
+  else if (id === 'pause-reason') drafts.pause = value;
+  else if (id === 'takeover-reason') drafts.takeover = value;
+  else if (id === 'pr-reason') drafts.precedentRevoke = value;
+  else if (id === 'chat-body') noteDraft('chat', chatScope(), { text: value }, view.case.revision);
+  else if (id.startsWith('revoke-')) drafts.revoke[id.slice('revoke-'.length)] = value;
+  if (id !== 'reason') return;
   setDraft(event.target.value);
   $('#draft-status').textContent = draftStatus();
   $('#reason-count').textContent = `${draft.length}/${REASON_MAX}`;
   showError(event.target, $('#reason-error'), '');
 });
 
+// Points the current history entry at one action without adding an entry.
+function stayOn(actionId) {
+  history.replaceState(history.state, '', actionLink(actionId));
+  trail[at].hash = location.hash;
+  saveTrail();
+}
+
+// Bounded response forms. Each needs a reason, and only its button sends it.
+function responseSubmit(event) {
+  const form = event.target;
+  const need = (field, error, text) => {
+    if (text.trim()) return false;
+    showError(field, error, 'Enter a reason.');
+    field.focus();
+    return true;
+  };
+  if (form.id === 'decision-form') {
+    const action = response?.actions?.find((item) => item.action_id === drafts.sheetFor);
+    if (!action || !drafts.choice || need($('#sheet-reason'), $('#sheet-error'), drafts.sheet)) return;
+    const choice = drafts.choice;
+    const reason = drafts.sheet.trim().slice(0, 400);
+    if (choice === 'takeover') {
+      // Takeover is its own route: it pauses the case and assigns it, and never claims to undo an in-flight call.
+      responseWrite(`decide-${action.action_id}`, () => manual.takeOver(caseId, {
+        expected_revision: view.case.revision, kind: 'takeover', reason,
+      }), () => {
+        Object.assign(drafts, { sheet: '', choice: null });
+        clearDraft('action_decision', action.action_id, action.revision);
+        stayOn(action.action_id);
+        load({ evidence: false });
+        return 'Taken over. Autonomous writes on this case are paused and the work is assigned to you. Nothing already sent was undone.';
+      });
+      return;
+    }
+    responseWrite(`decide-${action.action_id}`, () => manual.decideAction(action, choice === 'approve' ? 'approve' : 'decline',
+      reason), (value) => {
+      Object.assign(drafts, { sheet: '', choice: null });
+      clearDraft('action_decision', action.action_id, value.revision);
+      // The sheet stays on this action so its in-flight status stays in view.
+      stayOn(action.action_id);
+      return `${choice === 'approve' ? 'Approved once' : 'Declined'}. The action is now ${esc(STATUS_WORDS[value.status].toLowerCase())}.`;
+    });
+  } else if (form.id === 'release-form') {
+    const hold = response?.actions?.find((item) => item.action_id === event.submitter?.dataset.id);
+    const target = hold && confirmedHold(hold);
+    if (!target || need($('#release-reason'), $('#release-error'), drafts.release)) return;
+    const name = target.invoice_name;
+    responseWrite(`release-${hold.action_id}`, () => manual.requestAction(caseId, {
+      expected_case_revision: view.case.revision, capability: 'bill.release', target_ref: target.target_ref,
+      hold_action_id: hold.action_id, peer_ref: hold.request.peer_ref, expected_target_revision: target.readback.modified_at,
+      purpose: drafts.release.trim(), expected_effect: RELEASE_TEXT.expected_effect(name), impact: RELEASE_TEXT.impact,
+      undo: RELEASE_TEXT.undo, no_reply: RELEASE_TEXT.no_reply, recheck_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+    }), (value) => {
+      drafts.release = '';
+      // The sheet moves to the new request, which waits for a decision.
+      stayOn(value.action_id);
+      return `Release requested. It is ${esc(STATUS_WORDS[value.status].toLowerCase())}${value.reason ? ` (${mono(value.reason)})` : ''}.`;
+    });
+  } else if (form.id === 'pause-form') {
+    const [kind, scope] = (event.submitter?.value ?? '').split(':');
+    if (!['pause', 'resume'].includes(kind) || need($('#pause-reason'), $('#pause-error'), drafts.pause)) return;
+    responseWrite(`pause-${kind}-${scope}`, () => manual.changePause({ kind, scope, ...(scope === 'case' ? { case_id: caseId } : {}),
+      reason: drafts.pause.trim() }), () => {
+      drafts.pause = '';
+      return `${kind === 'pause' ? 'Paused' : 'Resumed'} autonomous writes ${scope === 'case' ? 'on this case' : 'everywhere'}.${kind === 'pause' ? ' Nothing already sent was undone.' : ''}`;
+    });
+  } else if (form.matches('.revoke-form')) {
+    const grant = response?.grants?.find((item) => item.grant_id === form.dataset.grant);
+    const text = drafts.revoke[form.dataset.grant] ?? '';
+    if (!grant || need(form.querySelector('input'), form.querySelector('.field-error'), text)) return;
+    responseWrite(`revoke-${grant.grant_id}`, () => manual.changeAuthority({ kind: 'revoke_grant', expected_revision: grant.revision,
+      grant_id: grant.grant_id, reason: text.trim() }), (value) => {
+      delete drafts.revoke[grant.grant_id];
+      return `Grant ${mono(value.grant_id)} is revoked. New holds under it will be refused.`;
+    });
+  } else return false;
+  return true;
+}
+
+const P10_FORMS = ['takeover-form', 'finding-form', 'context-form', 'precedent-revoke-form', 'revise-form', 'handoff-form', 'ack-form', 'chat-form'];
+
+function fieldErrors(form, prefix, problems) {
+  let first = null;
+  for (const field of form.querySelectorAll('[id]')) {
+    const error = document.getElementById(`${field.id}-error`);
+    if (!field.id.startsWith(prefix) || !error) continue;
+    const message = problems[field.id.slice(prefix.length)] ?? '';
+    showError(field, error, message);
+    if (message) first ??= field;
+  }
+  first?.focus();
+  return Boolean(first);
+}
+
+// The P10 writes. Each sends only from its own button and never retries by itself.
+function p10Submit(event) {
+  const form = event.target;
+  const need = (field, error, text) => {
+    if (text.trim()) return false;
+    showError(field, error, 'Enter a reason.');
+    field.focus();
+    return true;
+  };
+  if (form.id === 'takeover-form') {
+    const reason = (drafts.takeover ?? '').trim();
+    if (need($('#takeover-reason'), $('#takeover-error'), reason)) return;
+    responseWrite('takeover', () => manual.takeOver(caseId, { expected_revision: view.case.revision, kind: 'takeover', reason: reason.slice(0, 400) }),
+      (value) => {
+        drafts.takeover = '';
+        load({ evidence: false });
+        return `Taken over at ${clockTime(value.takeover.recorded_at)}. The case is yours and its autonomous writes are paused. Nothing already sent was undone.`;
+      });
+  } else if (form.id === 'finding-form') {
+    const ref = form.dataset.ref;
+    const corrects = form.dataset.corrects;
+    const body = keptDraft('finding', ref)?.body ?? findingBody(response.findings.find((item) => item.finding_id === corrects));
+    const input = { subject: (body.subject ?? '').trim(), observed_behavior: (body.observed ?? '').trim(), severity: body.severity ?? '',
+      why: (body.why ?? '').trim(), contrary_evidence: (body.contrary ?? '').split('\n').map((line) => line.trim()).filter(Boolean),
+      uncertainty: (body.uncertainty ?? '').trim(), evidence_refs: (body.evidence ?? '').split(',').filter(Boolean) };
+    const problems = {};
+    if (!input.subject) problems.subject = 'Enter a subject.';
+    if (!input.observed_behavior) problems.observed = 'Say what was seen.';
+    if (!SEVERITIES.includes(input.severity)) problems.severity = 'Choose a severity.';
+    if (!input.why) problems.why = 'Say why it matters.';
+    if (!input.uncertainty) problems.uncertainty = 'Say what is uncertain, or that nothing is.';
+    if (input.contrary_evidence.length > 10 || input.contrary_evidence.some((line) => line.length > 500)) problems.contrary = 'Use at most 10 lines of 500 characters.';
+    if (fieldErrors(form, 'fd-', problems)) return;
+    if (!input.evidence_refs.length) {
+      showError(form.querySelector('[name="evidence"]'), $('#fd-evidence-error'), 'Choose the evidence it cites.');
+      form.querySelector('[name="evidence"]').focus();
+      return;
+    }
+    responseWrite('finding', () => corrects ? manual.correctFinding(corrects, input) : manual.createFinding(caseId, input), (value) => {
+      clearDraft('finding', ref, view.case.revision);
+      wanted = null;
+      if (corrects) history.replaceState(history.state, '', findingsLink());
+      trail[at].hash = location.hash;
+      saveTrail();
+      return `${corrects ? 'Correction' : 'Finding'} ${mono(value.finding_id)} recorded at ${clockTime(value.recorded_at)}.${corrects ? ' The original stays as it was.' : ''}`;
+    });
+  } else if (form.id === 'context-form') {
+    const key = form.dataset.state;
+    const state = forms[key];
+    const { input, problems } = contextInput(state, response);
+    forms[`${key}:errors`] = problems;
+    if (fieldErrors(form, 'cx-', problems)) return;
+    const sig = JSON.stringify(input);
+    if (event.submitter?.value === 'preview') {
+      const { restriction, ...rest } = input;
+      const mine = forms[`${key}:preview`] = { state: 'loading', sig };
+      refresh('cx-preview');
+      manual.previewPrecedent(restriction ? { ...rest, restriction } : rest).then((reply) => {
+        if (forms[`${key}:preview`] !== mine) return;
+        Object.assign(mine, reply.kind === 'done' ? { state: 'done', value: reply.value }
+          : reply.kind === 'refused' ? { state: 'refused', code: reply.code } : { state: 'unknown' });
+        repaint('preview-state');
+      });
+      return;
+    }
+    const preview = forms[`${key}:preview`];
+    if (event.submitter?.value !== 'save' || preview?.state !== 'done' || preview.sig !== sig) return;
+    const precedent = form.dataset.mode === 'edit' ? response.precedents.find((item) => `ctx:${item.precedent_id}` === key) : null;
+    responseWrite('context', () => precedent ? manual.revisePrecedent(precedent, input) : manual.createPrecedent(input), (value) => {
+      for (const name of [key, `${key}:preview`, `${key}:errors`]) delete forms[name];
+      histories.delete(`precedent:${value.precedent_id}`);
+      for (const item of value.restrictions_applied) histories.delete(`grant:${item.grant_id}`);
+      go(precedentLink(value.precedent_id), { replace: true, focus: 'response-note' });
+      return `Context ${precedent ? 'edited' : 'saved'} at revision ${mono(value.revision)}. It grants nothing.${value.restrictions_applied.length
+        ? ` Grant ${mono(value.restrictions_applied.at(-1).grant_id)} is narrowed to revision ${mono(value.restrictions_applied.at(-1).to_revision)}.` : ''}`;
+    });
+  } else if (form.id === 'precedent-revoke-form') {
+    const precedent = response?.precedents?.find((item) => item.precedent_id === form.dataset.id);
+    const reason = (drafts.precedentRevoke ?? '').trim();
+    if (!precedent || need($('#pr-reason'), $('#pr-error'), reason)) return;
+    responseWrite('precedent-revoke', () => manual.revokePrecedent(precedent, reason.slice(0, 400)), () => {
+      drafts.precedentRevoke = '';
+      histories.delete(`precedent:${precedent.precedent_id}`);
+      return 'Context revoked. It no longer matches any case. Any grant change it made stays in place.';
+    });
+  } else if (form.id === 'revise-form') {
+    const grant = response?.grants?.find((item) => item.grant_id === form.dataset.grant);
+    const key = form.dataset.state;
+    if (!grant) return;
+    const { input, problems } = reviseInput(grant, forms[key]);
+    forms[`${key}:errors`] = problems;
+    if (fieldErrors(form, 'rv-', problems)) return;
+    responseWrite(`revise-${grant.grant_id}`, () => manual.changeAuthority(input), (value) => {
+      histories.delete(`grant:${grant.grant_id}`);
+      return `Grant ${mono(value.grant_id)} is at revision ${mono(value.revision)}: up to ${mono(value.limit.max_amount)} USD, until ${stamp(value.valid_until)}.`;
+    });
+  } else if (form.id === 'handoff-form') {
+    const state = forms.handoff ?? {};
+    const receiver = (state.receiver ?? '').trim();
+    const notes = (state.notes ?? '').trim();
+    const problems = { ...(ID.test(receiver) ? {} : { receiver: 'Enter the ID of the person who takes over.' }),
+      ...(notes ? {} : { notes: 'Write the open risk and the next step.' }) };
+    forms['handoff:errors'] = problems;
+    if (fieldErrors(form, 'hd-', problems)) return;
+    responseWrite('handoff', () => manual.createHandoff({ receiver_principal_id: receiver, notes }), (value) => {
+      delete forms.handoff;
+      delete forms['handoff:errors'];
+      go(handoffLink(value.handoff_id), { focus: 'response-note' });
+      return `Handoff to ${mono(value.receiver_principal_id)} recorded at ${clockTime(value.created_at)}. It waits for them to acknowledge it.`;
+    });
+  } else if (form.id === 'ack-form') {
+    responseWrite('ack', () => manual.acknowledgeHandoff(form.dataset.id), (value) =>
+      `Acknowledged at ${clockTime(value.acknowledgement.acknowledged_at)}. The shift is yours and this handoff is read-only.`);
+  } else if (form.id === 'chat-form') {
+    const ref = chatScope();
+    const text = (keptDraft('chat', ref)?.body.text ?? '').trim();
+    if (!text) {
+      showError($('#chat-body'), $('#chat-error'), 'Write a message first.');
+      $('#chat-body').focus();
+      return;
+    }
+    chat.sending = true;
+    chat.note = '';
+    paintChat();
+    if (parse(location.hash).screen === 'conversation') repaint('chat-body');
+    manual.postMessage(caseId, text.slice(0, 2000), ref).then((reply) => {
+      chat.sending = false;
+      if (reply.kind === 'done') clearDraft('chat', ref, view.case.revision);
+      chat.note = reply.kind === 'done' ? `Sent at ${clockTime(reply.value.created_at)}.`
+        : reply.kind === 'refused' ? `Not sent. The API refused it: ${mono(reply.code)}. Your message is still here.`
+          : 'No usable reply. It may or may not have been sent. Your message is still here.';
+      readChat();
+      paintChat();
+      if (parse(location.hash).screen === 'conversation') repaint('chat-body');
+    });
+  }
+}
+
 document.addEventListener('submit', (event) => {
+  if (event.target.id === 'scope-form') {
+    event.preventDefault();
+    // The topic changes only here. The draft about the old topic stays with it.
+    const next = chat.pick ?? chatScope();
+    if (next !== chatScope()) {
+      const before = chatScope();
+      const left = !isBlank(keptDraft('chat', before)?.body);
+      chat.scope = next;
+      chat.note = `Now talking about ${scopeLabel(next)}.${left ? ' Your unsent draft stayed with the previous topic.' : ''}`;
+      readChat();
+    }
+    chat.pick = null;
+    paintChat();
+    if (parse(location.hash).screen === 'conversation') repaint('chat-scope');
+    return;
+  }
+  if (P10_FORMS.includes(event.target.id)) {
+    event.preventDefault();
+    if (canWrite()) p10Submit(event);
+    return;
+  }
+  if (['decision-form', 'release-form', 'pause-form'].includes(event.target.id) || event.target.matches('.revoke-form')) {
+    event.preventDefault();
+    if (canWrite()) responseSubmit(event);
+    return;
+  }
   if (event.target.id === 'disposition-form') {
     event.preventDefault();
     if (event.submitter?.dataset.key === 'keep-open') {
@@ -1333,10 +3235,41 @@ $('#discard').addEventListener('close', (event) => {
 });
 
 // No shortcut records a disposition. That takes the Record disposition button.
+// Hold Space and press / to open messages. A plain Space keeps its default (scrolling, pressing a button),
+// and nothing here runs while someone types in a field or composes text.
+let spaceHeld = false;
+let chordUsed = false;
+const typing = (target) => target.matches?.('input, textarea, select, [contenteditable]');
+document.addEventListener('keyup', (event) => {
+  if (event.key !== ' ') return;
+  spaceHeld = false;
+  // The chord used Space, so it must not also press the focused button.
+  if (chordUsed) event.preventDefault();
+  chordUsed = false;
+});
+window.addEventListener('blur', () => { spaceHeld = false; chordUsed = false; });
+
 document.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || $('#discard').open) return;
+  if (event.key === ' ' && !typing(event.target)) {
+    if (!event.repeat) { spaceHeld = true; chordUsed = false; }
+    if (chordUsed) event.preventDefault();
+    return;
+  }
+  if (event.key === '/' && spaceHeld && !typing(event.target)) {
+    event.preventDefault();
+    chordUsed = true;
+    openChat();
+    return;
+  }
+  // Escape closes the overlay first, one layer at a time.
+  if (event.key === 'Escape' && chat.open && !$('#chat').hidden) {
+    event.preventDefault();
+    closeChat($('#chat').contains(event.target));
+    return;
+  }
   // Enter on a choice must not submit the form. Recording takes the button.
-  if (event.key === 'Enter' && event.target.matches('input[type="radio"]')) {
+  if (event.key === 'Enter' && (event.target.matches('input[type="radio"]') || (event.target.matches('input') && event.target.closest('[data-no-enter]')))) {
     event.preventDefault();
     return;
   }
@@ -1348,7 +3281,7 @@ document.addEventListener('keydown', (event) => {
   } else if (event.key === 'Escape') {
     const close = $('[data-action="close-preview"]');
     if (close?.getClientRects().length) actions['close-preview']();
-    else if (trail[at - 1] && ['cases', 'search', 'entities'].includes(parse(location.hash).screen)) goBack();
+    else if (trail[at - 1] && ['cases', 'search', 'entities', 'authority', 'coverage', 'handoffs', 'context', 'conversation'].includes(parse(location.hash).screen)) goBack();
   } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     const items = [...(event.target.closest('[data-arrows]')?.querySelectorAll('a') ?? [])];
     const next = items[items.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1)];

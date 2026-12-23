@@ -10,5 +10,14 @@ export async function privateConnectorDirectory(directory: string) {
 
 export const observationPath = '/api/v1/lab/observations';
 export const workClaimPath = '/api/v1/lab/work/claim';
+const workIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
+export function workBeginPath(workId: string) {
+  if (!workIdPattern.test(workId)) throw new Error('Invalid connector work id');
+  return `/api/v1/lab/work/${workId}/begin`;
+}
+export function workReceiptPath(workId: string) {
+  if (!workIdPattern.test(workId)) throw new Error('Invalid connector work id');
+  return `/api/v1/lab/work/${workId}/receipt`;
+}
 export const connectorSocketName = 'connector.sock';
 export const maxConnectorBytes = 8192;

@@ -1,0 +1,33 @@
+# Hosted ARES console and API (same HTTPS origin as the frozen explorer).
+# Base image is pinned to the same Node digest as the P02 receiver image.
+FROM docker.io/library/node:24.11.1-bookworm-slim@sha256:44b49d6e2d23f6754fb084ef9d34ff14590343ad1ee168f8acf8f7bc9fccde2f AS build
+WORKDIR /opt/ares
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY apps apps
+COPY packages packages
+COPY config config
+COPY tests/p03/fixture.ts tests/p03/fixture.ts
+RUN npm run build
+
+FROM docker.io/library/node:24.11.1-bookworm-slim@sha256:44b49d6e2d23f6754fb084ef9d34ff14590343ad1ee168f8acf8f7bc9fccde2f AS production-deps
+WORKDIR /opt/ares
+COPY package.json package-lock.json ./
+RUN NODE_DISABLE_COMPILE_CACHE=1 npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+FROM docker.io/library/node:24.11.1-bookworm-slim@sha256:44b49d6e2d23f6754fb084ef9d34ff14590343ad1ee168f8acf8f7bc9fccde2f AS runtime
+WORKDIR /opt/ares
+ENV NODE_ENV=production
+COPY package.json package-lock.json ./
+COPY --from=production-deps /opt/ares/node_modules ./node_modules
+COPY --from=build /opt/ares/dist ./dist
+COPY --chmod=0644 packages/core/001-manual.sql packages/core/002-connector.sql packages/core/003-p03-review.sql packages/core/004-p04-employee.sql packages/core/005-p04-responsibility.sql packages/core/006-p06-defender-turn.sql packages/core/007-p06-defender-turn-requests.sql packages/core/008-p06-defender-turn-cancel.sql packages/core/009-p06-case-link-claims.sql packages/core/010-p06-job-chain-claims.sql packages/core/011-p06-staff-questions.sql packages/core/012-p08-bounded-response.sql packages/core/013-p08-interruption-release.sql packages/core/014-p08-defender-tools.sql packages/core/015-p08-recheck-worker.sql packages/core/016-p09-payment-bridge.sql packages/core/017-p10-intervene.sql packages/core/018-p06-inquiries.sql packages/core/019-p06-observation-arrivals.sql packages/core/020-core-membership-revocation.sql packages/core/021-core-identity-bindings.sql packages/core/022-core-hosted-sessions.sql packages/core/023-observation-provenance.sql ./packages/core/
+COPY --chmod=0644 config/p10-freshness.json ./config/
+COPY --chmod=0644 apps/web-hosted/index.html apps/web-hosted/console.css apps/web-hosted/console.js ./apps/web-hosted/
+COPY --chmod=0644 apps/explorer/index.html apps/explorer/styles.css apps/explorer/app.js apps/explorer/snapshot.js apps/explorer/snapshot.json ./apps/explorer/
+# The build context root is a private scratch directory; make every copied
+# file and directory readable and traversable by the unprivileged runtime user.
+RUN chmod -R a+rX /opt/ares
+USER 1000:1000
+EXPOSE 8080
+CMD ["node","dist/apps/api/hosted-serve.js"]

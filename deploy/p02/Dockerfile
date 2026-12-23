@@ -25,7 +25,7 @@ COPY --from=build /opt/ares/dist/apps/connector/boundary.js ./dist/apps/connecto
 COPY --from=build /opt/ares/dist/apps/api/connector.js ./dist/apps/api/
 COPY --from=build /opt/ares/dist/apps/p02/receiver.js /opt/ares/dist/apps/p02/config.js /opt/ares/dist/apps/p02/migrate.js ./dist/apps/p02/
 COPY --from=build /opt/ares/dist/packages ./dist/packages
-COPY --chmod=0644 packages/core/001-manual.sql packages/core/002-connector.sql ./packages/core/
+COPY --chmod=0644 packages/core/001-manual.sql packages/core/002-connector.sql packages/core/020-core-membership-revocation.sql packages/core/021-core-identity-bindings.sql packages/core/022-core-hosted-sessions.sql packages/core/023-observation-provenance.sql ./packages/core/
 # The source context may also make parent directories owner-only.
 USER 0:0
 RUN chmod 0755 /opt/ares/packages /opt/ares/packages/core

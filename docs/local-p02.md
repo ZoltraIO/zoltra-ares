@@ -25,7 +25,7 @@ Use separate operator-owned directories with mode 0700 and regular input files w
 }
 ```
 
-**Connector:** `settings.json` contains `{"port": 8443, "state": "/absolute/private-checkpoint-directory"}`; replace the example port with the receiver's port. Supply `ca.pem` (the fixture CA for the receiver's 127.0.0.1 certificate) and `observation.json` (one v1.0 `ConnectorUpload` envelope with the source cursor and inert invoice record). The state directory is 0700, exclusively owned by one connector stream. Keep the source cursor and record stable across a retry. Neither command reads the test driver as its entrypoint.
+**Connector:** `settings.json` contains `{"port": 8443, "state": "/absolute/private-checkpoint-directory"}`; replace the example port with the receiver's port. Supply `ca.pem` (the fixture CA for the receiver's 127.0.0.1 certificate) and `observation.json` (one v1.0 `ConnectorUpload` envelope with the source cursor and a redacted invoice-dispute or native observation record). The state directory is 0700, exclusively owned by one connector stream. Keep the source cursor and record stable across a retry. Neither command reads the test driver as its entrypoint.
 
 The receiver reports ready after schema/scope checks and a local bind; authenticated empty poll checks the working route over verified HTTPS. SIGTERM/SIGINT stop the listener, drain requests and close the DB pool. The connector exits zero only after an accepted acknowledgment and the persisted checkpoint. Bad settings, no receiver, or unconfirmed delivery exit nonzero; an old checkpoint is not proof that the new attempt worked. Nothing in this package dispatches work.
 

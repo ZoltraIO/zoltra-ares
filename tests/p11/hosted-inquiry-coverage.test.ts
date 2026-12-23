@@ -494,12 +494,25 @@ test('P11 hosted V1-07 journey: normal lab ingress reaches coverage downstream a
     });
 
     // The reviewed detector register stays reused as-is: 19 detectors over
-    // operations no current lab source emits, no declared telemetry, and the
-    // structural gaps exposed explicitly.
+    // operations no current lab source emits, three telemetry-only declarations
+    // verified only from persisted native ingress records, and the structural
+    // gaps exposed explicitly.
     assert.equal(LAB_DETECTORS.length, 19);
     assert.equal(LAB_DETECTORS.filter((detector) => detector.framework === 'atlas').length, 13);
     assert.equal(LAB_DETECTORS.filter((detector) => detector.framework === 'attack-enterprise').length, 6);
-    assert.equal(LAB_TELEMETRY.length, 0);
+    assert.deepEqual(
+      LAB_TELEMETRY.map((entry) => `${entry.framework}:${entry.tactic_id}`).sort(),
+      ['atlas:AML.TA0005', 'attack-enterprise:TA0003', 'attack-enterprise:TA0040'],
+    );
+    assert.deepEqual(
+      LAB_TELEMETRY.flatMap((entry) => entry.sources.map((source) => `${entry.framework}:${entry.tactic_id}:${source.source}`)).sort(),
+      [
+        'atlas:AML.TA0005:ai-agent',
+        'attack-enterprise:TA0003:identity',
+        'attack-enterprise:TA0040:erp',
+        'attack-enterprise:TA0040:settlement',
+      ],
+    );
     assert.deepEqual(
       LAB_NOT_OBSERVABLE.filter((entry) => entry.framework === 'attack-enterprise')
         .map((entry) => entry.tactic_id).sort(),

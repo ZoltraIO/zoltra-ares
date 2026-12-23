@@ -45,7 +45,18 @@ import {
 
 export const HOSTED_LAB = 'copperline';
 export const HOSTED_CONNECTOR_ID = 'hosted-lab';
+export const HOSTED_NATIVE_CONNECTOR_ID = 'hosted-native';
 export const HOSTED_CONTROLLED_CONNECTOR_ID = 'controlled-synthetic';
+// Server-owned native lab source scopes. Each deployed native collector token
+// is bound to one of these fixed (org, source) pairs; request input never picks
+// or mints a scope. Durable cursors stay separate per row.
+export const HOSTED_NATIVE_SCOPES = [
+  { org_id: 'org-a', source: 'erp' },
+  { org_id: 'org-a', source: 'identity' },
+  { org_id: 'org-a', source: 'ticketing' },
+  { org_id: 'org-a', source: 'ai-agent' },
+  { org_id: 'org-a', source: 'settlement' },
+] as const;
 // Explicit server-owned synthetic lab scope. Controlled ingest never mints a
 // connector scope from operator input; these pairs are seeded with the lab.
 export const HOSTED_CONTROLLED_SCOPES = [
@@ -473,6 +484,14 @@ export async function seedHostedLab(pool: Pool, labId: string): Promise<void> {
   [labId, HOSTED_CONTROLLED_CONNECTOR_ID,
     HOSTED_CONTROLLED_SCOPES.map((scope) => scope.org_id),
     HOSTED_CONTROLLED_SCOPES.map((scope) => scope.source)]);
+  await pool.query(`
+    INSERT INTO connector_scopes (lab_id, connector_id, org_id, source)
+    SELECT $1, $2, org_id, source
+    FROM unnest($3::text[], $4::text[]) AS seeded(org_id, source)
+    ON CONFLICT (lab_id, connector_id, org_id, source) DO NOTHING`,
+  [labId, HOSTED_NATIVE_CONNECTOR_ID,
+    HOSTED_NATIVE_SCOPES.map((scope) => scope.org_id),
+    HOSTED_NATIVE_SCOPES.map((scope) => scope.source)]);
   const store = new Store(pool);
   const identity = { labId, connectorId: HOSTED_CONNECTOR_ID };
   await store.ingest(identity, seedRecord('ticket-hosted-0001', 'PI-HOSTED-0001', 184500, '2026-12-22T08:15:00.000Z', 'org-a'));
@@ -494,6 +513,11 @@ export type HostedAppOptions = {
   // defender origin/token or the connector ingest token.
   defender?: { origin: string; token: string; timeoutMs?: number; fetchImpl?: typeof fetch };
   connectorToken?: string;
+  // Server-side deployment configuration for native lab sensor ingress: each
+  // bearer token is bound to one fixed server-owned scope in HOSTED_NATIVE_SCOPES.
+  // Native credentials may upload observations only; connector work stays on
+  // the hosted-lab connector token.
+  nativeConnectors?: Array<{ token: string; orgId: string; source: string }>;
   // Verified P03/P08 site configuration used for approval checks and
   // connector-delivered hold effects. No native ERP/Zammad call is made from
   // the hosted service; the Copperline connector executes typed work.
@@ -593,6 +617,30 @@ export async function createHostedApp(options: HostedAppOptions) {
   const connectorScope: ConnectorScope = Object.freeze({
     labId, connectorId: HOSTED_CONNECTOR_ID, orgId: 'org-a', source: 'billing',
   });
+  const bearerPattern = /^[A-Za-z0-9._~+/-]+=*$/;
+  type HostedConnectorCredential = { token: Buffer; scope: ConnectorScope; work: boolean };
+  const connectorCredentials: HostedConnectorCredential[] = [];
+  if (options.connectorToken) {
+    if (!bearerPattern.test(options.connectorToken)) throw new Error('invalid_connector_token');
+    connectorCredentials.push({
+      token: Buffer.from(options.connectorToken, 'utf8'),
+      scope: connectorScope, work: true,
+    });
+  }
+  for (const entry of options.nativeConnectors ?? []) {
+    if (!bearerPattern.test(entry.token) ||
+        !HOSTED_NATIVE_SCOPES.some((known) => known.org_id === entry.orgId && known.source === entry.source))
+      throw new Error('invalid_native_connector');
+    if (connectorCredentials.some((item) => item.token.equals(Buffer.from(entry.token, 'utf8'))))
+      throw new Error('duplicate_connector_token');
+    connectorCredentials.push({
+      token: Buffer.from(entry.token, 'utf8'),
+      scope: Object.freeze({
+        labId, connectorId: HOSTED_NATIVE_CONNECTOR_ID, orgId: entry.orgId, source: entry.source,
+      }),
+      work: false,
+    });
+  }
   const hostedApprovals = new HostedApprovals(options.pool, labId);
   const p03Config = options.p03Config ? parseConfig(options.p03Config) : undefined;
   let boundedActions: BoundedActions | undefined;
@@ -971,25 +1019,34 @@ export async function createHostedApp(options: HostedAppOptions) {
   // browser. Uploads reuse the observation cursor/duplicate contract. Work
   // items are typed reads, one authorized effect or a customer reply; begin
   // rechecks authority immediately before the connector mutates anything.
-  function connectorAuthorized(req: FastifyRequest, reply: FastifyReply): boolean {
+  function connectorAuthorized(req: FastifyRequest, reply: FastifyReply, workOnly: boolean): ConnectorScope | null {
     const match = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/i.exec(req.headers.authorization ?? '');
     if (!match) {
       reply.header('www-authenticate', 'Bearer').code(401)
         .header('Cache-Control', 'no-store').send({ error: 'connector_auth' });
-      return false;
+      return null;
     }
-    if (!options.connectorToken) {
+    if (!connectorCredentials.length) {
       reply.code(503).header('Cache-Control', 'no-store').send({ error: 'connector_unavailable' });
-      return false;
+      return null;
     }
-    const expected = Buffer.from(options.connectorToken, 'utf8');
     const given = Buffer.from(match[1] ?? '', 'utf8');
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    let matched: HostedConnectorCredential | undefined;
+    for (const credential of connectorCredentials) {
+      if (given.length === credential.token.length && timingSafeEqual(given, credential.token)) {
+        matched = credential;
+      }
+    }
+    if (!matched) {
       reply.header('www-authenticate', 'Bearer').code(401)
         .header('Cache-Control', 'no-store').send({ error: 'connector_auth' });
-      return false;
+      return null;
     }
-    return true;
+    if (workOnly && !matched.work) {
+      reply.code(403).header('Cache-Control', 'no-store').send({ error: 'connector_scope' });
+      return null;
+    }
+    return matched.scope;
   }
 
   function rejectionReply(reply: FastifyReply, error: unknown) {
@@ -1006,12 +1063,13 @@ export async function createHostedApp(options: HostedAppOptions) {
 
   app.post('/api/v1/lab/observations', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    if (!connectorAuthorized(req, reply)) return;
+    const scope = connectorAuthorized(req, reply, false);
+    if (!scope) return;
     if (!Value.Check(ConnectorUpload, req.body)) {
       return reply.code(422).send({ error: 'invalid_connector_upload' });
     }
     try {
-      return await store.acceptObservation(connectorScope, req.body);
+      return await store.acceptObservation(scope, req.body);
     } catch (error) {
       return rejectionReply(reply, error);
     }
@@ -1019,10 +1077,11 @@ export async function createHostedApp(options: HostedAppOptions) {
 
   app.post('/api/v1/lab/work/claim', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    if (!connectorAuthorized(req, reply)) return;
+    const scope = connectorAuthorized(req, reply, true);
+    if (!scope) return;
     if (!Value.Check(ConnectorPoll, req.body)) return reply.code(422).send({ error: 'invalid_connector_poll' });
     try {
-      await store.checkConnector(connectorScope);
+      await store.checkConnector(scope);
       await enqueueDueRechecks();
       const db = await options.pool.connect();
       try {
@@ -1061,10 +1120,11 @@ export async function createHostedApp(options: HostedAppOptions) {
 
   app.post<{ Params: { id: string } }>('/api/v1/lab/work/:id/begin', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    if (!connectorAuthorized(req, reply)) return;
+    const scope = connectorAuthorized(req, reply, true);
+    if (!scope) return;
     if (!Value.Check(WorkBeginInput, req.body)) return reply.code(422).send({ error: 'invalid_work_begin' });
     try {
-      await store.checkConnector(connectorScope);
+      await store.checkConnector(scope);
       const { rows: [work] } = await options.pool.query<WorkRow>(`
         SELECT work_id, kind, action_id, attempt_id, status, payload, receipt, case_id::text AS case_id
         FROM hosted_connector_work WHERE lab_id=$1 AND work_id=$2`, [labId, req.params.id]);
@@ -1142,13 +1202,14 @@ export async function createHostedApp(options: HostedAppOptions) {
 
   app.put<{ Params: { id: string } }>('/api/v1/lab/work/:id/receipt', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    if (!connectorAuthorized(req, reply)) return;
+    const scope = connectorAuthorized(req, reply, true);
+    if (!scope) return;
     const body = req.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return reply.code(422).send({ error: 'invalid_work_receipt' });
     }
     try {
-      await store.checkConnector(connectorScope);
+      await store.checkConnector(scope);
       const receipt = body as Record<string, unknown>;
       const { rows: [work] } = await options.pool.query<WorkRow>(`
         SELECT work_id, kind, action_id, attempt_id, status, payload, receipt, case_id::text AS case_id
@@ -1913,9 +1974,9 @@ export async function createHostedApp(options: HostedAppOptions) {
   // invoice-dispute observations only. It is not a connector upload path and
   // not the public test interface: the explicit synthetic lab scope is seeded
   // server-side and this route never mints connector scopes from operator
-  // input, connector uploads stay invoice-only, and a viewer session is
-  // refused. Identical replay is idempotent; a differing record with the same
-  // native id stays a 409 source_record_conflict.
+  // input, native records enter only through the scoped connector observation
+  // route, and a viewer session is refused. Identical replay is idempotent; a
+  // differing record with the same native id stays a 409 source_record_conflict.
   app.post('/api/v1/controlled/observations', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
     const actor = await requireActor(req, reply);

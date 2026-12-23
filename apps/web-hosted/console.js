@@ -144,14 +144,33 @@ function formatTime(iso) {
 function formatAmount(record) {
   const facts = record && typeof record === 'object' ? record.facts : null;
   if (!facts || typeof facts !== 'object') return '';
-  const minor = facts.amount_minor;
-  if (typeof minor !== 'number') return '';
+  const raw = facts.amount_minor;
+  const minor = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : null;
+  if (minor === null || !Number.isSafeInteger(minor) || minor < 0) return '';
   const currency = typeof facts.currency === 'string' ? facts.currency : 'USD';
   try {
     return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(minor / 100);
   } catch {
     return `${(minor / 100).toFixed(2)} ${currency}`;
   }
+}
+
+function observationSummary(obs) {
+  const record = obs.record && typeof obs.record === 'object' ? obs.record : {};
+  const parts = [obs.org_id, obs.source];
+  if (record.record_kind === 'native_observation') {
+    parts.push(record.operation || 'native observation');
+    parts.push(record.actor ? `actor ${record.actor}` : `actor unknown (${record.actor_kind || 'unknown'})`);
+    if (record.delegated_by) parts.push(`delegated by ${record.delegated_by}`);
+    const sourceRef = record.facts && record.facts.source_ref;
+    if (typeof sourceRef === 'string' && sourceRef) parts.push(sourceRef);
+  } else {
+    parts.push(obs.native_id);
+  }
+  const amount = formatAmount(record);
+  if (amount) parts.push(amount);
+  parts.push(`received ${formatTime(obs.received_at)}`);
+  return parts.join(' · ');
 }
 
 function roleLabel(role) {
@@ -502,10 +521,6 @@ function shiftContent(data, pauses) {
 
   const unclaimedBody = unclaimed.length
     ? unclaimed.map((obs) => {
-      const amount = formatAmount(obs.record);
-      const subParts = [obs.org_id, obs.native_id];
-      if (amount) subParts.push(amount);
-      subParts.push(`received ${formatTime(obs.received_at)}`);
       const actions = [];
       if (state.me.can_write) {
         actions.push(el('button', {
@@ -517,7 +532,7 @@ function shiftContent(data, pauses) {
       }
       return row([
         el('p', { class: 'row-title', text: obs.native_invoice_id }),
-        el('p', { class: 'row-sub', text: subParts.join(' · ') }),
+        el('p', { class: 'row-sub', text: observationSummary(obs) }),
       ], actions);
     })
     : el('p', { class: 'empty', text: 'No unclaimed evidence.' });
@@ -1022,7 +1037,7 @@ function renderCase(data, ctx) {
   const inquiries = ctx.inquiries;
 
   const summary = el('dl', { class: 'kv' },
-    el('dt', { text: 'Invoice' }), el('dd', { text: item.scope.native_invoice_id }),
+    el('dt', { text: 'Subject' }), el('dd', { text: item.scope.native_invoice_id }),
     el('dt', { text: 'Organization' }), el('dd', { text: item.scope.org_id }),
     el('dt', { text: 'Source' }), el('dd', { text: item.scope.source }),
     el('dt', { text: 'Status' }), el('dd', {}, el('span', { class: `pill ${item.status}`, text: item.status === 'open' ? 'Open' : 'Resolved' })),

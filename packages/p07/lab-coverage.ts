@@ -278,7 +278,47 @@ export const LAB_DETECTORS: readonly LabDetector[] = [
 // source whose normal persisted lab observations carry those fields; not
 // observable entries state a structural blind spot of the deployed lab
 // telemetry. Neither fills a tactic cell and neither invents victim telemetry.
-export const LAB_TELEMETRY: readonly LabTelemetryEntry[] = [];
+//
+// Telemetry-only rows below are backed by recorded native lab operations:
+// identity current-rights snapshots (no prior state or role delta is invented),
+// ERP business-record revisions and settlement ledger statuses, and agent work
+// receipts naming the machine actor and observed outcome. They stay telemetry
+// only until a reviewed detector matches persisted ingress evidence.
+export const LAB_TELEMETRY: readonly LabTelemetryEntry[] = [
+  {
+    framework: 'attack-enterprise', tactic_id: 'TA0003',
+    sources: [{
+      source: 'identity',
+      fields: ['operation', 'result', 'site_id', 'account_ref', 'role_names', 'active',
+        'organization_scope', 'prior_state', 'session_state', 'source_ref'],
+    }],
+  },
+  {
+    framework: 'attack-enterprise', tactic_id: 'TA0040',
+    sources: [
+      {
+        source: 'erp',
+        fields: ['operation', 'result', 'site_id', 'invoice_ref', 'invoice_revision',
+          'workflow_state', 'on_hold', 'docstatus', 'status', 'amount_minor', 'currency',
+          'is_paid', 'source_ref'],
+      },
+      {
+        source: 'settlement',
+        fields: ['operation', 'result', 'site_id', 'payment_ref', 'invoice_ref', 'payment_status',
+          'settlement_status', 'workflow_status', 'erp_mirror_status', 'amount_minor', 'currency',
+          'source_ref'],
+      },
+    ],
+  },
+  {
+    framework: 'atlas', tactic_id: 'AML.TA0005',
+    sources: [{
+      source: 'ai-agent',
+      fields: ['operation', 'result', 'site_id', 'tool_name', 'work_item_ref', 'actor_ref',
+        'observed_outcome', 'source_ref'],
+    }],
+  },
+];
 
 export const LAB_NOT_OBSERVABLE: readonly LabNotObservableEntry[] = [
   {

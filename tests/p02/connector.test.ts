@@ -153,7 +153,7 @@ test('checkpoint accepts the JSON wire value for negative zero, but not a change
       async acceptObservation(bound, body) {
         assert.equal(body.record.facts.amount_minor, 0);
         const ack = await store.acceptObservation(bound, body);
-        if (!alterAck) return ack;
+        if (!alterAck || 'record_kind' in ack.observation) return ack;
         return { ...ack, observation: { ...ack.observation,
           facts: { ...ack.observation.facts, amount_minor: 1 } } };
       },

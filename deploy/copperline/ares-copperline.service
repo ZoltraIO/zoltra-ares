@@ -1,0 +1,16 @@
+[Unit]
+Description=ARES Copperline persistent lab (pinned Compose project)
+Documentation=file:///opt/ares/copperline/README.md
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/ares/copperline
+ExecStart=/usr/bin/docker compose up -d --remove-orphans
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

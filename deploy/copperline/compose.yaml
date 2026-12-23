@@ -1,0 +1,912 @@
+name: ares-copperline
+
+# One pinned Compose project for the Copperline persistent lab.
+# Every state volume is external: Compose must attach existing state and must
+# never create, rebuild or delete it. Private values (volume names, host bind
+# paths, the Formance DB password) come from the untracked project .env; each
+# service reads its exact container environment from an untracked raw env file
+# under ./private/env/. No secret, host-local path or public service port lives
+# in this file. Published ports bind 127.0.0.1 only.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ---------------------------------------------------------------- P03 ERPNext
+  ares-p03-three-db:
+    image: mariadb@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
+    pull_policy: never
+    container_name: ares-p03-three-db
+    restart: unless-stopped
+    env_file:
+      - path: ./private/env/ares-p03-three-db.env
+        format: raw
+    networks:
+      ares-p03-three-net:
+        ipv4_address: 172.18.0.2
+    volumes:
+      - type: volume
+        source: p03_three_db_data
+        target: /var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MARIADB_ROOT_PASSWORD\" mariadb-admin -h 127.0.0.1 --protocol=TCP -uroot ping --silent"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 1024m
+    cpus: 0.5
+    pids_limit: 256
+    cpu_shares: 1024
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p03-three-redis-cache:
+    image: redis@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
+    pull_policy: never
+    container_name: ares-p03-three-redis-cache
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    env_file:
+      - path: ./private/env/ares-p03-three-redis-cache.env
+        format: raw
+    networks:
+      ares-p03-three-net:
+        ipv4_address: 172.18.0.3
+    volumes:
+      - type: volume
+        source: p03_redis_cache_data
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.08
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p03-three-redis-queue:
+    image: redis@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
+    pull_policy: never
+    container_name: ares-p03-three-redis-queue
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    env_file:
+      - path: ./private/env/ares-p03-three-redis-queue.env
+        format: raw
+    networks:
+      ares-p03-three-net:
+        ipv4_address: 172.18.0.4
+    volumes:
+      - type: volume
+        source: p03_redis_queue_data
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.08
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p03-three-redis-socketio:
+    image: redis@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
+    pull_policy: never
+    container_name: ares-p03-three-redis-socketio
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    env_file:
+      - path: ./private/env/ares-p03-three-redis-socketio.env
+        format: raw
+    networks:
+      ares-p03-three-net:
+        ipv4_address: 172.18.0.5
+    volumes:
+      - type: volume
+        source: p03_redis_socketio_data
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.08
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p03-three-app:
+    image: ares-p03-erpnext-pinned@sha256:87a46d383a4b21f6509f636c9fb11a2d9c5a5486460d762d64602a0efa15b537
+    pull_policy: never
+    container_name: ares-p03-three-app
+    restart: unless-stopped
+    user: frappe
+    working_dir: /home/frappe/frappe-bench
+    entrypoint: ["/usr/local/bin/entrypoint.sh"]
+    command: ["/usr/local/bin/copperline-bench-start.sh"]
+    env_file:
+      - path: ./private/env/ares-p03-three-app.env
+        format: raw
+    depends_on:
+      ares-p03-three-db:
+        condition: service_healthy
+      ares-p03-three-redis-cache:
+        condition: service_healthy
+      ares-p03-three-redis-queue:
+        condition: service_healthy
+      ares-p03-three-redis-socketio:
+        condition: service_healthy
+    networks:
+      ares-p03-three-net:
+        ipv4_address: 172.18.0.6
+    ports:
+      - "127.0.0.1:18080:8000"
+    volumes:
+      - type: volume
+        source: p03_sites
+        target: /home/frappe/frappe-bench/sites
+      - type: volume
+        source: p03_logs
+        target: /home/frappe/frappe-bench/logs
+      - type: volume
+        source: p03_bench_state
+        target: /home/frappe/frappe-bench/p03
+      - type: bind
+        source: ${ARES_COPPERLINE_HOME:?operator project directory required}/bin/bench-start.sh
+        target: /usr/local/bin/copperline-bench-start.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -H 'Host: copperline-operator' http://127.0.0.1:8000/api/method/ping | grep -q pong"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    mem_limit: 2048m
+    cpus: 1.1
+    pids_limit: 512
+    cpu_shares: 1024
+    shm_size: 64m
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- P03 Zammad
+  ares-p03-zammad-pg:
+    image: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    pull_policy: never
+    container_name: ares-p03-zammad-pg
+    restart: unless-stopped
+    stop_signal: SIGINT
+    env_file:
+      - path: ./private/env/ares-p03-zammad-pg.env
+        format: raw
+    networks:
+      ares-p03-zammad-net:
+        ipv4_address: 172.19.0.2
+        aliases:
+          - zammad-postgresql
+    volumes:
+      - type: volume
+        source: p03_zammad_pgdata
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 2048m
+    cpus: 0.4
+    pids_limit: 256
+    cpu_shares: 768
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p03-zammad-redis:
+    image: redis@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    pull_policy: never
+    container_name: ares-p03-zammad-redis
+    restart: unless-stopped
+    env_file:
+      - path: ./private/env/ares-p03-zammad-redis.env
+        format: raw
+    networks:
+      ares-p03-zammad-net:
+        ipv4_address: 172.19.0.3
+        aliases:
+          - zammad-redis
+    volumes:
+      - type: volume
+        source: p03_zammad_redis_data
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 0.15
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p03-zammad-memcached:
+    image: memcached@sha256:6cddaa7796e9322de7ca2778b48ed7878c51b6514acaa68773f3282a75c76f32
+    pull_policy: never
+    container_name: ares-p03-zammad-memcached
+    restart: unless-stopped
+    env_file:
+      - path: ./private/env/ares-p03-zammad-memcached.env
+        format: raw
+    networks:
+      ares-p03-zammad-net:
+        ipv4_address: 172.19.0.4
+        aliases:
+          - zammad-memcached
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'version\\r\\n' | nc -w 2 127.0.0.1 11211 | grep -q '^VERSION'"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 0.2
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p03-zammad-init:
+    image: zammad/zammad@sha256:1656d0b28cdccdd46f501151a4c817f3ed9e2af085d2ecda2ca240797581fc68
+    pull_policy: never
+    container_name: ares-p03-zammad-init
+    profiles: ["init"]
+    restart: "no"
+    user: "1000:1000"
+    working_dir: /opt/zammad
+    command: ["zammad-init"]
+    env_file:
+      - path: ./private/env/ares-p03-zammad-init.env
+        format: raw
+    depends_on:
+      ares-p03-zammad-pg:
+        condition: service_healthy
+      ares-p03-zammad-redis:
+        condition: service_healthy
+      ares-p03-zammad-memcached:
+        condition: service_healthy
+    networks:
+      ares-p03-zammad-net: {}
+    mem_limit: 512m
+    cpus: 0.1
+    pids_limit: 64
+    cpu_shares: 256
+    logging: *default-logging
+
+  ares-p03-zammad-railsserver:
+    image: zammad/zammad@sha256:1656d0b28cdccdd46f501151a4c817f3ed9e2af085d2ecda2ca240797581fc68
+    pull_policy: never
+    container_name: ares-p03-zammad-railsserver
+    restart: unless-stopped
+    user: "1000:1000"
+    working_dir: /opt/zammad
+    command: ["zammad-railsserver"]
+    env_file:
+      - path: ./private/env/ares-p03-zammad-railsserver.env
+        format: raw
+    depends_on:
+      ares-p03-zammad-pg:
+        condition: service_healthy
+      ares-p03-zammad-redis:
+        condition: service_healthy
+      ares-p03-zammad-memcached:
+        condition: service_healthy
+    networks:
+      ares-p03-zammad-net:
+        ipv4_address: 172.19.0.5
+    ports:
+      - "127.0.0.1:18090:3000"
+    volumes:
+      - type: volume
+        source: p03_zammad_storage
+        target: /opt/zammad/storage
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:3000/"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 90s
+    mem_limit: 6144m
+    cpus: 1.15
+    pids_limit: 512
+    cpu_shares: 768
+    shm_size: 64m
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- P09 ERPNext
+  ares-p09-erp-db:
+    image: mariadb@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
+    pull_policy: never
+    container_name: ares-p09-erp-db
+    restart: unless-stopped
+    env_file:
+      - path: ./private/env/ares-p09-erp-db.env
+        format: raw
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.4
+    volumes:
+      - type: volume
+        source: p09_erp_db_data
+        target: /var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MARIADB_ROOT_PASSWORD\" mariadb-admin -h 127.0.0.1 --protocol=TCP -uroot ping --silent"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 1024m
+    cpus: 0.5
+    pids_limit: 256
+    cpu_shares: 1024
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p09-erp-redis-cache:
+    image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    pull_policy: never
+    container_name: ares-p09-erp-redis-cache
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    env_file:
+      - path: ./private/env/ares-p09-erp-redis-cache.env
+        format: raw
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.6
+    volumes:
+      - type: volume
+        source: p09_redis_cache_data
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.08
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p09-erp-redis-queue:
+    image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    pull_policy: never
+    container_name: ares-p09-erp-redis-queue
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    env_file:
+      - path: ./private/env/ares-p09-erp-redis-queue.env
+        format: raw
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.7
+    volumes:
+      - type: volume
+        source: p09_redis_queue_data
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.08
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p09-erp-redis-socketio:
+    image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    pull_policy: never
+    container_name: ares-p09-erp-redis-socketio
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    env_file:
+      - path: ./private/env/ares-p09-erp-redis-socketio.env
+        format: raw
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.8
+    volumes:
+      - type: volume
+        source: p09_redis_socketio_data
+        target: /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.08
+    pids_limit: 64
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p09-erp-app:
+    image: ares-p09-erpnext-pinned@sha256:aa2751a8d4b2ba944d2f73de042ffd92505a09de7ef108151979b73cf0c95364
+    pull_policy: never
+    container_name: ares-p09-erp-app
+    restart: unless-stopped
+    user: frappe
+    working_dir: /home/frappe/frappe-bench
+    entrypoint: ["/usr/local/bin/entrypoint.sh"]
+    command: ["/usr/local/bin/copperline-bench-start.sh"]
+    env_file:
+      - path: ./private/env/ares-p09-erp-app.env
+        format: raw
+    depends_on:
+      ares-p09-erp-db:
+        condition: service_healthy
+      ares-p09-erp-redis-cache:
+        condition: service_healthy
+      ares-p09-erp-redis-queue:
+        condition: service_healthy
+      ares-p09-erp-redis-socketio:
+        condition: service_healthy
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.12
+    ports:
+      - "127.0.0.1:18180:8000"
+    volumes:
+      - type: volume
+        source: p09_sites
+        target: /home/frappe/frappe-bench/sites
+      - type: volume
+        source: p09_logs
+        target: /home/frappe/frappe-bench/logs
+      - type: volume
+        source: p09_bench_state
+        target: /home/frappe/frappe-bench/p09
+      - type: bind
+        source: ${ARES_COPPERLINE_HOME:?operator project directory required}/bin/bench-start.sh
+        target: /usr/local/bin/copperline-bench-start.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -H 'Host: copperline-operator' http://127.0.0.1:8000/api/method/ping | grep -q pong"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    mem_limit: 2048m
+    cpus: 1.1
+    pids_limit: 512
+    cpu_shares: 1024
+    shm_size: 64m
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- P09 payments
+  ares-p09-kb-db:
+    image: killbill/mariadb@sha256:ae4b7531c932b24e19bf48481865cae8af02a6cfce285bf3d10bffe8ea887d08
+    pull_policy: never
+    container_name: ares-p09-kb-db
+    restart: unless-stopped
+    command: ["mariadbd", "--secure-file-priv=/tmp"]
+    env_file:
+      - path: ./private/env/ares-p09-kb-db.env
+        format: raw
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.2
+    volumes:
+      - type: volume
+        source: p09_kb_db_data
+        target: /var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MARIADB_ROOT_PASSWORD\" mariadb-admin -h 127.0.0.1 --protocol=TCP -uroot ping --silent"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 768m
+    cpus: 0.35
+    pids_limit: 256
+    cpu_shares: 768
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p09-kb-app:
+    image: ares-p09-killbill-pinned@sha256:c6ffc791200247ed06d08cdf7d338e1ca3f86348e7a448bf9c1a998e77fdbecf
+    pull_policy: never
+    container_name: ares-p09-kb-app
+    restart: unless-stopped
+    user: tomcat
+    working_dir: /var/lib/tomcat
+    env_file:
+      - path: ./private/env/ares-p09-kb-app.env
+        format: raw
+    depends_on:
+      ares-p09-kb-db:
+        condition: service_healthy
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.9
+    ports:
+      - "127.0.0.1:18181:8080"
+    volumes:
+      - type: volume
+        source: p09_kb_bundles
+        target: /var/lib/killbill/bundles
+      - type: volume
+        source: p09_kb_config
+        target: /var/lib/killbill/config
+      - type: volume
+        source: p09_kb_tomcat_conf
+        target: /var/lib/tomcat/conf
+    healthcheck:
+      test: ["CMD-SHELL", "body=$$(curl -fsS http://127.0.0.1:8080/1.0/healthcheck) || exit 1; echo \"$$body\" | grep -q '\"healthy\":true' && ! echo \"$$body\" | grep -q '\"healthy\":false'"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 90s
+    mem_limit: 1536m
+    cpus: 0.75
+    pids_limit: 256
+    cpu_shares: 768
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p09-formance-db:
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    pull_policy: never
+    container_name: ares-p09-formance-db
+    restart: unless-stopped
+    stop_signal: SIGINT
+    env_file:
+      - path: ./private/env/ares-p09-formance-db.env
+        format: raw
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.3
+    volumes:
+      - type: volume
+        source: p09_formance_db_data
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 768m
+    cpus: 0.3
+    pids_limit: 256
+    cpu_shares: 768
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p09-formance-ledger:
+    image: ghcr.io/formancehq/ledger@sha256:4d72bd5cbf0a83a0cce9b37ea96a376ba33197517e40b97d16c43c36753727df
+    pull_policy: never
+    container_name: ares-p09-formance-ledger
+    restart: unless-stopped
+    entrypoint: ["/usr/bin/ledger"]
+    command:
+      - serve
+      - --postgres-uri
+      - postgresql://ledger:${P09_FORMANCE_DB_PASSWORD:?private Formance database password required}@ares-p09-formance-db:5432/ledger?sslmode=disable
+      - --auto-upgrade
+      - --experimental-features
+    env_file:
+      - path: ./private/env/ares-p09-formance-ledger.env
+        format: raw
+    depends_on:
+      ares-p09-formance-db:
+        condition: service_healthy
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.10
+    ports:
+      - "127.0.0.1:18183:3068"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3068/_healthcheck | grep -q OK"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 768m
+    cpus: 0.4
+    pids_limit: 128
+    cpu_shares: 768
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p09-formance-gateway:
+    image: ghcr.io/formancehq/gateway@sha256:239926753312410ee9a602aa0bffe1e5c89cd340540a98a6df58694f3d6e4165
+    pull_policy: never
+    container_name: ares-p09-formance-gateway
+    restart: unless-stopped
+    entrypoint: ["/usr/bin/caddy"]
+    command: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    env_file:
+      - path: ./private/env/ares-p09-formance-gateway.env
+        format: raw
+    depends_on:
+      ares-p09-formance-ledger:
+        condition: service_healthy
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.11
+    ports:
+      - "127.0.0.1:18182:80"
+    volumes:
+      - type: bind
+        source: ${ARES_COPPERLINE_HOME:?operator project directory required}/config/formance/Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1/api/ledger/_healthcheck | grep -q OK"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 256m
+    cpus: 0.2
+    pids_limit: 128
+    cpu_shares: 512
+    logging: *default-logging
+
+  ares-p09-bridge-db:
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    pull_policy: never
+    container_name: ares-p09-bridge-db
+    restart: unless-stopped
+    stop_signal: SIGINT
+    env_file:
+      - path: ./private/env/ares-p09-bridge-db.env
+        format: raw
+    networks:
+      ares-p09-net:
+        ipv4_address: 172.20.0.5
+    ports:
+      - "127.0.0.1:18184:5432"
+    volumes:
+      - type: volume
+        source: p09_bridge_db_data
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 384m
+    cpus: 0.25
+    pids_limit: 256
+    cpu_shares: 512
+    shm_size: 64m
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- P09 internal mail
+  ares-p09-mail-stalwart:
+    image: stalwartlabs/stalwart@sha256:da0483a0799aee8ceba5233e85c89ca7aff26ad07c4b14aeab4c56a2e37d402a
+    pull_policy: never
+    container_name: ares-p09-mail-stalwart
+    restart: unless-stopped
+    user: stalwart
+    working_dir: /var/lib/stalwart
+    entrypoint: ["/usr/local/bin/stalwart"]
+    command: ["--config", "/etc/stalwart/config.json"]
+    env_file:
+      - path: ./private/env/ares-p09-mail-stalwart.env
+        format: raw
+    networks:
+      ares-p09-mail-net:
+        ipv4_address: 172.21.0.3
+        aliases:
+          - stalwart
+          - mail.ares.test
+    volumes:
+      - type: volume
+        source: p09_stalwart_etc
+        target: /etc/stalwart
+      - type: bind
+        source: ${ARES_COPPERLINE_HOME:?operator project directory required}/config/stalwart-config.json
+        target: /etc/stalwart/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: p09_mail_data
+        target: /var/lib/stalwart
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fkS https://127.0.0.1:8443/healthz/live | grep -q OK"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 1024m
+    cpus: 0.7
+    pids_limit: 128
+    cpu_shares: 512
+    shm_size: 64m
+    logging: *default-logging
+
+  ares-p09-mail-mailpit:
+    image: axllent/mailpit@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    pull_policy: never
+    container_name: ares-p09-mail-mailpit
+    restart: unless-stopped
+    # Ephemeral internal SMTP sink for the lab: no volume, bounded message
+    # count and max age from its env file, never an archive.
+    env_file:
+      - path: ./private/env/ares-p09-mail-mailpit.env
+        format: raw
+    networks:
+      ares-p09-mail-net:
+        ipv4_address: 172.21.0.2
+        aliases:
+          - mailpit
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 0.3
+    pids_limit: 64
+    cpu_shares: 256
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- P04 PostgreSQL
+  ares-p04-pg:
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    pull_policy: never
+    container_name: ares-p04-pg
+    restart: unless-stopped
+    stop_signal: SIGINT
+    command: ["postgres", "-c", "listen_addresses=", "-c", "unix_socket_directories=/var/run/postgresql"]
+    env_file:
+      - path: ./private/env/ares-p04-pg.env
+        format: raw
+    network_mode: none
+    volumes:
+      - type: volume
+        source: p04_pgdata
+        target: /var/lib/postgresql/data
+      - type: bind
+        source: ${P04_SOCKET_DIR:?operator P04 socket directory required}
+        target: /var/run/postgresql
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h /var/run/postgresql -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    cpus: 0.25
+    pids_limit: 128
+    cpu_shares: 128
+    shm_size: 64m
+    logging: *default-logging
+
+# All persistent volumes are external, named and never rebuilt by Compose.
+volumes:
+  p03_three_db_data:
+    external: true
+    name: ${VOL_P03_THREE_DB:?preserved P03 MariaDB volume required}
+  p03_sites:
+    external: true
+    name: ${VOL_P03_SITES:?preserved P03 sites volume required}
+  p03_logs:
+    external: true
+    name: ${VOL_P03_LOGS:?preserved P03 logs volume required}
+  p03_bench_state:
+    external: true
+    name: ${VOL_P03_BENCH_STATE:?preserved P03 bench state volume required}
+  p03_redis_cache_data:
+    external: true
+    name: ${VOL_P03_REDIS_CACHE:?preserved P03 redis cache volume required}
+  p03_redis_queue_data:
+    external: true
+    name: ${VOL_P03_REDIS_QUEUE:?preserved P03 redis queue volume required}
+  p03_redis_socketio_data:
+    external: true
+    name: ${VOL_P03_REDIS_SOCKETIO:?preserved P03 redis socketio volume required}
+  p03_zammad_pgdata:
+    external: true
+    name: ${VOL_ZAMMAD_PGDATA:?preserved Zammad PostgreSQL volume required}
+  p03_zammad_redis_data:
+    external: true
+    name: ${VOL_ZAMMAD_REDIS:?Zammad redis volume required}
+  p03_zammad_storage:
+    external: true
+    name: ${VOL_ZAMMAD_STORAGE:?Zammad storage volume required}
+  p09_erp_db_data:
+    external: true
+    name: ${VOL_P09_ERP_DB:?preserved P09 MariaDB volume required}
+  p09_sites:
+    external: true
+    name: ${VOL_P09_SITES:?preserved P09 sites volume required}
+  p09_logs:
+    external: true
+    name: ${VOL_P09_LOGS:?preserved P09 logs volume required}
+  p09_bench_state:
+    external: true
+    name: ${VOL_P09_BENCH_STATE:?preserved P09 bench state volume required}
+  p09_redis_cache_data:
+    external: true
+    name: ${VOL_P09_REDIS_CACHE:?preserved P09 redis cache volume required}
+  p09_redis_queue_data:
+    external: true
+    name: ${VOL_P09_REDIS_QUEUE:?preserved P09 redis queue volume required}
+  p09_redis_socketio_data:
+    external: true
+    name: ${VOL_P09_REDIS_SOCKETIO:?preserved P09 redis socketio volume required}
+  p09_kb_db_data:
+    external: true
+    name: ${VOL_P09_KB_DB:?preserved Kill Bill MariaDB volume required}
+  p09_kb_bundles:
+    external: true
+    name: ${VOL_P09_KB_BUNDLES:?Kill Bill bundles volume required}
+  p09_kb_config:
+    external: true
+    name: ${VOL_P09_KB_CONFIG:?Kill Bill config volume required}
+  p09_kb_tomcat_conf:
+    external: true
+    name: ${VOL_P09_KB_TOMCAT_CONF:?Kill Bill Tomcat conf volume required}
+  p09_formance_db_data:
+    external: true
+    name: ${VOL_P09_FORMANCE_DB:?preserved Formance PostgreSQL volume required}
+  p09_bridge_db_data:
+    external: true
+    name: ${VOL_P09_BRIDGE_DB:?preserved P09 bridge PostgreSQL volume required}
+  p09_stalwart_etc:
+    external: true
+    name: ${VOL_P09_STALWART_ETC:?preserved Stalwart /etc volume required}
+  p09_mail_data:
+    external: true
+    name: ${VOL_P09_MAIL_DATA:?preserved Stalwart data volume required}
+  p04_pgdata:
+    external: true
+    name: ${VOL_P04_PGDATA:?preserved P04 PostgreSQL volume required}
+
+# Existing lab networks are external so the pinned static addresses and aliases
+# stay identical across recreates and reboots.
+networks:
+  ares-p03-three-net:
+    external: true
+    name: ares-p03-three-net
+  ares-p03-zammad-net:
+    external: true
+    name: ares-p03-zammad-net
+  ares-p09-net:
+    external: true
+    name: ares-p09-net
+  ares-p09-mail-net:
+    external: true
+    name: ares-p09-mail-net

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Pool, PoolClient } from 'pg';
 import { Value } from '@sinclair/typebox/value';
-import { isInvoiceObservation, isUtc, SourceRecord, type ConnectorUpload, type ConnectorAck, type CaseRead, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
+import { isInvoiceObservation, isNativeObservation, isUtc, SourceRecord, type ConnectorUpload, type ConnectorAck, type CaseRead, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
   type ResolveCase } from '../contracts/v1.js';
 
 export class Rejection extends Error {
@@ -92,6 +92,12 @@ function validSource(input: unknown): asserts input is SourceRecord {
     if (keys.some((key) => ['operation', 'result', 'actor', 'actor_kind', 'record_kind'].includes(key))) {
       throw new Rejection(422, 'invalid_source_record');
     }
+    // Native observation facts are bounded, redacted observations only. Raw
+    // message/article bodies, cookies and credentials never belong in facts.
+    if (input.record_kind === 'native_observation' &&
+        keys.some((key) => /(body|cookie|password|secret|token|credential|authorization|api_?key|otp)/i.test(key))) {
+      throw new Rejection(422, 'invalid_source_record');
+    }
   }
 }
 
@@ -142,7 +148,8 @@ export class Store {
         throw new Rejection(409, 'connector_cursor_conflict');
 
       const { observation, duplicate } = await writeObservation(db, scope.labId, record);
-      if (!isInvoiceObservation(observation)) throw new Rejection(422, 'invalid_source_record');
+      if (!isInvoiceObservation(observation) && !isNativeObservation(observation))
+        throw new Rejection(422, 'invalid_source_record');
       if (cursor === previous) {
         if (!duplicate || observation.ref !== last.ref)
           throw new Rejection(409, 'connector_cursor_conflict');

@@ -15,7 +15,7 @@ import { HttpDefenderAdapter } from './defender-http.js';
 import { runWorkerTick } from './hosted-worker-core.js';
 import {
   applyHostedMigrations, createHostedApp, enqueueHostedDueRechecks, HOSTED_LAB,
-  HostedApprovals, hostedConnectorDelivery, workosLogoutTarget,
+  HOSTED_NATIVE_SCOPES, HostedApprovals, hostedConnectorDelivery, workosLogoutTarget,
 } from './hosted.js';
 import { BoundedActions } from '../../packages/p08/actions.js';
 import { ToolTurns } from '../../packages/p08/tool-turns.js';
@@ -68,6 +68,21 @@ async function runWeb(): Promise<void> {
   const publicOrigin = (process.env.ARES_PUBLIC_ORIGIN || 'https://ares.zoltra.io').replace(/\/$/, '');
   const redirectUri = process.env.ARES_REDIRECT_URI || `${publicOrigin}/auth/callback`;
   const connectorToken = (process.env.ARES_CONNECTOR_TOKEN || '').trim();
+  const nativeTokensRaw = (process.env.ARES_NATIVE_CONNECTOR_TOKENS || '').trim();
+  let nativeConnectors: Array<{ token: string; orgId: string; source: string }> | undefined;
+  if (nativeTokensRaw) {
+    try {
+      const parsed: unknown = JSON.parse(nativeTokensRaw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+      const entries = Object.entries(parsed as Record<string, unknown>);
+      if (!entries.length) throw new Error();
+      nativeConnectors = entries.map(([source, value]) => {
+        const known = HOSTED_NATIVE_SCOPES.find((scope) => scope.source === source);
+        if (!known || typeof value !== 'string' || !value.trim()) throw new Error();
+        return { token: value.trim(), orgId: known.org_id, source };
+      });
+    } catch { fail(processName, 'invalid_native_connector_tokens'); }
+  }
   const p03ConfigRaw = (process.env.ARES_P03_CONFIG || '').trim();
   let p03Config: unknown;
   if (p03ConfigRaw) {
@@ -88,6 +103,7 @@ async function runWeb(): Promise<void> {
     migrations: process.env.ARES_MIGRATE !== '0',
     ...(defenderOrigin && defenderToken ? { defender: { origin: defenderOrigin, token: defenderToken } } : {}),
     ...(connectorToken ? { connectorToken } : {}),
+    ...(nativeConnectors ? { nativeConnectors } : {}),
     ...(p03Config !== undefined ? { p03Config } : {}),
   });
 
@@ -109,7 +125,9 @@ async function runWeb(): Promise<void> {
   console.log(JSON.stringify({
     status: 'ready', process: processName, port, lab_id: labId,
     public_origin: publicOrigin, defender_configured: Boolean(defenderOrigin),
-    ingest_configured: Boolean(connectorToken), p03_configured: p03Config !== undefined,
+    ingest_configured: Boolean(connectorToken),
+    native_sources_configured: nativeConnectors?.map((entry) => entry.source) ?? [],
+    p03_configured: p03Config !== undefined,
     git_commit: process.env.RAILWAY_GIT_COMMIT_SHA ?? process.env.ARES_GIT_COMMIT ?? null,
   }));
 }

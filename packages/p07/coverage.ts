@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { Value } from '@sinclair/typebox/value';
 import {
-  CaseSnapshot, Id, Observation as ObservationSchema, isInvoiceObservation,
+  CaseSnapshot, Id, Observation as ObservationSchema, isInvoiceObservation, isNativeObservation,
   type CaseRead, type Observation, type SourceRecord,
 } from '../contracts/v1.js';
 import {
@@ -54,6 +54,10 @@ export function observedFieldsFor(observation: Observation): Map<string, string>
     fields.set('amount_minor', String(observation.facts.amount_minor));
     fields.set('currency', observation.facts.currency);
   } else {
+    if (isNativeObservation(observation)) {
+      if (observation.acting_as) fields.set('acting_as', observation.acting_as);
+      if (observation.delegated_by) fields.set('delegated_by', observation.delegated_by);
+    }
     for (const [key, value] of Object.entries(observation.facts)) fields.set(key, value);
   }
   return fields;

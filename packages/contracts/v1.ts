@@ -40,7 +40,25 @@ export const SimulatedEpisodeRecord = Type.Object({
   result: Type.String({ minLength: 1, maxLength: 80, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$' }),
   facts: Type.Record(Id, Type.String({ minLength: 1, maxLength: 400, pattern: '\\S' })),
 }, Closed);
-export const SourceRecord = Type.Union([InvoiceDisputeRecord, SimulatedEpisodeRecord]);
+const NativeFact = Type.String({ minLength: 1, maxLength: 400, pattern: '\\S' });
+// Narrow native lab observation form for actual recorded operations from
+// deployed lab systems. It carries a stable source reference (subject plus
+// native_id and a source_ref fact where the source supplies one), explicit
+// attribution (actor is null only with actor_kind unknown), optional delegation
+// (acting_as names the account or role exercised; delegated_by names the
+// accountable principal or machine identity), and bounded string facts only.
+// Collectors redact raw bodies, cookies and credentials before upload; the
+// store also rejects reserved and sensitive fact keys.
+export const NativeObservationRecord = Type.Object({
+  ...RecordBase,
+  record_kind: Type.Literal('native_observation'),
+  operation: Type.String({ minLength: 1, maxLength: 120, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$' }),
+  result: Type.String({ minLength: 1, maxLength: 80, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$' }),
+  acting_as: Type.Optional(Type.Union([Id, Type.Null()])),
+  delegated_by: Type.Optional(Type.Union([Id, Type.Null()])),
+  facts: Type.Record(Id, NativeFact),
+}, Closed);
+export const SourceRecord = Type.Union([InvoiceDisputeRecord, SimulatedEpisodeRecord, NativeObservationRecord]);
 const ObservationRef = { ref: Id, received_at: Time };
 export const InvoiceObservation = Type.Object({
   ...InvoiceDisputeRecord.properties, ...ObservationRef,
@@ -48,21 +66,30 @@ export const InvoiceObservation = Type.Object({
 const SimulatedEpisodeObservation = Type.Object({
   ...SimulatedEpisodeRecord.properties, ...ObservationRef,
 }, Closed);
-export const Observation = Type.Union([InvoiceObservation, SimulatedEpisodeObservation]);
+export const NativeObservation = Type.Object({
+  ...NativeObservationRecord.properties, ...ObservationRef,
+}, Closed);
+export const Observation = Type.Union([InvoiceObservation, SimulatedEpisodeObservation, NativeObservation]);
 export function isInvoiceDisputeRecord(record: SourceRecord): record is InvoiceDisputeRecord {
   return !('record_kind' in record);
 }
 export function isInvoiceObservation(observation: Observation): observation is Static<typeof InvoiceObservation> {
   return !('record_kind' in observation);
 }
+export function isNativeObservation(observation: Observation): observation is Static<typeof NativeObservation> {
+  return 'record_kind' in observation && observation.record_kind === 'native_observation';
+}
 // Local observation-only connector slice: one record per contiguous source sequence.
-// The connector path stays limited to invoice-dispute records; legacy/fixture
-// source records are readable only through the local Store fixture boundary.
+// Normal lab ingress accepts invoice-dispute and native observation records;
+// legacy/fixture simulated episode records stay readable only through the local
+// Store fixture boundary and never travel through the connector path.
+export const ConnectorRecord = Type.Union([InvoiceDisputeRecord, NativeObservationRecord]);
+export const ConnectorObservation = Type.Union([InvoiceObservation, NativeObservation]);
 export const ConnectorUpload = Type.Object({
-  v: Version, cursor: Type.Integer({ minimum: 1, maximum: 2147483647 }), record: InvoiceDisputeRecord,
+  v: Version, cursor: Type.Integer({ minimum: 1, maximum: 2147483647 }), record: ConnectorRecord,
 }, Closed);
 export const ConnectorAck = Type.Object({
-  v: Version, accepted_cursor: ConnectorUpload.properties.cursor, observation: InvoiceObservation,
+  v: Version, accepted_cursor: ConnectorUpload.properties.cursor, observation: ConnectorObservation,
   duplicate: Type.Boolean(),
 }, Closed);
 export const ConnectorPoll = Type.Object({ v: Version }, Closed);
@@ -191,6 +218,10 @@ export const TurnDocument = Type.Union([
 export type SourceRecord = Static<typeof SourceRecord>;
 export type InvoiceDisputeRecord = Static<typeof InvoiceDisputeRecord>;
 export type SimulatedEpisodeRecord = Static<typeof SimulatedEpisodeRecord>;
+export type NativeObservationRecord = Static<typeof NativeObservationRecord>;
+export type NativeObservation = Static<typeof NativeObservation>;
+export type ConnectorRecord = Static<typeof ConnectorRecord>;
+export type ConnectorObservation = Static<typeof ConnectorObservation>;
 export type InvoiceObservation = Static<typeof InvoiceObservation>;
 export type Observation = Static<typeof Observation>;
 export type EvidenceQuery = Static<typeof EvidenceQuery>;

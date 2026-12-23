@@ -56,6 +56,7 @@ export const HOSTED_NATIVE_SCOPES = [
   { org_id: 'org-a', source: 'ticketing' },
   { org_id: 'org-a', source: 'ai-agent' },
   { org_id: 'org-a', source: 'settlement' },
+  { org_id: 'org-a', source: 'mail' },
 ] as const;
 // Explicit server-owned synthetic lab scope. Controlled ingest never mints a
 // connector scope from operator input; these pairs are seeded with the lab.

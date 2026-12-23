@@ -7,7 +7,8 @@ import {
 } from '../../apps/api/hosted.js';
 import { disposableLab } from '../../apps/api/synthetic.js';
 import {
-  mapErpInvoices, mapOpenRigTransitions, mapSettlement, mapZammadIdentity, mapZammadTickets,
+  mapErpInvoices, mapMailEnvelopes, mapOpenRigTransitions, mapSettlement, mapZammadIdentity,
+  mapZammadTickets,
 } from '../../apps/connector/native-sensors.js';
 import { CoverageRead } from '../../packages/contracts/p07-coverage.js';
 import {
@@ -24,6 +25,7 @@ const TOKENS = {
   ticketing: 'native-ticketing-token-0123456789',
   'ai-agent': 'native-ai-agent-token-0123456789',
   settlement: 'native-settlement-token-0123456789',
+  mail: 'native-mail-token-0123456789',
 } as const;
 
 const OPERATOR_USER: VerifiedZoltraUser = {
@@ -95,7 +97,14 @@ function nativeFixtures(): Record<keyof typeof TOKENS, NativeObservationRecord> 
     { business_payment_ref: 'bpr-9c85e4fe-624d-45f2-99b9-363f6929f989', seq: 16, step: 'erp_journal_entry_posted',
       detail: JSON.stringify({ name: 'ACC-JV-2026-00001' }), recorded_at: '2026-12-23T00:49:37.000Z' },
   ]).find((record) => record.facts.step_ref === 'erp_sales_invoice_mirrored')!;
-  return { erp, identity, ticketing, 'ai-agent': agent, settlement };
+  const mail = mapMailEnvelopes('org-a', 'stalwart', 'mailbox-billing-operator-ares-test',
+    'billing.operator@ares.test', [{
+      id: 'maaaaad', threadId: 't-envelope-1',
+      from: [{ email: 'temp.staff@ares.test' }], to: [{ email: 'billing.operator@ares.test' }],
+      sentAt: '2026-12-23T08:10:00.000Z', receivedAt: '2026-12-23T08:10:01.000Z',
+      messageId: '<envelope-1@ares.test>',
+    }], ['billing.operator@ares.test', 'temp.staff@ares.test'], ['mailer-daemon@ares.test'])[0]!;
+  return { erp, identity, ticketing, 'ai-agent': agent, settlement, mail };
 }
 
 test('P11 hosted native ingress: scoped tokens upload native observations only and coverage shows verified telemetry without detections', async () => {
@@ -123,7 +132,7 @@ test('P11 hosted native ingress: scoped tokens upload native observations only a
         [[{ token: TOKENS.erp, orgId: 'org-a', source: 'erp' }, { token: TOKENS.erp, orgId: 'org-a', source: 'identity' }],
           'duplicate_connector_token'],
         [[{ token: TOKENS.erp, orgId: 'org-b', source: 'erp' }], 'invalid_native_connector'],
-        [[{ token: TOKENS.erp, orgId: 'org-a', source: 'mail' }], 'invalid_native_connector'],
+        [[{ token: TOKENS.erp, orgId: 'org-a', source: 'unknown' }], 'invalid_native_connector'],
         [[{ token: 'bad token', orgId: 'org-a', source: 'erp' }], 'invalid_native_connector'],
       ] as const) {
         await assert.rejects(createHostedApp({
@@ -202,7 +211,7 @@ test('P11 hosted native ingress: scoped tokens upload native observations only a
 
       // Each source uploads its redacted native record at cursor 1; replay is idempotent.
       const accepted = new Map<keyof typeof TOKENS, ConnectorAck>();
-      for (const source of ['erp', 'identity', 'ticketing', 'ai-agent', 'settlement'] as const) {
+      for (const source of ['erp', 'identity', 'ticketing', 'ai-agent', 'settlement', 'mail'] as const) {
         const upload = { v: '1.0', cursor: 1, record: fixtures[source] };
         const response = await bearer('/api/v1/lab/observations', TOKENS[source], upload);
         assert.equal(response.statusCode, 200, `${source}: ${response.body}`);
@@ -245,7 +254,7 @@ test('P11 hosted native ingress: scoped tokens upload native observations only a
           record: NativeObservationRecord }>;
       }>();
       const nativeUnclaimed = shift.unclaimed.filter((item) => item.record.record_kind === 'native_observation');
-      assert.equal(nativeUnclaimed.length, 5);
+      assert.equal(nativeUnclaimed.length, 6);
       const erpRow = nativeUnclaimed.find((item) => item.ref === erpAck.observation.ref)!;
       assert.equal(erpRow.org_id, 'org-a');
       assert.equal(erpRow.source, 'erp');
@@ -290,7 +299,7 @@ test('P11 hosted native ingress: scoped tokens upload native observations only a
       const after = afterResponse.json<CoverageRead>();
       assert.ok(Value.Check(CoverageRead, after), JSON.stringify(after));
       assert.deepEqual(after.observation_scope, {
-        normal_ingress_records: 7, fixture_records_excluded: 0,
+        normal_ingress_records: 8, fixture_records_excluded: 0,
         legacy_simulation_replay_records_excluded: 0,
       });
       const enterprise = after.views.find((view) => view.framework === 'attack-enterprise')!;

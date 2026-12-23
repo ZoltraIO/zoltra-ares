@@ -58,6 +58,14 @@ The test proves, with every process printing and logging the exact `git rev-pars
 
 The original `p02` quiescent proof and all of its failure cases are unchanged; `npm run test:p02:backup` runs both profiles.
 
+## Alternate defender contract check
+
+`npm run test:p12:alternate-defender` runs `tests/p12/alternate-defender.test.ts`. It starts the standalone plain-Node process in [examples/alternate-defender/server.mjs](../examples/alternate-defender/README.md) as a separate child process with no ARES or Zoltra imports, then drives it through the real hosted app, `HttpDefenderAdapter`, `DefenderTurns`, `DefenderBatches` and `runWorkerTick` on an isolated synthetic lab (scratch socket-only PostgreSQL, fixture identity provider, loopback HTTP).
+
+The check proves the contract exchange on a real synthetic turn: `PUT` returns `202 accepted` and the stored document is `accepted`; a direct HTTP poll before the processing delay returns `accepted` and a poll after the delay returns a completed closed-world `Finding` citing the packet observation and matching its subject; the next worker tick stores `result.state: "applied"` once, advances the source cursor and exposes the attributed result on Shift and the case observe-turn view. It also completes a read-only message turn with a closed-world `Message` and persists the reply with `can_approve: false`, and disconnects an accepted turn through `DELETE` into a `cancelled` document. Set `ARES_ALT_DEFENDER_RECEIPT` to a file path to write a JSON receipt.
+
+The human manual path (working with no defender) is reused from the accepted clean self-host walkthrough (`npm run walkthrough`, receipt `receipts/fresh-clone-p12.json` in the hosted P11 evidence bundle) and the hosted manual-mode status evidence; it is not rerun here. This check does not contact the hosted deployment, production providers, real credentials, email or external network, and it does not prove model-driven investigation, action or tool turns, HTTPS termination, durability across a defender process restart or final V1 acceptance.
+
 ## Missing gates and limits
 
 - **Gate G:** NOT RUN in this local harness. The scoped real-client hosted Gate G smoke ran separately on 2026-12-22 through the lab-only key service and its non-secret receipts are in the hosted P11 evidence bundle; this local harness still makes no hosted or provider call.

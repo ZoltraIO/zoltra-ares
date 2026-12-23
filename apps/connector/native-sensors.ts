@@ -5,7 +5,9 @@
 // record carries a stable source reference, explicit attribution (actor null
 // only with actor_kind unknown) and bounded string facts. Ordering is append
 // only so the per-source connector cursor stays durable across runs.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { open, readFile, rename, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import {
   NativeObservationRecord as NativeObservationSchema, isUtc,
@@ -15,7 +17,12 @@ import { naiveLocalToUtc } from '../../packages/p03/time.js';
 import { readCheckpoint } from './local.js';
 
 export type NativeUploadClient = { upload(input: ConnectorUpload): Promise<ConnectorAck> };
-export type NativeStream = { orgId: string; source: string; records: NativeObservationRecord[] };
+export type NativeStream = {
+  orgId: string; source: string; records: NativeObservationRecord[];
+  // Source limitations acknowledged per run: current snapshot only, excluded
+  // private content, or native history the deployed API does not expose.
+  acknowledged?: string[];
+};
 
 function digest(parts: readonly (string | number)[]): string {
   return createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 10);
@@ -78,7 +85,7 @@ function erpUtc(modified: string, timeZone: string): string {
 }
 
 // Bounded identifier: only [A-Za-z0-9_-], starts alphanumeric, at most 80 chars.
-function makeId(prefix: string, raw: string): string {
+export function makeId(prefix: string, raw: string): string {
   const cleaned = raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
   const combined = `${prefix}${cleaned}`.slice(0, 80).replace(/[-_]+$/g, '');
   if (!combined) throw new Error('native_source_invalid_id');
@@ -665,6 +672,113 @@ export function mapSettlement(
     ? left.native_id.localeCompare(right.native_id) : left.occurred_at.localeCompare(right.occurred_at));
 }
 
+export type MailAddressRaw = { name?: unknown; email?: unknown };
+export type MailEnvelopeRaw = {
+  id: string;
+  threadId?: string | null;
+  from?: readonly MailAddressRaw[] | null;
+  to?: readonly MailAddressRaw[] | null;
+  cc?: readonly MailAddressRaw[] | null;
+  bcc?: readonly MailAddressRaw[] | null;
+  sentAt?: string | null;
+  receivedAt?: string | null;
+  messageId?: string | readonly string[] | null;
+};
+
+const MAIL_ADDRESS = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+
+function mailAddresses(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const addresses: string[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = (item as Record<string, unknown>).email;
+    if (typeof raw !== 'string') continue;
+    const email = raw.trim().toLowerCase();
+    if (email.length <= 254 && MAIL_ADDRESS.test(email)) addresses.push(email);
+  }
+  return addresses;
+}
+
+// Envelope-only mail observations. Only routing metadata (addresses, thread,
+// timestamps, Message-ID) is read; subject, preview, snippet and message body
+// are never referenced. Messages that do not involve an org address are
+// excluded, and the sender keeps attribution only when the configured address
+// lists classify it as org staff or service.
+export function mapMailEnvelopes(
+  orgId: string, siteId: string, mailboxRef: string, mailboxAddress: string,
+  envelopes: readonly MailEnvelopeRaw[],
+  orgAddresses: readonly string[],
+  serviceAddresses: readonly string[] = [],
+): NativeObservationRecord[] {
+  const mailbox = mailboxAddress.trim().toLowerCase();
+  const orgSet = new Set(orgAddresses.map((address) => address.trim().toLowerCase()));
+  const serviceSet = new Set(serviceAddresses.map((address) => address.trim().toLowerCase()));
+  const unique = new Map<string, MailEnvelopeRaw>();
+  for (const envelope of envelopes) {
+    if (!envelope || typeof envelope !== 'object') continue;
+    if (typeof envelope.id !== 'string' || !envelope.id.trim()) continue;
+    unique.set(envelope.id.trim(), envelope);
+  }
+  const records: NativeObservationRecord[] = [];
+  for (const envelope of unique.values()) {
+    const emailId = envelope.id.trim();
+    const from = mailAddresses(envelope.from);
+    const to = mailAddresses(envelope.to);
+    const cc = mailAddresses(envelope.cc);
+    const bcc = mailAddresses(envelope.bcc);
+    const involved = [from[0], ...to, ...cc, ...bcc].some((address) => address && orgSet.has(address));
+    if (!involved) continue;
+    const sender = from[0];
+    const occurredAt = utcFrom(envelope.receivedAt ?? envelope.sentAt);
+    const threadId = optionalText(envelope.threadId) ?? emailId;
+    const threadRef = makeId('mail-thread-', threadId);
+    const senderRef = sender ? makeId('mail-addr-', sender) : undefined;
+    const recipientRefs = [...new Set([...to, ...cc, ...bcc].map((address) => makeId('mail-addr-', address)))];
+    const messageIds = Array.isArray(envelope.messageId)
+      ? envelope.messageId.filter((value): value is string => typeof value === 'string')
+      : typeof envelope.messageId === 'string' ? [envelope.messageId] : [];
+    const messageRef = messageIds.find((value) => value.trim())
+      ? makeId('mail-msgid-', messageIds[0]!.trim().replace(/^<|>$/g, '')) : undefined;
+    const actorKind = sender ? (orgSet.has(sender) ? 'human' : serviceSet.has(sender) ? 'service' : 'unknown') : 'unknown';
+    const actor = actorKind === 'unknown' ? null : senderRef!;
+    // Direction is relative to the observed mailbox: mail sent by the mailbox
+    // account is outbound, everything else delivered to it is inbound.
+    const direction = sender && sender === mailbox ? 'outbound' : 'inbound';
+    records.push(record({
+      v: '1.0',
+      subject: { org_id: orgId, source: 'mail', native_invoice_id: threadRef },
+      native_id: makeId('mail-', emailId),
+      source_revision: 1,
+      occurred_at: occurredAt,
+      actor,
+      actor_kind: actorKind,
+      record_kind: 'native_observation',
+      operation: 'mail.message.envelope_recorded',
+      result: 'observed',
+      facts: facts({
+        site_id: siteId,
+        mailbox_ref: mailboxRef,
+        thread_ref: threadRef,
+        direction,
+        from_ref: senderRef ?? 'unknown',
+        sender_domain: sender ? sender.split('@')[1] : undefined,
+        recipient_refs: recipientRefs.length ? recipientRefs.join(',') : 'none',
+        to_count: String(to.length),
+        cc_count: String(cc.length),
+        bcc_count: String(bcc.length),
+        mail_message_ref: messageRef,
+        org_scope: orgId,
+        source_ref: `stalwart:mail:envelope:${emailId}`,
+        content_excluded: 'true',
+        envelope_only: 'true',
+      }),
+    }));
+  }
+  return records.sort((left, right) => left.occurred_at === right.occurred_at
+    ? left.native_id.localeCompare(right.native_id) : left.occurred_at.localeCompare(right.occurred_at));
+}
+
 export function sortNativeStream(records: NativeObservationRecord[]): NativeObservationRecord[] {
   const seen = new Set<string>();
   for (const item of records) {
@@ -676,12 +790,147 @@ export function sortNativeStream(records: NativeObservationRecord[]): NativeObse
     ? left.native_id.localeCompare(right.native_id) : left.occurred_at.localeCompare(right.occurred_at));
 }
 
-// Upload only records beyond the durable per-source cursor. The stored source
-// history must stay append-only: if the record at the last accepted cursor no
-// longer matches the source snapshot, stop rather than renumber the stream.
+type NativeLedgerEntry = {
+  native_id: string;
+  digest: string;
+  subject: string;
+  occurred_at: string;
+  source_revision: number;
+};
+type NativeLedger = {
+  v: '1.0';
+  org_id: string;
+  source: string;
+  cursor: number;
+  entries: NativeLedgerEntry[];
+  subject_revisions: Record<string, number>;
+};
+
+const ledgerName = 'ledger.json';
+const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function recordDigest(item: unknown): string {
+  return createHash('sha256').update(canonicalJson(item)).digest('hex');
+}
+
+function stripObservation(observation: unknown): Record<string, unknown> {
+  if (!observation || typeof observation !== 'object') throw new Error('native_ledger_checkpoint_mismatch');
+  const { ref: _ref, received_at: _received, ...rest } = observation as Record<string, unknown>;
+  return rest;
+}
+
+function validateLedger(raw: unknown, stream: NativeStream): NativeLedger {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('native_ledger_invalid');
+  const item = raw as Record<string, unknown>;
+  if (item.v !== '1.0' || typeof item.org_id !== 'string' || typeof item.source !== 'string' ||
+      typeof item.cursor !== 'number' || !Number.isInteger(item.cursor) || item.cursor < 0 ||
+      !Array.isArray(item.entries) || item.entries.length !== item.cursor ||
+      !item.subject_revisions || typeof item.subject_revisions !== 'object' ||
+      Array.isArray(item.subject_revisions)) throw new Error('native_ledger_invalid');
+  if (item.org_id !== stream.orgId || item.source !== stream.source) {
+    throw new Error('native_ledger_scope_mismatch');
+  }
+  const entries: NativeLedgerEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of item.entries as unknown[]) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('native_ledger_invalid');
+    const row = entry as Record<string, unknown>;
+    if (typeof row.native_id !== 'string' || !row.native_id || seen.has(row.native_id) ||
+        typeof row.digest !== 'string' || !DIGEST_PATTERN.test(row.digest) ||
+        typeof row.subject !== 'string' || !row.subject ||
+        typeof row.occurred_at !== 'string' || !isUtc(row.occurred_at) ||
+        typeof row.source_revision !== 'number' || !Number.isInteger(row.source_revision) ||
+        row.source_revision < 1) throw new Error('native_ledger_invalid');
+    seen.add(row.native_id);
+    entries.push({
+      native_id: row.native_id, digest: row.digest, subject: row.subject,
+      occurred_at: row.occurred_at, source_revision: row.source_revision,
+    });
+  }
+  const subjectRevisions: Record<string, number> = {};
+  for (const [subject, value] of Object.entries(item.subject_revisions as Record<string, unknown>)) {
+    if (!subject || typeof value !== 'number' || !Number.isInteger(value) || value < 1 ||
+        /^(__proto__|constructor|prototype)$/.test(subject)) throw new Error('native_ledger_invalid');
+    subjectRevisions[subject] = value;
+  }
+  return {
+    v: '1.0', org_id: stream.orgId, source: stream.source, cursor: item.cursor,
+    entries, subject_revisions: subjectRevisions,
+  };
+}
+
+async function readNativeLedger(stateDirectory: string, stream: NativeStream): Promise<NativeLedger | null> {
+  let text: string;
+  try { text = await readFile(join(stateDirectory, ledgerName), 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error('native_ledger_invalid'); }
+  return validateLedger(raw, stream);
+}
+
+async function saveNativeLedger(stateDirectory: string, ledger: NativeLedger): Promise<void> {
+  const temporary = join(stateDirectory, `ledger-${randomUUID()}.tmp`);
+  const file = await open(temporary, 'wx', 0o600);
+  try {
+    try {
+      await file.writeFile(JSON.stringify(ledger) + '\n');
+      await file.sync();
+    } finally { await file.close(); }
+    await rename(temporary, join(stateDirectory, ledgerName));
+    const parent = await open(stateDirectory, 'r');
+    try { await parent.sync(); } finally { await parent.close(); }
+  } finally {
+    try { await unlink(temporary); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+}
+
+function ledgerEntryFromRecord(item: NativeObservationRecord, digestValue: string,
+  revision: number): NativeLedgerEntry {
+  return {
+    native_id: item.native_id, digest: digestValue, subject: item.subject.native_invoice_id,
+    occurred_at: item.occurred_at, source_revision: revision,
+  };
+}
+
+// Mapper revisions are computed inside one snapshot. Carry the accepted
+// per-subject revision forward so an updated ERP row or changed account is
+// recorded as the next revision instead of repeating revision 1.
+function nextRecord(item: NativeObservationRecord, ledger: NativeLedger): NativeObservationRecord {
+  const subject = item.subject.native_invoice_id;
+  const previousMax = ledger.subject_revisions[subject] ?? 0;
+  if (previousMax === 0 || item.source_revision > previousMax) return item;
+  const revision = previousMax + 1;
+  const nextFacts = { ...item.facts };
+  if (Object.hasOwn(nextFacts, 'invoice_revision')) nextFacts.invoice_revision = String(revision);
+  const updated: NativeObservationRecord = { ...item, source_revision: revision, facts: nextFacts };
+  if (!Value.Check(NativeObservationSchema, updated) || !isUtc(updated.occurred_at)) {
+    throw new Error('native_record_invalid');
+  }
+  return updated;
+}
+
+// Upload only records whose native id is not already in the durable arrival
+// ledger. Known records with unchanged content are skipped and known records
+// whose content changed in place are reported, never replayed. New native ids
+// and late arrivals append at the accepted cursor. The marks are the ledger.
 export async function syncNativeStream(
   client: NativeUploadClient, stateDirectory: string, stream: NativeStream,
-): Promise<{ uploaded: number; cursor: number; total: number }> {
+): Promise<{ uploaded: number; skipped: number; changed_known: number; cursor: number; total: number }> {
   sortNativeStream(stream.records);
   for (const item of stream.records) {
     if (item.subject.org_id !== stream.orgId || item.subject.source !== stream.source) {
@@ -690,17 +939,95 @@ export async function syncNativeStream(
   }
   const checkpoint = await readCheckpoint(stateDirectory);
   const previous = checkpoint?.accepted_cursor ?? 0;
-  if (previous > 0) {
-    const last = stream.records[previous - 1];
-    if (!last || !checkpoint || last.native_id !== checkpoint.observation.native_id) {
-      throw new Error('native_stream_history_changed');
+  let ledger = await readNativeLedger(stateDirectory, stream);
+  if (ledger) {
+    if (ledger.cursor === previous - 1 && checkpoint && previous > 0) {
+      // Crash window: the server accepted cursor N and wrote accepted.json
+      // before the ledger recorded it. Reconcile exactly one accepted record.
+      const stripped = stripObservation(checkpoint.observation);
+      if (!Value.Check(NativeObservationSchema, stripped) || !isUtc(stripped.occurred_at) ||
+          stripped.subject.org_id !== stream.orgId || stripped.subject.source !== stream.source ||
+          ledger.entries.some((entry) => entry.native_id === stripped.native_id)) {
+        throw new Error('native_ledger_checkpoint_mismatch');
+      }
+      const checkpointRecord = stripped as NativeObservationRecord;
+      const raw = stream.records.find((item) => item.native_id === checkpointRecord.native_id);
+      let digestValue: string;
+      if (raw) {
+        const expected = nextRecord(raw, ledger);
+        const { ref: _ref, received_at: _received, ...rawCheckpoint } = checkpoint.observation;
+        if (recordDigest(expected) !== recordDigest(rawCheckpoint)) {
+          throw new Error('native_ledger_checkpoint_mismatch');
+        }
+        digestValue = recordDigest(raw);
+      } else {
+        digestValue = recordDigest(checkpointRecord);
+      }
+      ledger.entries.push(ledgerEntryFromRecord(checkpointRecord, digestValue, checkpointRecord.source_revision));
+      ledger.subject_revisions[checkpointRecord.subject.native_invoice_id] = Math.max(
+        ledger.subject_revisions[checkpointRecord.subject.native_invoice_id] ?? 0,
+        checkpointRecord.source_revision);
+      ledger.cursor = previous;
+      await saveNativeLedger(stateDirectory, ledger);
+    } else if (ledger.cursor !== previous) {
+      throw new Error('native_ledger_checkpoint_mismatch');
     }
+  } else if (previous === 0) {
+    ledger = {
+      v: '1.0', org_id: stream.orgId, source: stream.source, cursor: 0,
+      entries: [], subject_revisions: {},
+    };
+    await saveNativeLedger(stateDirectory, ledger);
+  } else {
+    // Legacy state from before the arrival ledger: the snapshot prefix up to
+    // the accepted cursor must still end with the checkpoint observation.
+    if (!checkpoint || stream.records.length < previous) throw new Error('native_ledger_bootstrap_mismatch');
+    const stripped = stripObservation(checkpoint.observation);
+    const last = stream.records[previous - 1];
+    if (!last || !Value.Check(NativeObservationSchema, stripped) || !isUtc(stripped.occurred_at) ||
+        last.native_id !== checkpoint.observation.native_id ||
+        recordDigest(last) !== recordDigest(stripped) ||
+        stripped.subject.org_id !== stream.orgId || stripped.subject.source !== stream.source) {
+      throw new Error('native_ledger_bootstrap_mismatch');
+    }
+    const entries: NativeLedgerEntry[] = [];
+    const subjectRevisions: Record<string, number> = {};
+    for (let index = 0; index < previous; index += 1) {
+      const item = stream.records[index]!;
+      entries.push(ledgerEntryFromRecord(item, recordDigest(item), item.source_revision));
+      subjectRevisions[item.subject.native_invoice_id] = Math.max(
+        subjectRevisions[item.subject.native_invoice_id] ?? 0, item.source_revision);
+    }
+    ledger = {
+      v: '1.0', org_id: stream.orgId, source: stream.source, cursor: previous,
+      entries, subject_revisions: subjectRevisions,
+    };
+    await saveNativeLedger(stateDirectory, ledger);
   }
-  let cursor = previous;
-  for (let index = previous; index < stream.records.length; index += 1) {
-    const ack = await client.upload({ v: '1.0', cursor: index + 1, record: stream.records[index]! });
-    if (ack.accepted_cursor !== index + 1) throw new Error('native_stream_ack_mismatch');
-    cursor = ack.accepted_cursor;
+
+  const known = new Map(ledger.entries.map((entry) => [entry.native_id, entry]));
+  let skipped = 0;
+  let changed = 0;
+  const unseen: NativeObservationRecord[] = [];
+  for (const item of stream.records) {
+    const entry = known.get(item.native_id);
+    if (!entry) { unseen.push(item); continue; }
+    if (recordDigest(item) === entry.digest) skipped += 1;
+    else changed += 1;
   }
-  return { uploaded: cursor - previous, cursor, total: stream.records.length };
+  let uploaded = 0;
+  for (const raw of unseen) {
+    const recordValue = nextRecord(raw, ledger);
+    const cursor = ledger.cursor + 1;
+    const ack = await client.upload({ v: '1.0', cursor, record: recordValue });
+    if (ack.accepted_cursor !== cursor) throw new Error('native_stream_ack_mismatch');
+    const subject = raw.subject.native_invoice_id;
+    ledger.entries.push(ledgerEntryFromRecord(raw, recordDigest(raw), recordValue.source_revision));
+    ledger.subject_revisions[subject] = Math.max(
+      ledger.subject_revisions[subject] ?? 0, recordValue.source_revision);
+    ledger.cursor = cursor;
+    await saveNativeLedger(stateDirectory, ledger);
+    uploaded += 1;
+  }
+  return { uploaded, skipped, changed_known: changed, cursor: ledger.cursor, total: stream.records.length };
 }

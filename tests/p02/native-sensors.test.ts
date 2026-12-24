@@ -1053,3 +1053,18 @@ test('Keycloak identity preserves scoped native history and separates current ac
   assert.deepEqual(changed.slice(0, 2), records.slice(0, 2));
   assert.notEqual(changed[2].native_id, records[2].native_id);
 });
+
+test('P04 native request receipt links the unchanged work step without inventing HTTP metadata', () => {
+  const step = { subject_kind: 'assignment', subject_id: 'work-1', revision: 1,
+    operation: 'assign', actor_participant_id: 'staff-one', recorded_at: '2026-12-23T00:00:00Z',
+    record: { org_id: 'org-a', status: 'assigned' } };
+  const participants = new Map([['staff-one', 'person']]);
+  const baseline = mapP04Steps('org-a', [step], participants, new Map());
+  const rows = mapP04Steps('org-a', [{ ...step, request_id: 'request-1' }], participants, new Map());
+  assertValid(rows);
+  assert.deepEqual(rows[0], baseline[0]);
+  assert.equal(rows[1].facts.work_step_ref, rows[0].native_id);
+  assert.equal(rows[1].facts.request_ref, 'request-1');
+  assert.equal(rows[1].facts.route_state, 'not_recorded');
+  assert.equal(rows[1].actor_kind, 'human');
+});

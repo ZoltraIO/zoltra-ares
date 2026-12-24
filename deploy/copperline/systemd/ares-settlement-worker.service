@@ -1,0 +1,26 @@
+# Copperline settlement worker (P09 settlement runs against the Formance and ERP lab apps).
+# Runs in the foreground under systemd. Output keeps appending to the existing worker.log.
+
+[Unit]
+Description=ARES Copperline settlement worker
+After=network-online.target ares-copperline.service
+Wants=network-online.target ares-copperline.service
+
+[Service]
+Type=simple
+User=copperadmin
+Group=copperadmin
+Slice=ares-connector.slice
+WorkingDirectory=/home/copperadmin
+Environment=HOME=/home/copperadmin
+Environment=PATH=/home/copperadmin/node24/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/copperadmin/node24/bin/node /home/copperadmin/ares-stage/p09-settlement/p09-settlement-worker.mjs
+StandardOutput=append:/home/copperadmin/ares-stage/p09-settlement/worker.log
+StandardError=append:/home/copperadmin/ares-stage/p09-settlement/worker.log
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

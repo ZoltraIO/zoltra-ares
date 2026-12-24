@@ -11,7 +11,7 @@
   const foot = document.getElementById('foot');
 
   const SECTIONS = [
-    { id: 'explore', label: 'Explore' },
+    { id: 'explore', label: 'Overview' },
     { id: 'evidence', label: 'Evidence' },
     { id: 'finding', label: 'Finding' },
     { id: 'actions', label: 'Actions' },
@@ -50,15 +50,15 @@
 
   function labelReason(code) {
     const labels = {
-      outside_standing_grant: 'Outside any standing grant',
-      release_requires_operator: 'Release requires a human decision',
-      awaiting_operator: 'Awaiting a human decision',
+      outside_standing_grant: 'Not covered by a standing grant',
+      release_requires_operator: 'Release needs approval',
+      awaiting_operator: 'Waiting for a decision',
       approved: 'Approved',
       declined: 'Declined',
       not_required: 'Decision not required',
       executed: 'Executed',
       awaiting_decision: 'Waiting for a decision',
-      operator_decision: 'Approved by a human decision',
+      operator_decision: 'Approved by the lab owner',
       standing_grant: 'Standing grant',
       held: 'Held',
       released: 'Released',
@@ -82,10 +82,10 @@
   function pageHead(section, title, lead) {
     const head = el('header', { class: 'page-head' },
       el('p', { class: 'crumbs' },
-        el('a', { href: '#/explore' }, 'Explore'), ' / ', section),
+        el('a', { href: '#/explore' }, 'Overview'), ' / ', section),
       el('div', { class: 'title-line' },
         el('h1', null, title),
-        chip(bundle.frozen.label, 'chip-frozen')));
+        chip('Demo data', 'chip-frozen')));
     if (lead) head.append(el('p', { class: 'lead' }, lead));
     return head;
   }
@@ -105,24 +105,20 @@
         el('dt', null, 'Invoice hold placed'),
         el('dd', null, hold && hold.decided.after ? boolText(hold.decided.after.on_hold) : 'Not recorded')),
       el('div', { class: 'outcome-item' },
-        el('dt', null, 'Release confirmed from readback'),
+        el('dt', null, 'Release confirmed'),
         el('dd', null, release && release.decided.release ? boolText(release.decided.release.confirmed) : 'Not recorded')),
       el('div', { class: 'outcome-item' },
-        el('dt', null, 'Peer invoice untouched'),
+        el('dt', null, 'Peer invoice unchanged'),
         el('dd', null, boolText(bundle.outcome.peer_untouched))),
       el('div', { class: 'outcome-item' },
-        el('dt', null, 'Native writes'),
+        el('dt', null, 'Invoice updates'),
         el('dd', null, mono(bundle.outcome.native_applies))),
       el('div', { class: 'outcome-item' },
         el('dt', null, 'Standing grants used'),
         el('dd', null, mono(bundle.outcome.standing_grants))));
     return el('div', { class: 'page' },
-      pageHead('Explore', 'One invoice held, then released after human review',
-        'A supplier invoice raised for review. A lab owner approved one narrow hold, then approved its release after Finance confirmed the payee.'),
-      el('p', { class: 'muted' },
-        'Approved frozen, redacted case. Exported ',
-        mono(bundle.frozen.exported_date),
-        '. Read-only snapshot with explorer aliases in place of live identifiers.'),
+      pageHead('Overview', 'One invoice held, then released after review',
+        'A billing dispute flagged a supplier invoice with a changed payee. The lab owner approved a hold, then released it once Finance confirmed the payee.'),
       facts([
         ['Invoice', c.invoice, 'mono'],
         ['Organization', c.org, 'mono'],
@@ -138,7 +134,7 @@
         el('h2', null, 'What was observed'),
         el('p', null, c.observed)),
       el('section', { class: 'block' },
-        el('h2', null, 'Why related'),
+        el('h2', null, 'Why it is related'),
         el('p', null, c.why_related)),
       el('section', { class: 'block' },
         el('h2', null, 'What changed'),
@@ -147,7 +143,7 @@
         el('h2', null, 'Business impact'),
         el('p', null, c.business_impact)),
       el('section', { class: 'block' },
-        el('h2', null, 'Human decision'),
+        el('h2', null, 'Decision'),
         el('p', null, c.human_decision)),
       nextLinks([
         ['#/evidence', 'Read the evidence'],
@@ -160,7 +156,7 @@
     const ev = bundle.evidence;
     return el('div', { class: 'page' },
       pageHead('Evidence', 'Evidence record',
-        'One billing record, kept as received. Explorer aliases replace the live identifiers.'),
+        'The billing record behind this case.'),
       el('div', { class: 'card' },
         facts([
           ['Record', ev.ref, 'mono'],
@@ -170,16 +166,16 @@
           ['Received at', ev.received_at, 'mono'],
           ['Actor', ev.actor, 'mono'],
           ['Actor kind', ev.actor_kind],
-          ['Legacy source record', ev.native_record, 'mono'],
+          ['Source record', ev.native_record, 'mono'],
           ['Source revision', String(ev.source_revision), 'mono'],
           ['Organization', ev.org, 'mono'],
           ['Source', ev.source, 'mono'],
           ['Invoice', ev.invoice, 'mono'],
-          ['Amount', `${ev.amount_minor} minor units (${(ev.amount_minor / 100).toFixed(2)} ${ev.currency})`, 'mono'],
+          ['Amount', `${(ev.amount_minor / 100).toFixed(2)} ${ev.currency}`, 'mono'],
           ['Currency', ev.currency],
         ])),
       el('section', { class: 'block' },
-        el('h2', null, 'What this record does not show'),
+        el('h2', null, 'Still unknown'),
         el('p', { class: 'note' }, ev.gap)),
       nextLinks([
         ['#/finding', 'Read the finding'],
@@ -192,8 +188,8 @@
     const contrary = el('ul', { class: 'plain-list' },
       f.contrary_evidence.map((item) => el('li', null, item)));
     return el('div', { class: 'page' },
-      pageHead('Finding', 'Recorded finding',
-        'A finding written by the shift operator. It cites the evidence record and keeps its uncertainty visible.'),
+      pageHead('Finding', 'Finding',
+        'The shift operator\'s assessment, with the evidence for and against it.'),
       el('div', { class: 'card' },
         el('div', { class: 'card-head' },
           el('h2', null, f.subject),
@@ -265,7 +261,7 @@
           ['If no one replies', action.no_reply],
         ])),
       el('section', { class: 'block' },
-        el('h3', null, 'Human decision'),
+        el('h3', null, 'Decision'),
         facts([
           ['Decision', labelReason(decided.decision_state)],
           ['Decided by', decided.decided_by, 'mono'],
@@ -285,15 +281,15 @@
     if (decided.release) {
       const rel = decided.release;
       body.append(el('section', { class: 'block' },
-        el('h3', null, 'Release readback'),
+        el('h3', null, 'Release check'),
         facts([
           ['Released', boolText(rel.released)],
-          ['Confirmed from readback', boolText(rel.confirmed)],
+          ['Confirmed', boolText(rel.confirmed)],
           ['On hold now', boolText(rel.on_hold)],
           ['Workflow state now', rel.workflow_state],
           ['Outstanding amount unchanged', boolText(rel.outstanding_unchanged)],
           ['Peer invoice', rel.peer_ref, 'mono'],
-          ['Peer untouched', boolText(rel.peer_untouched)],
+          ['Peer unchanged', boolText(rel.peer_untouched)],
           ['Peer on hold', boolText(rel.peer_on_hold)],
           ['Checked at', rel.checked_at, 'mono'],
         ])));
@@ -304,7 +300,7 @@
   function actionsSection() {
     return el('div', { class: 'page' },
       pageHead('Actions', 'Hold and release',
-        'Nothing ran on its own. No standing grant covered either step, so both waited for a human decision and each native write was read back.'),
+        'Both steps needed approval from the lab owner. Each invoice change was then confirmed in Finance.'),
       ...bundle.actions.map(actionCard),
       nextLinks([
         ['#/handoff', 'Read the handoff'],
@@ -334,12 +330,12 @@
           el('h3', null, 'Notes'),
           el('blockquote', null, h.notes))),
       el('section', { class: 'block' },
-        el('h2', null, 'Final readback'),
+        el('h2', null, 'Final invoice state'),
         facts([
           ['Invoice on hold', boolText(o.native_on_hold)],
           ['Workflow state', o.workflow_state],
-          ['Peer invoice untouched', boolText(o.peer_untouched)],
-          ['Native writes', String(o.native_applies), 'mono'],
+          ['Peer invoice unchanged', boolText(o.peer_untouched)],
+          ['Invoice updates', String(o.native_applies), 'mono'],
           ['Standing grants used', String(o.standing_grants), 'mono'],
           ['Actions recorded', String(o.actions_recorded), 'mono'],
         ])),
@@ -352,8 +348,8 @@
   function unknownSection() {
     return el('div', { class: 'page' },
       el('h1', null, 'Section not found'),
-      el('p', { class: 'lead' }, 'That page is not part of this frozen case.'),
-      nextLinks([['#/explore', 'Back to Explore']]));
+      el('p', { class: 'lead' }, 'This case has no page at that address.'),
+      nextLinks([['#/explore', 'Back to overview']]));
   }
 
   const RENDERERS = {
@@ -383,32 +379,30 @@
 
   function render() {
     if (!bundle || typeof bundle !== 'object' || !bundle.frozen || !bundle.case) {
-      frozenBar.replaceChildren(el('strong', null, 'Snapshot missing.'),
-        el('span', null, 'This page needs its exported case file. No live data is loaded.'));
+      frozenBar.replaceChildren(el('strong', null, 'Case unavailable.'),
+        el('span', null, 'The demo data could not be loaded.'));
       main.replaceChildren(el('div', { class: 'page' },
-        el('h1', null, 'The frozen case did not load'),
-        el('p', { class: 'lead' }, 'The exported case file is missing or unreadable.')));
+        el('h1', null, 'This case did not load'),
+        el('p', { class: 'lead' }, 'The case file is missing or unreadable.')));
       return;
     }
     if (!frozenBar.childElementCount) {
       frozenBar.append(
-        el('strong', null, bundle.frozen.label),
+        el('strong', null, 'Demo case'),
         el('span', null, 'Exported ', mono(bundle.frozen.exported_date), ' at ', mono(bundle.frozen.exported_at)),
-        el('span', null, 'Read-only snapshot. No account, writes or model calls.'));
+        el('span', null, 'Read only'));
     }
     const route = currentRoute();
     const known = Object.prototype.hasOwnProperty.call(RENDERERS, route);
     const active = known ? route : '';
     renderTabs(active);
-    document.title = `${known ? SECTIONS.find((s) => s.id === route).label : 'Not found'} · ARES frozen explorer`;
+    document.title = `${known ? SECTIONS.find((s) => s.id === route).label : 'Not found'} · ARES demo case`;
     main.replaceChildren(known ? RENDERERS[route]() : unknownSection());
   }
 
   function renderFooter() {
-    const list = el('ul', null, bundle.limits.map((item) => el('li', null, item)));
     foot.replaceChildren(
-      el('p', null, 'This page loads only its own static files. It has no form, no account and no live API.'),
-      list);
+      el('p', null, 'Demo data from a synthetic invoice case. Names and IDs are redacted.'));
   }
 
   window.addEventListener('hashchange', render);

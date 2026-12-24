@@ -463,7 +463,7 @@ def run_backup(args):
     os.chmod(snapshots, 0o700)
     now = datetime.now(timezone.utc).timestamp()
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    existing = {e.name for e in snapshot_entries(root)}
+    existing = {e["id"] for e in snapshot_entries(root)}
     candidate = stamp
     suffix = 1
     while candidate in existing or (snapshots / candidate).exists():
@@ -514,6 +514,7 @@ def run_backup(args):
                 key: {
                     "engine": value.get("engine"),
                     "dump": value.get("dump"),
+                    "users_dump": value.get("users_dump"),
                     "bytes": value.get("bytes"),
                 }
                 for key, value in (summary.get("databases") or {}).items()

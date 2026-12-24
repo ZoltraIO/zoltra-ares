@@ -34,13 +34,13 @@ const ERRORS = {
   case_not_found: 'That case was not found in your lab.',
   case_owner_required: 'Only the case owner can resolve this case.',
   case_revision_conflict: 'This case changed. Reload it and try again.',
-  request_conflict: 'That request ID was already used for different input.',
-  invalid_contract: 'The server rejected the request shape.',
-  invalid_request: 'The server rejected the request.',
+  request_conflict: 'This request conflicts with an earlier one. Reload and try again.',
+  invalid_contract: 'Some of the information is missing or invalid. Check it and try again.',
+  invalid_request: 'The request could not be processed. Check it and try again.',
   entity_not_found: 'No record was found for that entity.',
-  defender_unavailable: 'The defender service is not configured for this lab.',
-  batches_unavailable: 'Defender source status is not available.',
-  invalid_takeover: 'The case could not be taken over with that input.',
+  defender_unavailable: 'No defender is connected to this lab.',
+  batches_unavailable: 'Defender status is unavailable.',
+  invalid_takeover: 'Enter a reason before taking over the case.',
   action_not_awaiting_decision: 'That request is no longer waiting for a decision.',
   invalid_action_decision: 'Enter a reason before recording the decision.',
   invalid_pause_change: 'Enter a reason before changing the pause.',
@@ -159,7 +159,7 @@ function observationSummary(obs) {
   const record = obs.record && typeof obs.record === 'object' ? obs.record : {};
   const parts = [obs.org_id, obs.source];
   if (record.record_kind === 'native_observation') {
-    parts.push(record.operation || 'native observation');
+    parts.push(record.operation || 'activity');
     parts.push(record.actor ? `actor ${record.actor}` : `actor unknown (${record.actor_kind || 'unknown'})`);
     if (record.delegated_by) parts.push(`delegated by ${record.delegated_by}`);
     const sourceRef = record.facts && record.facts.source_ref;
@@ -201,6 +201,15 @@ function shownTime(iso, missing = 'never') {
   return text || missing;
 }
 
+// Turns a stored code such as awaiting_decision into readable text. Display only.
+function plainText(value) {
+  return String(value ?? '').replaceAll('_', ' ');
+}
+
+function capitalize(text) {
+  return text ? text[0].toUpperCase() + text.slice(1) : '';
+}
+
 function statusTone(status) {
   if (status === 'needs_investigation' || status === 'refused' || status === 'declined') return 'danger';
   if (status === 'awaiting_decision' || status === 'requested' || status === 'dispatching' || status === 'partial' || status === 'unknown') return 'warn';
@@ -232,14 +241,14 @@ function renderSignedOut() {
   const mount = document.getElementById('signed-out');
   mount.hidden = false;
   mount.replaceChildren(
-    el('p', { class: 'eyebrow', text: 'ARES hosted console' }),
+    el('p', { class: 'eyebrow', text: 'ARES console' }),
     el('h1', { text: 'Sign in to your shift' }),
     el('p', {
-      text: 'Use your Zoltra account. A new account joins Copperline as an operator with no invitation or workspace setup. You return straight to Shift.',
+      text: 'Use your Zoltra account. New accounts join the Copperline lab as operators.',
     }),
     el('div', { class: 'actions' },
       el('a', { class: 'button', href: '/auth/start?return_to=%2Fshift', text: 'Sign in with Zoltra' }),
-      el('a', { class: 'ghost', href: '/explore', text: 'Open frozen explorer' }),
+      el('a', { class: 'ghost', href: '/explore', text: 'View demo case' }),
     ),
   );
 }
@@ -249,8 +258,8 @@ function renderShell() {
   document.getElementById('app').hidden = false;
   document.getElementById('who').textContent = `${state.me.display_name} · ${roleLabel(state.me.role)}`;
   document.getElementById('rail-note').textContent = state.me.can_write
-    ? `Signed in as ${roleLabel(state.me.role)} in lab ${state.me.lab_id}.`
-    : `Read-only ${roleLabel(state.me.role)} in lab ${state.me.lab_id}.`;
+    ? `${roleLabel(state.me.role)} in ${state.me.lab_id}`
+    : `${roleLabel(state.me.role)} in ${state.me.lab_id} (read only)`;
 }
 
 function setActiveNav(name) {
@@ -299,7 +308,7 @@ async function claimObservation(ref) {
     return;
   }
   if (state.me) {
-    setNotice(`Claimed case for ${result.data.scope.native_invoice_id}.`, 'ok');
+    setNotice(`You now own the case for ${result.data.scope.native_invoice_id}.`, 'ok');
   }
   window.location.hash = `#/cases/${encodeURIComponent(result.data.case_id)}`;
 }
@@ -324,19 +333,19 @@ function nextDecisionText(obligation) {
   if (waiting) {
     const mine = waiting.requested && state.me && waiting.requested.by === state.me.principal_id;
     const wider = waiting.request && waiting.request.capability === 'bill.batch_hold';
-    const label = wider ? 'Wider request' : 'Request';
+    const label = wider ? 'Batch hold request' : 'Request';
     return mine
-      ? `${label} waits for a different lab member to approve once or decline with a reason.`
-      : `${label} waits for a decision: approve once or decline with a reason.`;
+      ? `${label} needs a decision from another lab member.`
+      : `${label} needs your decision. Approve it once or decline with a reason.`;
   }
   if (effect.status === 'needs_investigation') {
-    return 'Protection lapsed: review the changed invoice and decide whether to re-hold or close.';
+    return 'The invoice changed after the hold. Review it, then hold it again or close the case.';
   }
-  if (decision.state === 'declined') return 'Declined with reason. No action was sent; resolve or hand off.';
+  if (decision.state === 'declined') return 'Declined. Resolve the case or hand it off.';
   if (decision.state === 'approved' && effect.status === 'executed') {
-    return 'Confirm the independent readback and attributed reply, then resolve or hand off.';
+    return 'Check the invoice status and customer reply, then resolve the case or hand it off.';
   }
-  if (effect.status === 'refused') return 'Refused. Correct the evidence or close the case.';
+  if (effect.status === 'refused') return 'The action was refused. Correct the evidence or close the case.';
   return 'Review the evidence and choose the next step.';
 }
 
@@ -347,12 +356,12 @@ function obligationLine(obligation) {
   const response = obligation.response || {};
   const lapse = latestLapse(obligation);
   return [
-    `Decision ${decision.state || 'not requested'}`,
-    `Effect ${effect.status || 'none'}${effect.reason ? ` (${effect.reason})` : ''}${effect.target_outcome ? ` / ${effect.target_outcome}` : ''}`,
-    `Recheck ${recheck.last_result || 'not run'}${recheck.conflict && recheck.conflict.kind ? ` (${recheck.conflict.kind})` : ''}`,
+    `Decision: ${plainText(decision.state) || 'not requested'}`,
+    `Action: ${plainText(effect.status) || 'none'}${effect.reason ? ` (${plainText(effect.reason)})` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}`,
+    `Recheck: ${plainText(recheck.last_result) || 'not run'}${recheck.conflict && recheck.conflict.kind ? ` (${plainText(recheck.conflict.kind)})` : ''}`,
     lapse ? 'Protection lapsed' : null,
-    `Reply ${response.outcome || 'pending'}${response.verified ? ' verified' : ''}`,
-  ].filter(Boolean).join(' - ');
+    `Reply: ${plainText(response.outcome) || 'pending'}${response.verified ? ', verified' : ''}`,
+  ].filter(Boolean).join(' · ');
 }
 
 function obligationSection(obligations) {
@@ -373,11 +382,11 @@ function obligationSection(obligations) {
       }),
       el('span', {
         class: `pill ${statusTone(obligation.effect && obligation.effect.status)}`,
-        text: obligation.effect && obligation.effect.status ? obligation.effect.status : 'pending',
+        text: obligation.effect && obligation.effect.status ? plainText(obligation.effect.status) : 'pending',
       }),
     ]))
-    : el('p', { class: 'empty', text: 'No live invoice obligations yet.' });
-  return section('Live obligations', `${list.length} tracked`, body);
+    : el('p', { class: 'empty', text: 'No invoices under review.' });
+  return section('Invoices under review', `${list.length} tracked`, body);
 }
 
 function obligationDetail(obligation) {
@@ -395,32 +404,32 @@ function obligationDetail(obligation) {
   const lapsePayload = lapse ? lapse.payload || {} : {};
   const conflict = recorded.conflict || null;
   const reader = independent
-    ? `independent readback ${independent.confirmed ? 'confirmed' : independent.outcome}${independent.reader_user_id ? ` by ${independent.reader_user_id}` : ' (no reader identity recorded)'}`
-    : 'no independent readback recorded';
+    ? `independent check ${independent.confirmed ? 'confirmed' : plainText(independent.outcome)}${independent.reader_user_id ? ` by ${independent.reader_user_id}` : ' (checker not recorded)'}`
+    : 'no independent check recorded';
   const latestRun = runs.length ? runs[runs.length - 1] : null;
   const currentInvoice = (independent && independent.invoice)
     || (conflict && conflict.current_readback) || null;
   const detail = el('dl', { class: 'kv' },
-    el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No observation linked' }),
+    el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
     el('dt', { text: 'Defender finding' }), el('dd', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
-    el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${decision.state} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
-    el('dt', { text: 'Effect' }), el('dd', { text: effect.status ? `${effect.status}${effect.reason ? ` / ${effect.reason}` : ''}${effect.target_outcome ? ` / ${effect.target_outcome}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
-    el('dt', { text: 'Business cost' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health ${effect.impact.business_health}; peer ${effect.impact.peer_state || 'unknown'}. ${nextDecisionText(obligation)}` : nextDecisionText(obligation) }),
-    el('dt', { text: 'Native invoice at confirmation' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - outstanding ${money(after.outstanding_amount)}` : 'No native readback yet' }),
-    currentInvoice ? el('dt', { text: 'Native invoice now' }) : null,
+    el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
+    el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effect.reason ? `, ${plainText(effect.reason)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
+    el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation)}` : nextDecisionText(obligation) }),
+    el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - outstanding ${money(after.outstanding_amount)}` : 'Not confirmed yet' }),
+    currentInvoice ? el('dt', { text: 'Invoice now' }) : null,
     currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - outstanding ${money(currentInvoice.outstanding_amount)}` }) : null,
-    el('dt', { text: 'Peer' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'No peer readback yet' }),
-    el('dt', { text: 'Recheck' }), el('dd', { text: `${recorded.last_result || 'not run'}${conflict ? ` - conflict ${conflict.kind}: ${conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
-    el('dt', { text: 'Scheduled recheck runs' }), el('dd', { text: latestRun ? `${runs.length} recorded - latest trigger ${latestRun.trigger} at ${formatTime(latestRun.recorded_at)}` : 'None recorded yet' }),
-    el('dt', { text: 'Customer reply' }), el('dd', { text: response.reply_article ? `Ticket ${response.ticket_id} article ${response.reply_article.id} by ${response.acted_by ? response.acted_by.login : 'unknown'} - ${response.verified ? 'attributed and verified' : 'unverified'}` : (response.status ? `Work ${response.status}` : 'Pending') }),
-    response.body ? el('dt', { text: 'Reply body' }) : null,
+    el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
+    el('dt', { text: 'Recheck' }), el('dd', { text: `${plainText(recorded.last_result) || 'not run'}${conflict ? ` - conflict, ${plainText(conflict.kind)}: ${conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
+    el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded - latest (${plainText(latestRun.trigger)}) at ${formatTime(latestRun.recorded_at)}` : 'None recorded yet' }),
+    el('dt', { text: 'Customer reply' }), el('dd', { text: response.reply_article ? `Ticket ${response.ticket_id} article ${response.reply_article.id} by ${response.acted_by ? response.acted_by.login : 'unknown'} - ${response.verified ? 'verified' : 'unverified'}` : (response.status ? `Reply ${plainText(response.status)}` : 'Pending') }),
+    response.body ? el('dt', { text: 'Reply text' }) : null,
     response.body ? el('dd', { text: response.body }) : null,
   );
   const lapseBox = lapse
     ? el('div', { class: 'lapse-box', role: 'alert' },
       el('strong', { text: 'Protection lapsed' }),
       el('p', {
-        text: `Scheduled recheck (trigger ${lapsePayload.trigger || 'due'}) found ${lapsePayload.reason || 'a change'} at ${formatTime(lapsePayload.observed_at || lapse.recorded_at)}. Effect is now ${lapsePayload.status || effect.status}; previous status ${lapsePayload.previous_status || 'unknown'}. ${lapsePayload.conflict && lapsePayload.conflict.detail ? lapsePayload.conflict.detail : 'No new write or customer promise was sent.'}`,
+        text: `A recheck (${plainText(lapsePayload.trigger || 'due')}) found ${plainText(lapsePayload.reason) || 'a change'} at ${formatTime(lapsePayload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(lapsePayload.previous_status) || 'unknown'} to ${plainText(lapsePayload.status || effect.status)}. ${lapsePayload.conflict && lapsePayload.conflict.detail ? lapsePayload.conflict.detail : 'No new hold or customer reply was sent.'}`,
       }),
     )
     : null;
@@ -461,7 +470,7 @@ async function changePause(kind, scope, caseId, reason) {
   }
   setNotice(
     kind === 'pause'
-      ? `Paused ${scope === 'global' ? 'all automated work' : 'this case'}. New automated writes wait until resumed.`
+      ? `Paused ${scope === 'global' ? 'all automated work' : 'this case'}. New automated actions wait until you resume.`
       : `Resumed ${scope === 'global' ? 'all automated work' : 'this case'}.`,
     'ok',
   );
@@ -476,24 +485,24 @@ function shiftPauseSection(pauses) {
   if (globalPause) {
     parts.push(el('p', {
       class: 'row-sub',
-      text: `Global pause active since ${formatTime(globalPause.paused_at)} by ${globalPause.paused_by}: ${globalPause.reason}`,
+      text: `Lab paused since ${formatTime(globalPause.paused_at)} by ${globalPause.paused_by}: ${globalPause.reason}`,
     }));
     if (state.me.can_write && state.me.role === 'owner') {
-      parts.push(pauseForm('resume', 'global', null, 'Resume global pause', true));
+      parts.push(pauseForm('resume', 'global', null, 'Resume all work', true));
     } else if (state.me.can_write) {
-      parts.push(el('p', { class: 'hint', text: 'Only the lab owner can resume a global pause.' }));
+      parts.push(el('p', { class: 'hint', text: 'Only the lab owner can lift a lab-wide pause.' }));
     }
   } else if (state.me.can_write) {
-    parts.push(el('p', { class: 'row-sub', text: 'No global pause. New automated work can dispatch.' }));
+    parts.push(el('p', { class: 'row-sub', text: 'Automated actions are running.' }));
     parts.push(pauseForm('pause', 'global', null, 'Pause all work', true));
   }
   if (pausedCases.length) {
     parts.push(el('p', {
       class: 'row-sub',
-      text: `Case pauses: ${pausedCases.map((item) => `${item.case_id} (${item.paused_by})`).join(', ')}`,
+      text: `Paused cases: ${pausedCases.map((item) => `${item.case_id} (${item.paused_by})`).join(', ')}`,
     }));
   }
-  return section('Pause state', globalPause ? 'Global pause active' : 'Running', parts);
+  return section('Automation', globalPause ? 'Lab paused' : 'Running', parts);
 }
 
 function shiftContent(data, pauses) {
@@ -517,7 +526,7 @@ function shiftContent(data, pauses) {
         el('span', { class: 'pill open', text: 'Open' }),
       ],
     ))
-    : el('p', { class: 'empty', text: 'No open cases. Claim an evidence record to begin.' });
+    : el('p', { class: 'empty', text: 'No open cases. Claim new evidence to open one.' });
 
   const unclaimedBody = unclaimed.length
     ? unclaimed.map((obs) => {
@@ -553,14 +562,14 @@ function shiftContent(data, pauses) {
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Shift' }),
       el('h1', { text: `Welcome, ${state.me.display_name}` }),
-      el('p', { text: 'Review the briefing, claim an evidence record, and keep every decision attributed in the lab.' }),
+      el('p', { text: 'Open cases, new evidence and defender findings for this shift.' }),
     ),
     shiftPauseSection(pauses),
     section('Open cases', `${openCases.length} in ${data.lab_id}`, openBody),
     section('Unclaimed evidence', `${unclaimed.length} waiting`, unclaimedBody),
     defenderShiftSection(data.defender, cases),
     obligationSection(data.obligations),
-    section('Recent activity', 'Server-resolved names', changeBody),
+    section('Recent activity', `${changes.length} changes`, changeBody),
   );
 }
 
@@ -568,7 +577,7 @@ function defenderStatusText(status) {
   if (!status || typeof status !== 'object') return 'Defender status unavailable.';
   const connection = status.connection || 'unknown';
   const checked = status.checked_at ? `checked ${formatTime(status.checked_at)}` : 'not checked yet';
-  return `Connection ${connection} - ${checked}`;
+  return `Defender ${plainText(connection)}, ${checked}`;
 }
 
 function defenderShiftSection(defender, cases) {
@@ -576,7 +585,7 @@ function defenderShiftSection(defender, cases) {
   const results = defender && Array.isArray(defender.results) ? defender.results : [];
   const body = [el('p', { class: 'row-sub', text: defenderStatusText(status) })];
   if (!results.length) {
-    body.push(el('p', { class: 'empty', text: 'No defender results recorded yet. New evidence wakes the lab defender.' }));
+    body.push(el('p', { class: 'empty', text: 'No defender findings yet. New evidence is sent to the defender automatically.' }));
   } else {
     for (const item of results) {
       const outputs = Array.isArray(item.outputs) ? item.outputs : [];
@@ -585,14 +594,14 @@ function defenderShiftSection(defender, cases) {
         && entry.evidence_refs && entry.evidence_refs.some((ref) => item.evidence_refs.includes(ref)));
       body.push(row([
         el('p', { class: 'row-title', text: first.observed_behavior || 'Defender finding' }),
-        el('p', { class: 'row-sub', text: `${item.defender_label || 'Lab defender'} - ${first.why || 'No explanation recorded'} - ${item.state || 'unrecorded'} - ${formatTime(item.recorded_at)}` }),
+        el('p', { class: 'row-sub', text: `${item.defender_label || 'Lab defender'} - ${first.why || 'No explanation recorded'} - ${plainText(item.state) || 'state not recorded'} - ${formatTime(item.recorded_at)}` }),
         el('p', { class: 'row-sub', text: `Uncertainty: ${first.uncertainty || 'not stated'}` }),
       ], matchingCase
         ? [el('a', { class: 'ghost', href: `#/cases/${encodeURIComponent(matchingCase.case_id)}`, text: 'Open case' })]
         : null));
     }
   }
-  return section('Lab defender', status ? `Connection ${status.connection || 'unknown'}` : 'Unavailable', body);
+  return section('Lab defender', status ? capitalize(plainText(status.connection || 'unknown')) : 'Unavailable', body);
 }
 
 async function renderShiftView(token) {
@@ -626,12 +635,12 @@ function renderQueue(data) {
       ],
       [el('span', { class: `pill ${item.status}`, text: item.status === 'open' ? 'Open' : 'Resolved' })],
     ))
-    : el('p', { class: 'empty', text: 'Nothing in this queue view.' });
+    : el('p', { class: 'empty', text: 'No cases match this filter.' });
   return el('div', { class: 'stack' },
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Queue' }),
       el('h1', { text: 'Case queue' }),
-      el('p', { text: 'The same cases and owner labels as Shift, filtered by assignment.' }),
+      el('p', { text: 'Every case in the lab, filtered by assignment and status.' }),
     ),
     tabBar,
     section('Cases', `${items.length} shown`, body),
@@ -675,8 +684,8 @@ function distinctApprovalsByInvoice(approvals, orgId) {
 
 function actionLabel(action) {
   const capability = action.request && action.request.capability;
-  if (capability === 'bill.batch_hold') return 'Wider batch hold';
-  if (capability === 'bill.release') return 'Release hold';
+  if (capability === 'bill.batch_hold') return 'Batch hold';
+  if (capability === 'bill.release') return 'Hold release';
   if (capability === 'bill.hold') return 'Invoice hold';
   return capability || 'Action';
 }
@@ -693,19 +702,19 @@ function decisionSheet(action, item, drafts) {
   const reasonId = `decision-reason-${action.action_id}`;
   const textarea = el('textarea', {
     id: reasonId, maxlength: '400',
-    placeholder: wider ? 'Reason for approving or declining the wider request' : 'Reason for your decision',
+    placeholder: wider ? 'Reason for approving or declining the batch hold' : 'Reason for your decision',
     'aria-label': 'Decision reason',
   });
   textarea.value = draft && typeof draft.body.reason === 'string' ? draft.body.reason : '';
   const targets = action.request && Array.isArray(action.request.target_names)
     ? action.request.target_names.join(', ') : 'unknown';
   const parts = [
-    el('p', { class: 'row-title', text: `${actionLabel(action)} - ${action.status}` }),
+    el('p', { class: 'row-title', text: `${actionLabel(action)} - ${plainText(action.status)}` }),
     el('p', {
       class: 'row-sub',
-      text: `${wider ? `Wider targets: ${targets}. A wider request never auto-runs.` : `Target: ${targets}.`}${action.reason ? ` Reason: ${action.reason}.` : ''} ${nextDecisionText({ actions: [action] })}`,
+      text: `${wider ? `Targets: ${targets}.` : `Target: ${targets}.`}${action.reason ? ` Reason: ${plainText(action.reason)}.` : ''} ${nextDecisionText({ actions: [action] })}`,
     }),
-    el('p', { class: 'hint', text: 'One decision only. Silence grants nothing and sends no write.' }),
+    el('p', { class: 'hint', text: 'The request stays pending until someone decides.' }),
   ];
   if (state.me.can_write && !mine) {
     parts.push(el('label', { for: reasonId, text: 'Decision reason' }));
@@ -714,20 +723,20 @@ function decisionSheet(action, item, drafts) {
       el('button', { class: 'button', type: 'button', text: 'Approve once', onclick: () => { void decideAction(action, 'approve', textarea.value); } }),
       el('button', { class: 'button danger', type: 'button', text: 'Decline with reason', onclick: () => { void decideAction(action, 'decline', textarea.value); } }),
       el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveDecisionDraft(action, textarea.value); } }),
-      draft ? el('span', { class: 'hint', text: `Saved draft revision ${draft.draft_revision}${draft.object_changed ? ' - object changed since saved' : ''}` }) : null,
+      draft ? el('span', { class: 'hint', text: `Draft saved, revision ${draft.draft_revision}${draft.object_changed ? ', request changed since' : ''}` }) : null,
     ));
   } else if (mine) {
-    parts.push(el('p', { class: 'empty', text: 'Requested by you. A different lab member must approve once or decline with a reason.' }));
+    parts.push(el('p', { class: 'empty', text: 'You requested this, so another lab member has to decide.' }));
     if (state.me.can_write) {
-      parts.push(el('label', { for: reasonId, text: 'Your decision draft' }));
+      parts.push(el('label', { for: reasonId, text: 'Your notes' }));
       parts.push(textarea);
       parts.push(el('div', { class: 'decision-actions' },
         el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveDecisionDraft(action, textarea.value); } }),
-        draft ? el('span', { class: 'hint', text: `Saved draft revision ${draft.draft_revision}${draft.object_changed ? ' - object changed since saved' : ''}` }) : null,
+        draft ? el('span', { class: 'hint', text: `Draft saved, revision ${draft.draft_revision}${draft.object_changed ? ', request changed since' : ''}` }) : null,
       ));
     }
   } else {
-    parts.push(el('p', { class: 'empty', text: 'Read-only role cannot decide.' }));
+    parts.push(el('p', { class: 'empty', text: 'Your role is read only. An operator or owner can decide.' }));
   }
   return el('div', { class: 'decision-sheet' }, parts);
 }
@@ -749,7 +758,7 @@ async function saveDecisionDraft(action, text) {
     setNotice(errorMessage(result, 'The decision draft could not be saved.'), 'error');
     return;
   }
-  setNotice('Decision reason saved as your private draft.', 'ok');
+  setNotice('Draft saved. Only you can see it.', 'ok');
   await rerender();
 }
 
@@ -770,8 +779,8 @@ async function decideAction(action, decision, reason) {
   }
   setNotice(
     decision === 'decline'
-      ? 'Request declined with reason. No action was sent.'
-      : 'Request approved once. Authorized work is queued for the Copperline connector.',
+      ? 'Request declined.'
+      : 'Request approved. The action is queued.',
     'ok',
   );
   await rerender();
@@ -787,7 +796,7 @@ function widerRequestForm(item, firstApproval, approvals) {
     .filter((name) => name !== item.scope.native_invoice_id);
   const peerDefault = peerNames[0] || '';
   return el('details', { class: 'decision-sheet' },
-    el('summary', { text: 'Request wider batch hold (waits for another operator)' }),
+    el('summary', { text: 'Request a batch hold' }),
     el('form', {
       class: 'form',
       onsubmit: (event) => {
@@ -796,24 +805,24 @@ function widerRequestForm(item, firstApproval, approvals) {
         const secondRevision = event.currentTarget.elements.second_revision.value.trim();
         const peerName = event.currentTarget.elements.peer_name.value.trim();
         if (!secondName || !secondRevision || !peerName) {
-          setNotice('Enter the second target, its revision and a separate legitimate peer invoice.', 'error');
+          setNotice('Enter the second invoice, its revision and a peer invoice.', 'error');
           return;
         }
         if (secondName === item.scope.native_invoice_id || peerName === secondName || peerName === item.scope.native_invoice_id) {
-          setNotice('The wider targets and peer must be distinct invoice names.', 'error');
+          setNotice('Use three different invoices: two to hold and one peer.', 'error');
           return;
         }
         void requestWiderHold(item, firstApproval, secondName, secondRevision, peerName);
       },
     },
-    el('label', { for: 'wider-second', text: 'Second target invoice' }),
-    el('input', { id: 'wider-second', name: 'second_name', maxlength: '140', required: 'required', placeholder: 'Second invoice under the same changed payee' }),
-    el('label', { for: 'wider-second-revision', text: 'Second target revision' }),
+    el('label', { for: 'wider-second', text: 'Second invoice to hold' }),
+    el('input', { id: 'wider-second', name: 'second_name', maxlength: '140', required: 'required', placeholder: 'Invoice with the same changed payee' }),
+    el('label', { for: 'wider-second-revision', text: 'Second invoice revision' }),
     el('input', { id: 'wider-second-revision', name: 'second_revision', maxlength: '120', required: 'required', value: firstApproval.evidence.invoice_revision }),
-    el('label', { for: 'wider-peer', text: 'Legitimate peer invoice (not a target)' }),
+    el('label', { for: 'wider-peer', text: 'Peer invoice' }),
     el('input', { id: 'wider-peer', name: 'peer_name', maxlength: '140', required: 'required', value: peerDefault, placeholder: 'Invoice that must stay payable' }),
-    el('p', { class: 'hint', text: 'A wider request never runs by itself. It waits at awaiting decision with reason wider_scope_requires_operator until another operator approves once or declines with a reason.' }),
-    el('div', { class: 'actions' }, el('button', { class: 'button secondary', type: 'submit', text: 'Request wider batch hold' })),
+    el('p', { class: 'hint', text: 'Another operator must approve this before the hold is placed.' }),
+    el('div', { class: 'actions' }, el('button', { class: 'button secondary', type: 'submit', text: 'Request batch hold' })),
     ),
   );
 }
@@ -843,10 +852,10 @@ async function requestWiderHold(item, firstApproval, secondName, secondRevision,
     },
   });
   if (!result.ok) {
-    setNotice(errorMessage(result, 'The wider request could not be created.'), 'error');
+    setNotice(errorMessage(result, 'The batch hold request could not be created.'), 'error');
     return;
   }
-  setNotice('Wider request waits for another operator. Nothing was sent.', 'ok');
+  setNotice('Batch hold requested. Another operator must approve it.', 'ok');
   await rerender();
 }
 
@@ -861,7 +870,7 @@ function caseActionSection(item, obligation, approvals, drafts) {
   if (!hold && canWrite) {
     const approval = latestInvoiceApproval(approvals, item);
     if (!approval) {
-      parts.push(el('p', { class: 'empty', text: 'Record independent approval evidence for this invoice before requesting a hold.' }));
+      parts.push(el('p', { class: 'empty', text: 'This invoice needs independent approval evidence before you can request a hold.' }));
     } else {
       parts.push(el('form', {
         class: 'form',
@@ -869,15 +878,15 @@ function caseActionSection(item, obligation, approvals, drafts) {
           event.preventDefault();
           const peerName = event.currentTarget.elements.peer_name.value.trim();
           if (!peerName) {
-            setNotice('Enter the legitimate peer invoice name.', 'error');
+            setNotice('Enter a peer invoice.', 'error');
             return;
           }
           void requestHold(item, approval, peerName);
         },
       },
-      el('label', { for: 'hold-peer', text: 'Legitimate peer invoice' }),
+      el('label', { for: 'hold-peer', text: 'Peer invoice' }),
       el('input', { id: 'hold-peer', name: 'peer_name', maxlength: '140', required: 'required', placeholder: 'Invoice that must stay payable' }),
-      el('p', { class: 'hint', text: `Approval evidence ${approval.approval_ref} at revision ${approval.evidence.invoice_revision}. The request waits for a different lab member to approve before any work is queued.` }),
+      el('p', { class: 'hint', text: `Based on approval ${approval.approval_ref}, invoice revision ${approval.evidence.invoice_revision}. Another lab member must approve the hold.` }),
       el('div', { class: 'actions' }, el('button', { class: 'button', type: 'submit', text: 'Request invoice hold' })),
       ));
     }
@@ -886,7 +895,7 @@ function caseActionSection(item, obligation, approvals, drafts) {
   if (canWrite && firstApproval) {
     parts.push(widerRequestForm(item, firstApproval, approvals));
   }
-  return section('Obligation', hold ? `Action ${hold.status}` : (waiting.length ? `Action ${waiting[waiting.length - 1].status}` : 'Awaiting request'), parts);
+  return section('Response', hold ? capitalize(plainText(hold.status)) : (waiting.length ? capitalize(plainText(waiting[waiting.length - 1].status)) : 'No action requested'), parts);
 }
 
 async function requestHold(item, approval, peerName) {
@@ -912,7 +921,7 @@ async function requestHold(item, approval, peerName) {
     setNotice(errorMessage(result, 'The hold request could not be created.'), 'error');
     return;
   }
-  setNotice('Hold requested. A different lab member must approve it.', 'ok');
+  setNotice('Hold requested. Another lab member must approve it.', 'ok');
   await rerender();
 }
 
@@ -924,12 +933,12 @@ function caseStateSection(item, caseState, pausesState) {
   const incident = stateData.incident || {};
   const waiting = Array.isArray(stateData.waiting_action_ids) ? stateData.waiting_action_ids : [];
   const rows = [
-    el('dt', { text: 'Freshness' }), el('dd', { text: stateData.stale ? `Stale - source last read ${shownTime(stateData.source_read_at)}` : `Fresh - source read ${shownTime(stateData.source_read_at)}` }),
-    el('dt', { text: 'Defender' }), el('dd', { text: `${stateData.defender_connection || 'unknown'}${stateData.defender_down ? ' - down' : ''}` }),
+    el('dt', { text: 'Source data' }), el('dd', { text: stateData.stale ? `Out of date, last read ${shownTime(stateData.source_read_at)}` : `Current, last read ${shownTime(stateData.source_read_at)}` }),
+    el('dt', { text: 'Defender' }), el('dd', { text: `${capitalize(plainText(stateData.defender_connection || 'unknown'))}${stateData.defender_down ? ' (down)' : ''}` }),
     el('dt', { text: 'Waiting on decision' }), el('dd', { text: stateData.worker_waiting_on_decision ? `Yes - ${waiting.join(', ') || 'action pending'}` : 'No' }),
-    el('dt', { text: 'Incident' }), el('dd', { text: incident.sustained ? `Sustained (${(incident.basis || []).join(', ')})` : 'Not sustained' }),
-    el('dt', { text: 'Local pause' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : 'Not paused' }),
-    el('dt', { text: 'Global pause' }), el('dd', { text: globalPause ? `Paused by ${globalPause.paused_by} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : 'Not paused' }),
+    el('dt', { text: 'Incident' }), el('dd', { text: incident.sustained ? `Ongoing (${(incident.basis || []).map(plainText).join(', ')})` : 'No ongoing incident' }),
+    el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : 'Running' }),
+    el('dt', { text: 'Lab automation' }), el('dd', { text: globalPause ? `Paused by ${globalPause.paused_by} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : 'Running' }),
   ];
   const controls = [];
   if (state.me.can_write) {
@@ -939,18 +948,18 @@ function caseStateSection(item, caseState, pausesState) {
         : pauseForm('pause', 'case', item.case_id, 'Pause case', true),
       globalPause
         ? (state.me.role === 'owner'
-          ? pauseForm('resume', 'global', null, 'Resume global pause', true)
-          : el('span', { class: 'hint', text: 'Only the lab owner can resume a global pause.' }))
+          ? pauseForm('resume', 'global', null, 'Resume all work', true)
+          : el('span', { class: 'hint', text: 'Only the lab owner can lift a lab-wide pause.' }))
         : pauseForm('pause', 'global', null, 'Pause all work', true),
     ));
   } else if (local || globalPause) {
-    controls.push(el('p', { class: 'hint', text: 'Read-only role cannot change pauses.' }));
+    controls.push(el('p', { class: 'hint', text: 'Your role is read only. An operator or owner can change this.' }));
   }
   return section('Case state', `Checked ${formatTime(stateData.checked_at)}`, [el('dl', { class: 'kv' }, rows), ...controls]);
 }
 
 function precedentCheckView(check) {
-  if (!check) return el('p', { class: 'empty', text: 'No precedent check run yet. A saved precedent helps on a match, not after a material change.' });
+  if (!check) return el('p', { class: 'empty', text: 'Check whether an earlier decision applies to this case.' });
   const matched = Array.isArray(check.matched) ? check.matched : [];
   const invalidated = Array.isArray(check.invalidated) ? check.invalidated : [];
   return el('div', { class: 'stack' },
@@ -958,13 +967,13 @@ function precedentCheckView(check) {
       ? el('div', {},
         el('p', { class: 'row-title', text: `Matched precedents (${matched.length})` }),
         matched.map((entry) => el('p', { class: 'row-sub', text: `${entry.precedent_id} revision ${entry.revision}: ${entry.instruction} Exception: ${entry.exception}` })))
-      : el('p', { class: 'empty', text: 'No precedent matched.' }),
+      : el('p', { class: 'empty', text: 'No matching precedents.' }),
     invalidated.length
       ? el('div', {},
-        el('p', { class: 'row-title', text: `Invalidated by changed facts (${invalidated.length})` }),
-        invalidated.map((entry) => el('p', { class: 'row-sub', text: `${entry.precedent_id} revision ${entry.revision}: ${entry.reason} (${(entry.changed_facts || []).join(', ')}) - ${entry.detail}` })))
+        el('p', { class: 'row-title', text: `No longer apply (${invalidated.length})` }),
+        invalidated.map((entry) => el('p', { class: 'row-sub', text: `${entry.precedent_id} revision ${entry.revision}: ${plainText(entry.reason)} (${(entry.changed_facts || []).map(plainText).join(', ')}) - ${entry.detail}` })))
       : null,
-    el('p', { class: 'hint', text: 'Precedents are saved context only. They never grant authority.' }),
+    el('p', { class: 'hint', text: 'Use precedents as guidance. Permissions come from standing grants.' }),
   );
 }
 
@@ -979,7 +988,7 @@ async function runPrecedentCheck(caseId, identities) {
     return;
   }
   state.precedentCheck = result.data;
-  setNotice(`Precedent check: ${result.data.matched.length} matched, ${result.data.invalidated.length} invalidated by changed facts.`, 'ok');
+  setNotice(`Precedent check: ${result.data.matched.length} matched, ${result.data.invalidated.length} no longer apply.`, 'ok');
   await rerender();
 }
 
@@ -1013,7 +1022,7 @@ function findingsSection(findings) {
       el('p', { class: 'row-sub', text: `${finding.observed_behavior} Why: ${finding.why} Uncertainty: ${finding.uncertainty}` }),
       el('p', { class: 'row-sub', text: `By ${finding.authored_by} at ${formatTime(finding.recorded_at)}${finding.corrects_finding_id ? ` - corrects ${finding.corrects_finding_id}` : ''}` }),
     ]))
-    : el('p', { class: 'empty', text: 'No analyst findings recorded for this case yet.' });
+    : el('p', { class: 'empty', text: 'No analyst findings yet.' });
   return section('Analyst findings', `${list.length} recorded`, body);
 }
 
@@ -1046,12 +1055,12 @@ function renderCase(data, ctx) {
     el('dt', { text: 'Case ID' }), el('dd', { class: 'mono', text: item.case_id }),
   );
 
-  const evidenceSection = section('Evidence', evidenceRef ? 'Linked observation' : 'None linked',
+  const evidenceSection = section('Evidence', evidenceRef ? `${item.evidence_refs.length} linked` : 'None linked',
     evidenceRef
       ? [
         el('div', { class: 'inline-form' },
           el('button', {
-            class: 'button secondary', type: 'button', text: observation ? 'Hide evidence record' : 'Show evidence record',
+            class: 'button secondary', type: 'button', text: observation ? 'Hide evidence' : 'Show evidence',
             onclick: () => {
               if (observation) {
                 state.showEvidence = false;
@@ -1066,7 +1075,7 @@ function renderCase(data, ctx) {
           ? el('pre', { class: 'record', text: JSON.stringify(observation, null, 2) })
           : null,
       ]
-      : el('p', { class: 'empty', text: 'No evidence record is linked.' }),
+      : el('p', { class: 'empty', text: 'No evidence linked.' }),
   );
 
   const historyBody = changes.length
@@ -1074,7 +1083,7 @@ function renderCase(data, ctx) {
       el('p', { class: 'row-title', text: `${change.principal_label || labels[change.principal_id] || 'Lab member'} ${changeSummary(change)}` }),
       el('p', { class: 'row-sub', text: `Revision ${change.revision} · ${formatTime(change.recorded_at)}` }),
     ]))
-    : el('p', { class: 'empty', text: 'No recorded changes.' });
+    : el('p', { class: 'empty', text: 'No changes yet.' });
 
   const resolveForm = canResolve
     ? el('form', {
@@ -1091,17 +1100,17 @@ function renderCase(data, ctx) {
       },
     },
     el('label', { for: 'resolve-reason', text: 'Resolution reason' }),
-    el('textarea', { id: 'resolve-reason', name: 'reason', maxlength: '400', required: 'required', placeholder: 'For example: Reviewed in the hosted shift and confirmed the evidence.' }),
+    el('textarea', { id: 'resolve-reason', name: 'reason', maxlength: '400', required: 'required', placeholder: 'For example: Payee change confirmed with the supplier.' }),
     el('div', { class: 'actions' },
       el('button', { class: 'button', type: 'submit', text: resolving ? 'Resolving...' : 'Resolve case', disabled: resolving ? 'disabled' : undefined }),
-      el('span', { class: 'hint', text: 'Only the case owner can resolve it. The decision is attributed to your local analyst ID.' }),
+      el('span', { class: 'hint', text: 'Your name and reason are saved in the case history.' }),
     ),
   )
     : item.status === 'resolved'
-      ? el('p', { class: 'empty', text: 'This case is resolved. Its history stays attributed to the original analyst account.' })
+      ? el('p', { class: 'empty', text: 'This case is resolved.' })
       : !state.me.can_write
-        ? el('p', { class: 'empty', text: 'Viewers cannot change cases.' })
-        : el('p', { class: 'empty', text: 'Only the case owner can resolve this open case. Another operator may take it over or hand it off.' });
+        ? el('p', { class: 'empty', text: 'Your role is read only.' })
+        : el('p', { class: 'empty', text: 'Only the case owner can resolve it. An operator can take it over.' });
 
   const canTakeOver = state.me.can_write && item.status === 'open' && item.owner !== state.me.principal_id;
   const takeoverForm = canTakeOver
@@ -1121,7 +1130,7 @@ function renderCase(data, ctx) {
     el('textarea', { id: 'takeover-reason', name: 'takeover_reason', maxlength: '400', required: 'required', placeholder: 'Why does this case need to move to you?' }),
     el('div', { class: 'actions' },
       el('button', { class: 'button secondary', type: 'submit', text: 'Take over case' }),
-      el('span', { class: 'hint', text: 'Taking over pauses automated work on this case and attributes the change to you.' }),
+      el('span', { class: 'hint', text: 'You become the owner, and automated actions on this case pause.' }),
     ))
     : null;
 
@@ -1131,17 +1140,17 @@ function renderCase(data, ctx) {
       const outputs = Array.isArray(turn.outputs) ? turn.outputs : [];
       const first = outputs[0] || {};
       return row([
-        el('p', { class: 'row-title', text: `${turn.defender_label || 'Lab defender'} - ${turn.status || 'requested'}` }),
-        el('p', { class: 'row-sub', text: `${first.observed_behavior || 'No finding text yet'} - ${formatTime(turn.created_at)} - connection ${turn.connection || 'unknown'}` }),
+        el('p', { class: 'row-title', text: `${turn.defender_label || 'Lab defender'} - ${plainText(turn.status) || 'requested'}` }),
+        el('p', { class: 'row-sub', text: `${first.observed_behavior || 'Analysis pending'} - ${formatTime(turn.created_at)} - defender ${plainText(turn.connection) || 'unknown'}` }),
         first.why ? el('p', { class: 'row-sub', text: `Why: ${first.why}` }) : null,
         first.uncertainty ? el('p', { class: 'row-sub', text: `Uncertainty: ${first.uncertainty}` }) : null,
       ]);
     })
-    : el('p', { class: 'empty', text: 'No defender turns for this case yet.' });
+    : el('p', { class: 'empty', text: 'No defender analysis for this case yet.' });
   const observeControl = canWriteObserve(evidenceRef, resolving)
     ? el('div', { class: 'inline-form' },
       el('button', {
-        class: 'button secondary', type: 'button', text: 'Ask defender to observe',
+        class: 'button secondary', type: 'button', text: 'Ask defender to review',
         onclick: () => { void requestObserveTurn(evidenceRef); },
       }))
     : null;
@@ -1152,7 +1161,7 @@ function renderCase(data, ctx) {
   if (localPause) {
     resolutionParts.push(el('p', {
       class: 'hint',
-      text: `This case is paused (${localPause.reason}). Resume the case in Case state to restore automated dispatch.`,
+      text: `This case is paused (${localPause.reason}). Resume it under Case state to restart automated actions.`,
     }));
   }
   resolutionParts.push(takeoverForm);
@@ -1167,10 +1176,10 @@ function renderCase(data, ctx) {
       el('div', { class: 'row-actions' },
         el('button', {
           class: 'button secondary', type: 'button', text: 'Open conversation',
-          title: 'Open conversation overlay (Space + /)',
+          title: 'Open conversation (Space + /)',
           onclick: (event) => { openConversationOverlay(item.case_id, event.currentTarget); },
         }),
-        el('a', { class: 'button secondary', href: `#/cases/${encodeURIComponent(item.case_id)}/conversation`, text: 'Full screen conversation' }),
+        el('a', { class: 'button secondary', href: `#/cases/${encodeURIComponent(item.case_id)}/conversation`, text: 'Full-screen conversation' }),
         el('a', { class: 'button secondary', href: '#/handoffs', text: 'Hand off shift' }),
       ),
     ),
@@ -1181,7 +1190,7 @@ function renderCase(data, ctx) {
     caseInquiriesSection(inquiries),
     caseActionSection(item, obligation, approvals, drafts),
     casePrecedentSection(item),
-    section('Lab defender turns', `${turns.length} recorded`, [].concat(turnRows, observeControl)),
+    section('Defender analysis', `${turns.length} recorded`, [].concat(turnRows, observeControl)),
     findingsSection(findings),
     section('Resolution', canResolve ? 'Owner decision' : 'Read only', resolutionParts),
     section('History', `${changes.length} changes`, historyBody),
@@ -1199,17 +1208,17 @@ function caseLinksSection(linksData) {
       const candidate = link.candidate && link.candidate.kind === 'case'
         ? `case ${link.candidate.case_id}`
         : link.candidate && link.candidate.kind === 'source_record'
-          ? `record ${link.candidate.org_id}/${link.candidate.source}/${link.candidate.native_id}`
+          ? `evidence ${link.candidate.org_id}/${link.candidate.source}/${link.candidate.native_id}`
           : 'candidate';
       return row([
-        el('p', { class: 'row-title', text: `${link.state} - ${link.reason}` }),
-        el('p', { class: 'row-sub', text: `Relation ${link.relation} from ${link.from_case_id} to ${candidate}${link.linked_case_id ? ` (linked case ${link.linked_case_id})` : ''}` }),
-        el('p', { class: 'row-sub', text: `Source refs: ${(link.source_refs || []).join(', ') || 'none'}${(link.missing_refs || []).length ? ` - missing ${link.missing_refs.join(', ')}` : ''}` }),
+        el('p', { class: 'row-title', text: `${capitalize(plainText(link.state))} - ${plainText(link.reason)}` }),
+        el('p', { class: 'row-sub', text: `${capitalize(plainText(link.relation))}: case ${link.from_case_id} to ${candidate}${link.linked_case_id ? ` (linked case ${link.linked_case_id})` : ''}` }),
+        el('p', { class: 'row-sub', text: `Sources: ${(link.source_refs || []).join(', ') || 'none'}${(link.missing_refs || []).length ? ` - missing ${link.missing_refs.join(', ')}` : ''}` }),
         el('p', { class: 'row-sub', text: `Recorded ${formatTime(link.recorded_at)}` }),
       ]);
     })
-    : el('p', { class: 'empty', text: 'No cross-case link claims recorded for this case.' });
-  return section('Cross-case links', `${list.length} recorded`, body);
+    : el('p', { class: 'empty', text: 'No related cases.' });
+  return section('Related cases', `${list.length} recorded`, body);
 }
 
 function caseInquiriesSection(inquiriesData) {
@@ -1217,27 +1226,27 @@ function caseInquiriesSection(inquiriesData) {
   const body = list.length
     ? list.map((inquiry) => {
       const parts = [
-        el('p', { class: 'row-title', text: `Inquiry ${inquiry.inquiry_id} - ${inquiry.status}` }),
+        el('p', { class: 'row-title', text: `Inquiry ${inquiry.inquiry_id} - ${plainText(inquiry.status)}` }),
         el('p', { class: 'row-sub', text: `Recorded ${formatTime(inquiry.recorded_at)} by ${inquiry.recorded_by}` }),
       ];
       for (const question of Array.isArray(inquiry.questions) ? inquiry.questions : []) {
-        parts.push(el('p', { class: 'row-sub', text: `Question ${question.question_id}: ${question.question} (${question.status})` }));
+        parts.push(el('p', { class: 'row-sub', text: `Question ${question.question_id}: ${question.question} (${plainText(question.status)})` }));
         if (question.result) {
           parts.push(el('p', { class: 'row-sub', text: `Finding: ${question.result.finding}` }));
           parts.push(el('p', { class: 'row-sub', text: `Uncertainty: ${question.result.uncertainty}` }));
-          parts.push(el('p', { class: 'row-sub', text: `Evidence refs: ${(question.result.evidence_refs || []).join(', ')}` }));
+          parts.push(el('p', { class: 'row-sub', text: `Evidence: ${(question.result.evidence_refs || []).join(', ')}` }));
         } else if (question.rejection) {
-          parts.push(el('p', { class: 'row-sub', text: `Rejected: ${question.rejection.reason}` }));
+          parts.push(el('p', { class: 'row-sub', text: `Rejected: ${plainText(question.rejection.reason)}` }));
         }
       }
       if (inquiry.synthesis) {
-        parts.push(el('p', { class: 'row-title', text: 'Synthesis' }));
+        parts.push(el('p', { class: 'row-title', text: 'Conclusion' }));
         parts.push(el('p', { class: 'row-sub', text: inquiry.synthesis.synthesis }));
-        parts.push(el('p', { class: 'row-sub', text: `Synthesized ${formatTime(inquiry.synthesis.recorded_at)} for ${(inquiry.synthesis.question_ids || []).join(', ')}` }));
+        parts.push(el('p', { class: 'row-sub', text: `Recorded ${formatTime(inquiry.synthesis.recorded_at)}, covering ${(inquiry.synthesis.question_ids || []).join(', ')}` }));
       }
       return row(parts);
     })
-    : el('p', { class: 'empty', text: 'No inquiries recorded for this case.' });
+    : el('p', { class: 'empty', text: 'No inquiries for this case.' });
   return section('Inquiries', `${list.length} recorded`, body);
 }
 
@@ -1312,7 +1321,7 @@ async function resolveCase(caseId, revision, reason) {
     await rerender();
     return;
   }
-  setNotice('Case resolved and attributed to your analyst account.', 'ok');
+  setNotice('Case resolved.', 'ok');
   await rerender();
 }
 
@@ -1326,7 +1335,7 @@ async function takeOverCase(caseId, revision, reason) {
     setNotice(errorMessage(result, 'The case could not be taken over.'), 'error');
     return;
   }
-  setNotice('Case taken over and attributed to your analyst account.', 'ok');
+  setNotice('You now own this case.', 'ok');
   await rerender();
 }
 
@@ -1337,10 +1346,10 @@ async function requestObserveTurn(evidenceRef) {
     body: { v: '1.0', request_id: requestId(), evidence_ref: evidenceRef },
   });
   if (!result.ok) {
-    setNotice(errorMessage(result, 'The defender turn could not be requested.'), 'error');
+    setNotice(errorMessage(result, 'The defender review could not be requested.'), 'error');
     return;
   }
-  setNotice('Defender turn requested for the linked evidence.', 'ok');
+  setNotice('Defender review requested.', 'ok');
   await rerender();
 }
 
@@ -1358,7 +1367,7 @@ function applyConversation(caseId, conversation) {
 function conversationThread(conversation, caseInfo) {
   const messages = conversation && Array.isArray(conversation.messages) ? conversation.messages : [];
   if (!messages.length) {
-    return el('p', { class: 'empty', text: 'No messages yet. Challenge the finding or ask what the evidence shows.' });
+    return el('p', { class: 'empty', text: 'No messages yet. Question a finding or ask what the evidence shows.' });
   }
   return el('div', { class: 'stack' }, messages.map((message) => {
     const ref = message.object_ref;
@@ -1366,7 +1375,7 @@ function conversationThread(conversation, caseInfo) {
       ? el('a', {
         class: 'ghost',
         href: `#/cases/${encodeURIComponent(message.case_id)}`,
-        text: `Cited object: ${caseInfo && caseInfo.case_id === ref ? `case ${caseInfo.scope.native_invoice_id}` : ref}`,
+        text: `About ${caseInfo && caseInfo.case_id === ref ? `case ${caseInfo.scope.native_invoice_id}` : ref}`,
       })
       : null;
     const author = message.author_id === 'lab-defender' ? 'Lab defender'
@@ -1383,17 +1392,17 @@ function conversationComposer(caseId, conversation, caseInfo) {
   const draft = conversation && conversation.draft ? conversation.draft : null;
   const textarea = el('textarea', {
     'aria-label': 'Message to Zoltra', maxlength: '2000',
-    placeholder: 'Challenge the finding or ask about the evidence. Message only.',
+    placeholder: 'Question a finding or ask about the evidence',
     oninput: (event) => { state.chatDrafts[caseId] = event.target.value; },
   });
   textarea.value = state.chatDrafts[caseId] || '';
   return el('div', { class: 'conv-compose' },
     draft && draft.object_changed
-      ? el('p', { class: 'hint', text: `Your draft is kept. The case changed since it was saved (base revision ${draft.base_revision}). Review before sending.` })
+      ? el('p', { class: 'hint', text: `Your draft is kept. The case has changed since revision ${draft.base_revision}. Review it before sending.` })
       : null,
     textarea,
     el('div', { class: 'decision-actions' },
-      el('span', { class: 'hint', text: `Scope: ${caseInfo ? caseInfo.scope.native_invoice_id : caseId}. Message only; no hidden approvals.` }),
+      el('span', { class: 'hint', text: `About ${caseInfo ? caseInfo.scope.native_invoice_id : caseId}. Approvals are made on the case page.` }),
       el('div', { class: 'decision-actions' },
         el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveChatDraft(caseId, textarea.value); } }),
         el('button', { class: 'button', type: 'button', text: 'Send message', onclick: () => { void sendChatMessage(caseId, textarea.value); } }),
@@ -1403,7 +1412,7 @@ function conversationComposer(caseId, conversation, caseInfo) {
 }
 
 function scopeSelect(cases, current, onChange) {
-  const select = el('select', { 'aria-label': 'Conversation scope', onchange: (event) => { onChange(event.target.value); } },
+  const select = el('select', { 'aria-label': 'Conversation case', onchange: (event) => { onChange(event.target.value); } },
     el('option', { value: '', text: 'Choose a case...' }),
     ...(Array.isArray(cases) ? cases : []).map((entry) => el('option', {
       value: entry.case_id,
@@ -1435,7 +1444,7 @@ async function saveChatDraft(caseId, text, silent) {
   }
   state.chatDraftMeta[caseId] = { draft_revision: result.data.draft_revision };
   state.chatDrafts[caseId] = String(text || '');
-  if (!silent) setNotice('Draft saved to this case and object.', 'ok');
+  if (!silent) setNotice('Draft saved.', 'ok');
   return true;
 }
 
@@ -1457,7 +1466,7 @@ async function sendChatMessage(caseId, text) {
   if (state.chatDraftMeta[caseId] && state.chatDraftMeta[caseId].draft_revision > 0) {
     await saveChatDraft(caseId, '', true);
   }
-  setNotice('Message sent to your private case thread. It grants no approval.', 'ok');
+  setNotice('Message sent.', 'ok');
   await refreshConversation(caseId);
   void watchDefenderReply(caseId);
 }
@@ -1601,13 +1610,13 @@ function renderConversationOverlay() {
         })
         : null,
       el('button', {
-        class: 'button secondary', type: 'button', text: 'Close', 'aria-label': 'Close conversation overlay',
+        class: 'button secondary', type: 'button', text: 'Close', 'aria-label': 'Close conversation',
         onclick: () => { closeConversationOverlay(true); },
       }),
     ),
   );
   const scope = el('div', { class: 'conv-scope' },
-    el('span', { class: 'hint', text: 'Scope' }),
+    el('span', { class: 'hint', text: 'Case' }),
     scopeSelect(overlay.cases, overlay.caseId, (value) => { void switchConversationScope(value); }),
   );
   const body = [];
@@ -1618,7 +1627,7 @@ function renderConversationOverlay() {
   } else if (!overlay.caseId) {
     body.push(el('div', { class: 'conv-thread' }, el('p', {
       class: 'empty',
-      text: 'Choose a case to open its conversation thread. Changing scope is explicit and never retargets an unsent question.',
+      text: 'Choose a case to open its conversation.',
     })));
   } else {
     body.push(el('div', { class: 'conv-thread' }, conversationThread(overlay.conversation, overlay.caseInfo)));
@@ -1647,7 +1656,7 @@ async function switchConversationScope(newCaseId) {
   if (next === overlay.caseId) return;
   if (overlay.caseId && state.chatDrafts[overlay.caseId] && state.chatDrafts[overlay.caseId].trim()) {
     await saveChatDraft(overlay.caseId, state.chatDrafts[overlay.caseId], true);
-    setNotice('Saved your draft on the previous case before changing scope.', 'ok');
+    setNotice('Your draft was saved on the previous case.', 'ok');
   }
   overlay.caseId = next;
   overlay.conversation = null;
@@ -1679,13 +1688,13 @@ async function renderConversationView(token) {
   applyConversation(caseId, convResult.data);
   const chipText = caseInfo ? `${caseInfo.scope.native_invoice_id} · case` : `Case ${caseId.slice(0, 8)}`;
   const scope = el('div', { class: 'conv-scope' },
-    el('span', { class: 'hint', text: 'Scope' }),
+    el('span', { class: 'hint', text: 'Case' }),
     scopeSelect(openCases, caseId, (value) => {
       if (!value || value === caseId) return;
       void (async () => {
         if (state.chatDrafts[caseId] && state.chatDrafts[caseId].trim()) {
           await saveChatDraft(caseId, state.chatDrafts[caseId], true);
-          setNotice('Saved your draft on the previous case before changing scope.', 'ok');
+          setNotice('Your draft was saved on the previous case.', 'ok');
         }
         window.location.hash = `#/cases/${encodeURIComponent(value)}/conversation`;
       })();
@@ -1696,10 +1705,10 @@ async function renderConversationView(token) {
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Conversation' }),
       el('h1', { text: caseInfo ? caseInfo.scope.native_invoice_id : 'Case conversation' }),
-      el('p', { text: 'Private thread for this case. Both chat views share the thread, unsent draft and cited-object links. Scope changes are explicit.' }),
+      el('p', { text: 'Your private conversation with the defender about this case.' }),
       el('div', { class: 'row-actions' },
         el('span', { class: 'conv-chip', text: chipText }),
-        el('a', { class: 'button secondary', href: `#/cases/${encoded}`, text: 'Pivot back to case' }),
+        el('a', { class: 'button secondary', href: `#/cases/${encoded}`, text: 'Open case' }),
         el('a', { class: 'button secondary', href: '#/shift', text: 'Back to Shift' }),
       ),
     ),
@@ -1728,7 +1737,7 @@ function renderSearch(data) {
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Search' }),
       el('h1', { text: 'Find evidence and cases' }),
-      el('p', { text: 'Search stays inside your lab. Results show highlights and provenance.' }),
+      el('p', { text: 'Search by invoice, record or organization.' }),
     ),
     el('form', {
       class: 'inline-form',
@@ -1790,10 +1799,10 @@ async function renderHandoffsView(token) {
           text: `${memberNames.get(handoff.created_by) || 'Lab member'} to ${receiver} · ${handoff.open_cases.length} open cases · ${handoff.waiting_decisions.length} waiting decisions · ${formatTime(handoff.created_at)}${handoff.acknowledged && handoff.acknowledgement ? ` · acknowledged ${formatTime(handoff.acknowledgement.acknowledged_at)}` : ''}`,
         }),
         (handoff.waiting_decisions || []).length
-          ? el('p', { class: 'row-sub', text: `Waiting decisions: ${handoff.waiting_decisions.map((item) => `${item.capability} ${item.action_id}`).join(', ')}` })
+          ? el('p', { class: 'row-sub', text: `Waiting decisions: ${handoff.waiting_decisions.map((item) => `${actionLabel({ request: { capability: item.capability } })} ${item.action_id}`).join(', ')}` })
           : null,
         (handoff.pauses && (handoff.pauses.global || (handoff.pauses.cases || []).length))
-          ? el('p', { class: 'row-sub', text: `Pauses: global ${handoff.pauses.global ? 'active' : 'none'}; cases ${(handoff.pauses.cases || []).map((item) => item.case_id).join(', ') || 'none'}` })
+          ? el('p', { class: 'row-sub', text: `Pauses: lab ${handoff.pauses.global ? 'paused' : 'running'}; paused cases ${(handoff.pauses.cases || []).map((item) => item.case_id).join(', ') || 'none'}` })
           : null,
       ], actions);
     })
@@ -1823,13 +1832,13 @@ async function renderHandoffsView(token) {
     el('textarea', { id: 'handoff-notes', name: 'notes', maxlength: '2000', required: 'required', placeholder: 'What should the next analyst know?' }),
     el('div', { class: 'actions' }, el('button', { class: 'button', type: 'submit', text: 'Record handoff' })),
     )
-    : el('p', { class: 'empty', text: 'Viewers cannot create handoffs.' });
+    : el('p', { class: 'empty', text: 'Your role is read only. An operator or owner can record a handoff.' });
 
   return el('div', { class: 'stack' },
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Handoffs' }),
       el('h1', { text: 'Shift handoffs' }),
-      el('p', { text: 'Handoffs keep the open cases and waiting decisions with the next analyst.' }),
+      el('p', { text: 'Pass open cases and pending decisions to the next analyst.' }),
     ),
     section('Record a handoff', state.me.can_write ? 'Operator or owner' : 'Read only', creator),
     section('Recorded handoffs', `${handoffs.length} total`, listBody),
@@ -1846,7 +1855,7 @@ async function createHandoff(receiverPrincipalId, notes) {
     setNotice(errorMessage(result, 'The handoff could not be recorded.'), 'error');
     return;
   }
-  setNotice('Handoff recorded. The receiver can acknowledge it from Handoffs.', 'ok');
+  setNotice('Handoff recorded. It is waiting for the receiver to acknowledge it.', 'ok');
   await rerender();
 }
 
@@ -1860,7 +1869,7 @@ async function acknowledgeHandoff(handoffId) {
     setNotice(errorMessage(result, 'The handoff could not be acknowledged.'), 'error');
     return;
   }
-  setNotice('Handoff acknowledged. Open cases, waiting decisions and pauses are yours now.', 'ok');
+  setNotice('Handoff acknowledged. The shift is yours.', 'ok');
   await rerender();
 }
 
@@ -1886,7 +1895,7 @@ function grantHistoryTable(revisions) {
   if (!list.length) return el('p', { class: 'empty', text: 'No revision history recorded.' });
   return el('div', { class: 'stack' }, list.slice().reverse().map((entry) => el('p', {
     class: 'row-sub',
-    text: `Rev ${entry.revision} ${entry.change_kind} by ${entry.author} at ${formatTime(entry.recorded_at)} - status ${entry.grant.status}, limit ${entry.grant.limit.max_amount} USD, until ${formatTime(entry.grant.valid_until)}${entry.grant.revoked ? `, revoked: ${entry.grant.revoked.reason}` : ''}`,
+    text: `Revision ${entry.revision}, ${plainText(entry.change_kind)} by ${entry.author} at ${formatTime(entry.recorded_at)} - status ${entry.grant.status}, limit ${entry.grant.limit.max_amount} USD, until ${formatTime(entry.grant.valid_until)}${entry.grant.revoked ? `, revoked: ${entry.grant.revoked.reason}` : ''}`,
   })));
 }
 
@@ -1895,12 +1904,12 @@ function precedentHistoryView(revisions) {
   if (!list.length) return el('p', { class: 'empty', text: 'No precedent history recorded.' });
   return el('div', { class: 'stack' }, list.slice().reverse().map((entry) => el('p', {
     class: 'row-sub',
-    text: `Rev ${entry.revision} ${entry.change_kind} by ${entry.author} at ${formatTime(entry.recorded_at)} - ${entry.instruction} (identities ${entry.identities.join(', ') || 'none'}; ${entry.valid_from} to ${entry.valid_until})${entry.revoked ? ` - revoked: ${entry.revoked.reason}` : ''}`,
+    text: `Revision ${entry.revision}, ${plainText(entry.change_kind)} by ${entry.author} at ${formatTime(entry.recorded_at)} - ${entry.instruction} (identities ${entry.identities.join(', ') || 'none'}; ${entry.valid_from} to ${entry.valid_until})${entry.revoked ? ` - revoked: ${entry.revoked.reason}` : ''}`,
   })));
 }
 
 function grantRows(auth) {
-  if (!auth.grants.length) return [el('p', { class: 'empty', text: 'No standing grants recorded.' })];
+  if (!auth.grants.length) return [el('p', { class: 'empty', text: 'No standing grants. Every action needs approval.' })];
   const canWrite = state.me.can_write;
   const rows = auth.grants.map((grant) => {
     const active = grant.status === 'active';
@@ -1914,9 +1923,9 @@ function grantRows(auth) {
           void narrowGrant(grant, event.currentTarget.elements.max_amount.value, event.currentTarget.elements.valid_until.value);
         },
       },
-      el('span', { class: 'hint', text: 'Narrow max amount (USD)' }),
+      el('span', { class: 'hint', text: 'Lower maximum amount (USD)' }),
       el('input', { name: 'max_amount', type: 'number', min: '0', step: '1', value: String(grant.limit.max_amount), 'aria-label': `Max amount for ${grant.grant_id}` }),
-      el('span', { class: 'hint', text: 'Narrow valid until (UTC ISO)' }),
+      el('span', { class: 'hint', text: 'End earlier (UTC, ISO 8601)' }),
       el('input', { name: 'valid_until', maxlength: '40', value: grant.valid_until, 'aria-label': `Valid until for ${grant.grant_id}` }),
       el('button', { class: 'button secondary', type: 'submit', text: 'Narrow grant' }),
       ));
@@ -1943,14 +1952,14 @@ function grantRows(auth) {
         el('p', { class: 'row-sub', text: `updated ${formatTime(grant.updated_at)}` }),
       ),
       el('td', {},
-        el('p', { text: `${grant.action} - ${grant.org_id} - class ${grant.invoice_class}` }),
+        el('p', { text: `${grant.action} - ${grant.org_id} - ${plainText(grant.invoice_class)}` }),
         el('p', { class: 'row-sub', text: `targets ${grant.allowed_targets.join(', ') || 'none'}` }),
-        el('p', { class: 'row-sub', text: `exclusions ${grant.exclusions.join(', ')}` }),
+        el('p', { class: 'row-sub', text: `exclusions ${grant.exclusions.map(plainText).join(', ')}` }),
       ),
       el('td', {},
         el('p', { text: `Max ${grant.limit.max_amount} USD - ${grant.limit.max_targets} target` }),
         el('p', { class: 'row-sub', text: `${formatTime(grant.valid_from)} to ${formatTime(grant.valid_until)}` }),
-        el('p', { class: 'row-sub', text: grant.evidence_condition }),
+        el('p', { class: 'row-sub', text: plainText(grant.evidence_condition) }),
       ),
       el('td', {},
         el('span', { class: `pill ${active ? 'ok' : 'danger'}`, text: grant.status }),
@@ -1983,7 +1992,7 @@ function precedentForm(auth) {
       void submitPrecedent(event.currentTarget);
     },
   },
-  el('label', { for: 'precedent-instruction', text: editing ? `Edit precedent ${editing.precedent_id} at revision ${editing.revision}` : 'Saved context instruction' }),
+  el('label', { for: 'precedent-instruction', text: editing ? `Edit precedent ${editing.precedent_id} at revision ${editing.revision}` : 'Instruction' }),
   el('textarea', { id: 'precedent-instruction', name: 'instruction', maxlength: '400', required: 'required', value: form.instruction }),
   el('label', { for: 'precedent-exception', text: 'Exception' }),
   el('textarea', { id: 'precedent-exception', name: 'exception', maxlength: '400', required: 'required', value: form.exception }),
@@ -1991,15 +2000,15 @@ function precedentForm(auth) {
   el('input', { id: 'precedent-org', name: 'org_id', maxlength: '80', required: 'required', value: form.org_id }),
   el('label', { for: 'precedent-operation', text: 'Operation' }),
   el('select', { id: 'precedent-operation', name: 'operation' },
-    el('option', { value: 'bill.hold', text: 'bill.hold', selected: form.operation === 'bill.hold' ? 'selected' : undefined })),
+    el('option', { value: 'bill.hold', text: 'Invoice hold', selected: form.operation === 'bill.hold' ? 'selected' : undefined })),
   el('label', { for: 'precedent-identities', text: 'Identities (comma separated)' }),
   el('input', { id: 'precedent-identities', name: 'identities', maxlength: '400', value: form.identities }),
-  el('label', { for: 'precedent-from', text: 'Valid from (UTC ISO)' }),
+  el('label', { for: 'precedent-from', text: 'Valid from (UTC, ISO 8601)' }),
   el('input', { id: 'precedent-from', name: 'valid_from', maxlength: '40', required: 'required', value: form.valid_from }),
-  el('label', { for: 'precedent-until', text: 'Valid until (UTC ISO)' }),
+  el('label', { for: 'precedent-until', text: 'Valid until (UTC, ISO 8601)' }),
   el('input', { id: 'precedent-until', name: 'valid_until', maxlength: '40', required: 'required', value: form.valid_until }),
   el('fieldset', { class: 'fieldset' },
-    el('legend', { text: 'Affected cases (empty means any case in the organization)' }),
+    el('legend', { text: 'Affected cases (leave empty for every case in the organization)' }),
     caseIds.length
       ? caseIds.map((id) => el('label', { class: 'check' },
         el('input', { type: 'checkbox', name: 'affected_case', value: id, checked: (form.affected_cases || []).includes(id) ? 'checked' : undefined }),
@@ -2009,7 +2018,7 @@ function precedentForm(auth) {
   ),
   el('label', { class: 'check' },
     el('input', { type: 'checkbox', name: 'narrow', checked: form.narrow ? 'checked' : undefined }),
-    el('span', { text: 'Also narrow an existing grant (restriction)' }),
+    el('span', { text: 'Also narrow a standing grant' }),
   ),
   el('label', { for: 'precedent-grant', text: 'Grant to narrow' }),
   el('select', { id: 'precedent-grant', name: 'grant_id' },
@@ -2020,14 +2029,14 @@ function precedentForm(auth) {
       selected: form.grant_id === grant.grant_id ? 'selected' : undefined,
     })),
   ),
-  el('label', { for: 'precedent-max', text: 'Restriction max amount (USD)' }),
+  el('label', { for: 'precedent-max', text: 'New maximum amount (USD)' }),
   el('input', { id: 'precedent-max', name: 'max_amount', type: 'number', min: '0', step: '1', value: form.max_amount }),
-  el('label', { for: 'precedent-restricted-until', text: 'Restriction valid until (UTC ISO, optional)' }),
+  el('label', { for: 'precedent-restricted-until', text: 'New end time (UTC, ISO 8601, optional)' }),
   el('input', { id: 'precedent-restricted-until', name: 'restricted_until', maxlength: '40', value: form.restricted_until }),
-  el('p', { class: 'hint', text: 'Preview shows matching cases and any authority narrowing before saving. A precedent never grants rights.' }),
+  el('p', { class: 'hint', text: 'Preview to see matching cases and any change to a standing grant.' }),
   el('div', { class: 'actions' },
     el('button', { class: 'button secondary', type: 'button', text: 'Preview', onclick: (event) => { void previewPrecedent(event.currentTarget.closest('form')); } }),
-    el('button', { class: 'button', type: 'submit', text: editing ? 'Save precedent revision' : 'Save context as precedent' }),
+    el('button', { class: 'button', type: 'submit', text: editing ? 'Save precedent revision' : 'Save precedent' }),
     editing ? el('button', { class: 'button secondary', type: 'button', text: 'Cancel edit', onclick: () => { state.authority.editing = null; state.authority.form = authorityDefaults(); void rerender(); } }) : null,
   ),
   );
@@ -2037,9 +2046,9 @@ function precedentPreviewView(preview) {
   if (!preview) return null;
   const effect = preview.authority_effect || {};
   return el('div', { class: 'decision-sheet' },
-    el('p', { class: 'row-title', text: `Preview: authority effect ${effect.kind || 'none'}` }),
-    el('p', { class: 'row-sub', text: effect.summary || 'No authority changes from saving this context.' }),
-    el('p', { class: 'row-sub', text: `Grants rights: no; grant ${effect.grant_id || 'none'}${effect.from_revision ? ` revision ${effect.from_revision} to ${effect.to_revision_preview}` : ''}; window ${effect.valid_from || 'unchanged'} to ${effect.valid_until || 'unchanged'}; targets removed ${(effect.targets_removed || []).join(', ') || 'none'}` }),
+    el('p', { class: 'row-title', text: `Preview: ${effect.kind && effect.kind !== 'none' ? 'narrows a standing grant' : 'no change to grants'}` }),
+    el('p', { class: 'row-sub', text: effect.summary || 'Standing grants stay as they are.' }),
+    el('p', { class: 'row-sub', text: `Grant ${effect.grant_id || 'none'}${effect.from_revision ? ` revision ${effect.from_revision} to ${effect.to_revision_preview}` : ''}; window ${effect.valid_from || 'unchanged'} to ${effect.valid_until || 'unchanged'}; targets removed ${(effect.targets_removed || []).join(', ') || 'none'}` }),
     el('p', { class: 'row-sub', text: `Matching cases: ${(preview.matching_cases || []).map((entry) => `${entry.native_invoice_id} (${entry.case_id})`).join(', ') || 'none'}` }),
   );
 }
@@ -2127,13 +2136,13 @@ function renderAuthority(auth) {
   return el('div', { class: 'stack' },
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Authority' }),
-      el('h1', { text: 'Grant and saved context' }),
-      el('p', { text: 'Standing grants decide what may run without a click. Precedents only save context; they never grant rights. Operators may narrow; the owner controls enabling and global resume.' }),
+      el('h1', { text: 'Grants and precedents' }),
+      el('p', { text: 'Standing grants set which actions can run without approval. Precedents record earlier decisions as guidance. Operators can narrow grants; only the owner can enable them or lift a lab-wide pause.' }),
     ),
     section('Standing grants', `${auth.grants.length} recorded`, grantRows(auth)),
-    section('Save context as precedent', (auth.precedents || []).length ? `${auth.precedents.length} saved` : 'None saved', [precedentForm(auth), precedentPreviewView(auth.preview)]),
+    section('New precedent', (auth.precedents || []).length ? `${auth.precedents.length} saved` : 'None saved', [precedentForm(auth), precedentPreviewView(auth.preview)]),
     section('Saved precedents', (auth.precedents || []).length ? `${auth.precedents.length} total` : 'None', precedentRows(auth)),
-    section('Recurrence check', 'Matched or invalidated by changed fact', [checkForm, precedentCheckView(state.precedentCheck)]),
+    section('Check a case against precedents', 'By identity', [checkForm, precedentCheckView(state.precedentCheck)]),
   );
 }
 
@@ -2212,7 +2221,7 @@ async function previewPrecedent(formEl) {
     return;
   }
   state.authority.preview = result.data;
-  setNotice('Precedent preview updated. Preview grants no authority.', 'ok');
+  setNotice('Preview updated.', 'ok');
   await rerender();
 }
 
@@ -2239,7 +2248,7 @@ async function submitPrecedent(formEl) {
   state.authority.editing = null;
   state.authority.form = authorityDefaults();
   state.authority.preview = null;
-  setNotice(editing ? 'Precedent revised; previous revision kept in history.' : 'Precedent saved. It records context and grants no authority.', 'ok');
+  setNotice(editing ? 'Precedent updated. The previous revision is in its history.' : 'Precedent saved.', 'ok');
   await rerender();
 }
 
@@ -2377,8 +2386,8 @@ function renderMembers(data) {
     ], controls);
   });
   const noteText = canManage
-    ? 'As lab owner you can change local ARES roles. Role changes take precedence over a new analyst default.'
-    : 'Only the lab owner can manage membership. Your controls are read-only.';
+    ? 'Manage who can view, operate and own this lab.'
+    : 'Only the lab owner can change roles.';
   return el('div', { class: 'stack' },
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Members' }),
@@ -2415,17 +2424,17 @@ function renderProfile() {
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Profile' }),
       el('h1', { text: 'Display name' }),
-      el('p', { text: 'Peers see this name across the lab. Changing it never changes who owns a case or who is recorded in audit history.' }),
+      el('p', { text: 'This is the name other lab members see. Case ownership and history stay linked to your account.' }),
     ),
-    section('Current identity', 'Server resolved',
+    section('Your account', roleLabel(me.role),
       el('dl', { class: 'kv' },
         el('dt', { text: 'Display name' }), el('dd', { text: me.display_name }),
         el('dt', { text: 'Role' }), el('dd', { text: roleLabel(me.role) }),
         el('dt', { text: 'Lab' }), el('dd', { text: me.lab_id }),
-        el('dt', { text: 'Access' }), el('dd', { text: me.can_write ? 'Read and write within your role' : 'Read only' }),
+        el('dt', { text: 'Access' }), el('dd', { text: me.can_write ? 'Read and write' : 'Read only' }),
       ),
     ),
-    section('Change display name', me.can_write ? 'Name only' : 'Read only',
+    section('Change display name', me.can_write ? null : 'Read only',
       me.can_write
         ? el('form', {
           class: 'form',
@@ -2439,9 +2448,9 @@ function renderProfile() {
             void updateDisplayName(value);
           },
         },
-        el('label', { for: 'display-name', text: 'ARES display name' }),
+        el('label', { for: 'display-name', text: 'Display name' }),
         el('input', { id: 'display-name', name: 'display_name', maxlength: '80', value: me.display_name_override || '', placeholder: me.display_name }),
-        el('p', { class: 'hint', text: 'Email addresses, account IDs and links are rejected. Role and lab cannot be changed here.' }),
+        el('p', { class: 'hint', text: 'Use a name, not an email address, account ID or link.' }),
         el('div', { class: 'actions' },
           el('button', { class: 'button', type: 'submit', text: 'Save name' }),
           el('button', {
@@ -2450,7 +2459,7 @@ function renderProfile() {
           }),
         ),
         )
-        : el('p', { class: 'empty', text: 'Viewers cannot change their profile in this slice.' }),
+        : el('p', { class: 'empty', text: 'Your role is read only, so your display name cannot be changed.' }),
     ),
   );
 }
@@ -2470,14 +2479,21 @@ async function updateDisplayName(displayName) {
 
 const COVERAGE_STATE_LABELS = {
   observed_and_detected: 'Observed and detected',
-  telemetry_present_no_detection: 'Telemetry present but no detection',
-  not_observable_in_lab: 'Not observable in this lab',
-  no_evidence_yet: 'No evidence yet',
+  telemetry_present_no_detection: 'Telemetry available',
+  not_observable_in_lab: 'No telemetry',
+  no_evidence_yet: 'No detections yet',
+};
+
+// not_observable_in_lab keeps the server's reason, which names the missing source.
+const COVERAGE_STATE_REASONS = {
+  observed_and_detected: 'Detections are linked to investigation cases.',
+  telemetry_present_no_detection: 'Telemetry is available, but nothing has been detected for this tactic.',
+  no_evidence_yet: 'No matching activity recorded.',
 };
 
 const COVERAGE_BASIS_LABELS = {
-  controlled_synthetic_fixture: 'Fixture-only controlled synthetic fixture evidence, not naturally observed production activity and not qualifying coverage',
-  lab_ingress_observations: 'Qualifying coverage over normal persisted lab ingress observations linked to investigation cases, not naturally observed production activity',
+  controlled_synthetic_fixture: 'Demo data',
+  lab_ingress_observations: 'Lab telemetry',
 };
 
 function coverageDetectionBlock(detection) {
@@ -2487,12 +2503,12 @@ function coverageDetectionBlock(detection) {
   return el('div', { class: 'coverage-detection' },
     el('p', { class: 'row-title', text: `${detection.primary_technique.id} - ${detection.primary_technique.name}` }),
     el('p', { class: 'row-sub', text: `${detection.framework} ${detection.release} - tactic ${detection.tactic.id} ${detection.tactic.name}` }),
-    el('p', { class: 'row-sub', text: `Behavior: ${detection.behavior_summary}` }),
+    el('p', { class: 'row-sub', text: `Activity: ${detection.behavior_summary}` }),
     el('p', { class: 'row-sub', text: `Why: ${detection.why}` }),
-    el('p', { class: 'row-sub', text: `Cited observed fields: ${citedText || 'none'}` }),
-    el('p', { class: 'row-sub', text: `Evidence basis: ${COVERAGE_BASIS_LABELS[detection.evidence_basis] || detection.evidence_basis}` }),
+    el('p', { class: 'row-sub', text: `Matched fields: ${citedText || 'none'}` }),
+    el('p', { class: 'row-sub', text: `Source: ${COVERAGE_BASIS_LABELS[detection.evidence_basis] || detection.evidence_basis}` }),
     el('p', { class: 'row-sub' },
-      'Linked investigation case: ',
+      'Case: ',
       el('a', {
         href: `#/cases/${encodeURIComponent(caseInfo.case_id || '')}`,
         text: `${caseInfo.case_id || 'case'} (${caseInfo.status || 'unknown'}, revision ${caseInfo.revision ?? 0})`,
@@ -2513,7 +2529,7 @@ function coverageTacticBlock(tactic) {
   if (detections.length) {
     for (const detection of detections) detailChildren.push(coverageDetectionBlock(detection));
   } else {
-    detailChildren.push(el('p', { class: 'row-sub', text: 'No resolved detections are linked to this tactic.' }));
+    detailChildren.push(el('p', { class: 'row-sub', text: 'No detections for this tactic.' }));
   }
   const telemetry = Array.isArray(tactic.telemetry_sources) ? tactic.telemetry_sources : [];
   if (telemetry.length) {
@@ -2531,11 +2547,11 @@ function coverageTacticBlock(tactic) {
   };
   toggle = el('button', {
     class: 'coverage-tactic-button', type: 'button', 'aria-expanded': 'false',
-    title: 'Show the detections, cases and source fields for this tactic',
+    title: 'Show detections, cases and telemetry for this tactic',
     onclick: onClick,
   },
   el('span', { class: 'row-title', text: `${tactic.tactic.id} - ${tactic.tactic.name}` }),
-  el('span', { class: 'row-sub', text: `${label}: ${tactic.reason}` }),
+  el('span', { class: 'row-sub', text: COVERAGE_STATE_REASONS[tactic.state] || tactic.reason }),
   );
   return el('div', {
     class: 'coverage-tactic', dataset: { tacticId: tactic.tactic.id, state: tactic.state },
@@ -2554,34 +2570,31 @@ function coverageFrameworkSection(view) {
   const detected = Array.isArray(view.observed_and_detected_tactics) ? view.observed_and_detected_tactics : [];
   const observedCount = counts.observed_and_detected || 0;
   const minimum = view.minimum_target === null || view.minimum_target === undefined
-    ? 'No minimum target applies to this catalog.'
-    : observedCount >= view.minimum_target
-      ? `Qualifying minimum target ${view.minimum_target}/${view.tactic_count} met; final V1 acceptance is recorded separately.`
-      : `Qualifying minimum target ${view.minimum_target}/${view.tactic_count} not met (${observedCount} qualifying tactics); final V1 acceptance remains open.`;
-  const headerMeta = `${observedCount}/${view.tactic_count} tactics observed and detected (qualifying coverage)`;
+    ? null
+    : `Target: ${view.minimum_target} of ${view.tactic_count} tactics (${observedCount >= view.minimum_target ? 'met' : 'not met'})`;
+  const headerMeta = `${observedCount} of ${view.tactic_count} tactics observed and detected`;
   const summary = el('div', {},
-    el('p', { class: 'hint', text: view.target_note }),
-    el('p', { class: 'row-sub', text: `Denominator ${view.tactic_count} tactics - ${minimum}` }),
-    el('p', { class: 'row-sub', text: `Observed and detected ${observedCount} - Telemetry present but no detection ${counts.telemetry_present_no_detection || 0} - Not observable in this lab ${counts.not_observable_in_lab || 0} - No evidence yet ${counts.no_evidence_yet || 0}` }),
-    el('p', { class: 'row-sub', text: `Represented tactics: ${detected.length ? detected.join(', ') : 'none'}` }),
+    minimum ? el('p', { class: 'row-sub', text: minimum }) : null,
+    el('p', { class: 'row-sub', text: `Observed and detected: ${observedCount} · Telemetry available: ${counts.telemetry_present_no_detection || 0} · No telemetry: ${counts.not_observable_in_lab || 0} · No detections yet: ${counts.no_evidence_yet || 0}` }),
+    el('p', { class: 'row-sub', text: `Detected tactics: ${detected.length ? detected.join(', ') : 'none'}` }),
   );
   const tacticBlocks = (Array.isArray(view.tactics) ? view.tactics : []).map(coverageTacticBlock);
   const unresolved = Array.isArray(view.unresolved_proposals) ? view.unresolved_proposals : [];
   const unlinked = Array.isArray(view.unlinked_mappings) ? view.unlinked_mappings : [];
   const gapBlocks = [];
   if (unresolved.length) {
-    gapBlocks.push(el('p', { class: 'row-title', text: `Unresolved proposals (not counted): ${unresolved.length}` }));
-    for (const item of unresolved) gapBlocks.push(el('p', { class: 'row-sub', text: `${item.behavior_id}: ${item.mapping.reason}` }));
+    gapBlocks.push(el('p', { class: 'row-title', text: `Unconfirmed mappings (not counted): ${unresolved.length}` }));
+    for (const item of unresolved) gapBlocks.push(el('p', { class: 'row-sub', text: `${item.behavior_id}: ${plainText(item.mapping.reason)}` }));
   }
   if (unlinked.length) {
-    gapBlocks.push(el('p', { class: 'row-title', text: `Unlinked mappings (not counted): ${unlinked.length}` }));
-    for (const item of unlinked) gapBlocks.push(el('p', { class: 'row-sub', text: `${item.behavior_id}: ${item.reason}` }));
+    gapBlocks.push(el('p', { class: 'row-title', text: `Mappings without a verified case (not counted): ${unlinked.length}` }));
+    for (const item of unlinked) gapBlocks.push(el('p', { class: 'row-sub', text: `${item.behavior_id}: ${plainText(item.reason)}` }));
   }
   const pins = el('div', { class: 'coverage-pins' },
-    el('p', { class: 'row-sub', text: `Catalog pin: ${catalog.name} ${catalog.release} (${catalog.format}) - ${catalog.tactic_count} tactics, ${catalog.technique_count} techniques` }),
-    el('p', { class: 'row-sub', text: `Source ${catalog.source_url} - sha256 ${catalog.source_sha256} - pin commit ${catalog.pin_commit}` }),
+    el('p', { class: 'row-sub', text: `Catalog: ${catalog.name} ${catalog.release} (${catalog.format}) - ${catalog.tactic_count} tactics, ${catalog.technique_count} techniques` }),
+    el('p', { class: 'row-sub', text: `Source ${catalog.source_url} - sha256 ${catalog.source_sha256} - commit ${catalog.pin_commit}` }),
     el('p', { class: 'row-sub', text: `Release ${catalog.release_url} - license ${catalog.license_url}` }),
-    el('p', { class: 'row-sub', text: `Notice: ${catalog.notice}` }),
+    el('p', { class: 'row-sub', text: catalog.notice }),
   );
   return section(`${catalog.name || view.framework} ${catalog.release || ''}`, headerMeta,
     [summary, ...tacticBlocks, ...gapBlocks, pins]);
@@ -2592,8 +2605,8 @@ async function renderCoverageView(token) {
   if (token !== state.renderToken) return null;
   const heading = el('div', { class: 'heading' },
     el('p', { class: 'eyebrow', text: 'Coverage' }),
-    el('h1', { text: 'Framework coverage' }),
-    el('p', { text: 'Two separate pinned-catalog views. Counts never combine frameworks and never equate taxonomy labels with full defense.' }),
+    el('h1', { text: 'Detection coverage' }),
+    el('p', { text: 'Detections and available telemetry by MITRE ATT&CK and ATLAS tactic.' }),
   );
   if (!result.ok || !result.data) {
     return el('div', { class: 'stack' }, heading,
@@ -2603,11 +2616,11 @@ async function renderCoverageView(token) {
   const basis = COVERAGE_BASIS_LABELS[data.evidence_basis] || data.evidence_basis;
   const scope = data.observation_scope;
   const scopeText = scope
-    ? ` Normal lab ingress records considered ${scope.normal_ingress_records}; fixture-only records excluded ${scope.fixture_records_excluded}; legacy static simulation replay records excluded ${scope.legacy_simulation_replay_records_excluded}.`
+    ? ` Records analyzed: ${scope.normal_ingress_records}. Excluded: ${scope.fixture_records_excluded} demo, ${scope.legacy_simulation_replay_records_excluded} simulation replay.`
     : '';
   const views = Array.isArray(data.views) ? data.views : [];
   return el('div', { class: 'stack' }, heading,
-    el('p', { class: 'notice', text: `Evidence basis: ${basis}.${scopeText} Qualifying coverage counts only resolved detections over normal lab ingress records linked to a persisted investigation case. Earlier static simulation replay scores, fixture-only records and taxonomy labels are not qualifying coverage or final V1 acceptance; gaps stay open.` }),
+    el('p', { class: 'notice', text: `Source: ${basis}.${scopeText} A tactic counts as detected when a detection is linked to a case.` }),
     views.map((view) => coverageFrameworkSection(view)),
   );
 }

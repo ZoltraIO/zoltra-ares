@@ -1,0 +1,43 @@
+# OpenRig daemon for the Copperline staff seats, supervised in the foreground.
+# OpenRig documents its entry as runnable under a supervisor (systemd) with the daemon in the
+# foreground; the daemon publishes its own daemon.json when no launcher is present.
+# Secret: the model key is sourced by bin/openrig-daemon-foreground.sh from the untracked
+# private/env file, never from this unit.
+# Stopping this unit stops its seats (KillMode=control-group). Seats are not auto-resumed:
+# relaunch with the fresh-seat path (rig seat launch <seat> --fresh --reason ... --json).
+
+[Unit]
+Description=ARES Copperline OpenRig daemon (staff seat control plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=copperadmin
+Group=copperadmin
+Slice=ares-agents.slice
+WorkingDirectory=/home/copperadmin/ares-p04
+Environment=HOME=/home/copperadmin
+Environment=PATH=/home/copperadmin/ares-p04/node_modules/.bin:/home/copperadmin/node24/bin:/home/copperadmin/ares-p04/hermes-venv/bin:/home/copperadmin/ares-p04/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=OPENRIG_HOME=/home/copperadmin/ares-p04/openrig
+Environment=OPENRIG_DB=/home/copperadmin/ares-p04/openrig/openrig.sqlite
+Environment=OPENRIG_HOST=127.0.0.1
+Environment=OPENRIG_BIND_HOST=127.0.0.1
+Environment=OPENRIG_PORT=7433
+Environment=OPENRIG_NO_KERNEL=1
+Environment=OPENRIG_HERMES=/home/copperadmin/ares-p04/hermes-venv/bin/hermes
+Environment=OPENRIG_TMUX_SERVER=isolated
+Environment=OPENRIG_TRANSCRIPTS_ENABLED=true
+Environment=OPENRIG_TRANSCRIPTS_PATH=/home/copperadmin/ares-p04/openrig/transcripts
+Environment=ARES_P04_WORKSPACES=/home/copperadmin/ares-p04/workspaces
+Environment=TMUX_TMPDIR=/tmp
+ExecStart=/home/copperadmin/ares-p04/bin/openrig-daemon-foreground.sh
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

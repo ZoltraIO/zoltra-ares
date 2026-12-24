@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'none'">
-  <title>ARES hosted console</title>
+  <title>ARES console</title>
   <link rel="stylesheet" href="console.css">
   <script src="console.js" defer></script>
 </head>
@@ -15,14 +15,14 @@
   <div id="signed-out" class="signed-out" hidden></div>
   <div id="app" class="app" hidden>
     <header class="top">
-      <a class="brand" href="#/shift" aria-label="ARES hosted console">
+      <a class="brand" href="#/shift" aria-label="ARES console">
         <span class="brand-mark" aria-hidden="true">A</span><span class="brand-rest">RES</span>
-        <span class="brand-sub">Hosted console</span>
+        <span class="brand-sub">Console</span>
       </a>
       <div class="top-right">
-        <button id="conversation-toggle" class="ghost" type="button" title="Open conversation overlay (Space + /)">Conversation</button>
-        <a class="ghost" href="/explore">Frozen explorer</a>
-        <a class="ghost" href="/showcase">Showcase</a>
+        <button id="conversation-toggle" class="ghost" type="button" title="Open conversation (Space + /)">Conversation</button>
+        <a class="ghost" href="/explore">Demo case</a>
+        <a class="ghost" href="/showcase">Demo data (JSON)</a>
         <span id="who" class="who"></span>
         <a id="sign-out" class="ghost" href="/auth/logout">Sign out</a>
       </div>
@@ -45,6 +45,6 @@
       </main>
     </div>
   </div>
-  <noscript><p class="page">This console needs JavaScript to show the hosted shift.</p></noscript>
+  <noscript><p class="page">Enable JavaScript to use the ARES console.</p></noscript>
 </body>
 </html>

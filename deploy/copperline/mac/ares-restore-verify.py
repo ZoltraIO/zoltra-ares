@@ -12,6 +12,12 @@ and plaintext temporary files are removed afterwards.
 A failure records environment_available=false in state/restore-status.json and
 alerts through restore_verification_failure. No partially restored system may
 accept actions; retry from another snapshot into a clean destination.
+
+A passing run without a composed-world receipt is scope=database_restore_only with
+environment_available=false. This script never starts apps, so DB row counts alone
+must not be read as an available environment. environment_available=true requires
+--composed-receipt from the Copperline composed restore run for the same snapshot
+and manifest, with every REQUIRED_COMPOSED_CHECKS entry true.
 """
 
 from __future__ import annotations
@@ -162,8 +168,8 @@ def decrypt_snapshot(gpg, env, cipher_path, plain_path):
 
 
 def extract_regular_files(plain_path, destination):
-    """Extract regular files and directories safely; symlinks are not needed."""
-    skipped_links = 0
+    """Extract regular files and directories safely. Symlinks are returned, not extracted."""
+    links = []
     destination = Path(destination)
     with tarfile.open(plain_path, "r:gz") as archive:
         for member in archive:
@@ -181,7 +187,7 @@ def extract_regular_files(plain_path, destination):
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             if member.issym():
-                skipped_links += 1
+                links.append((name, member.linkname))
                 continue
             if not member.isfile():
                 raise RestoreError(f"unexpected archive member type: {name}")
@@ -191,8 +197,33 @@ def extract_regular_files(plain_path, destination):
                 raise RestoreError(f"cannot extract {name}")
             with target.open("wb") as handle:
                 shutil.copyfileobj(source, handle)
-            os.chmod(target, 0o600)
-    return skipped_links
+            # Keep the captured permission bits. Bind-mounted scripts and configs must stay
+            # executable or readable for the container user. Owner read/write is always kept.
+            os.chmod(target, (member.mode & 0o777) | 0o600)
+    return links
+
+
+def restore_links(extract_dir, links):
+    """Recreate snapshot symlinks, but only where the target was captured in the snapshot.
+
+    Absolute host targets are looked up under the snapshot's host/ tree. A link whose target
+    was not captured is reported as unresolved and is never pointed at the live machine.
+    """
+    root = Path(extract_dir).resolve()
+    restored, unresolved = [], []
+    for rel, target in links:
+        link_path = root / rel
+        candidate = root / "host" / target.lstrip("/") if target.startswith("/") else link_path.parent / target
+        resolved = candidate.resolve(strict=False)
+        inside = resolved == root or str(resolved).startswith(str(root) + os.sep)
+        if inside and resolved.exists() and not link_path.exists() and not link_path.is_symlink():
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            relative = os.path.relpath(resolved, link_path.parent)
+            os.symlink(relative, link_path)
+            restored.append({"path": rel, "snapshot_target": target, "restored_to": relative})
+        else:
+            unresolved.append({"path": rel, "snapshot_target": target})
+    return restored, unresolved
 
 
 def wait_ready(container, check_script, timeout=150):
@@ -365,7 +396,9 @@ def restore_postgres(key, dump_path, expected, image, prefix):
         )
         require_ok(proc, f"docker run postgres for {key}")
         started = True
-        wait_ready(container, "pg_isready -U postgres -d restore")
+        # Check over TCP: the image's first-boot server listens on the socket only and is shut
+        # down before the real server starts, so a socket check can pass too early.
+        wait_ready(container, "pg_isready -h 127.0.0.1 -U postgres -d restore")
         with dump_path.open("rb") as handle:
             load = run(
                 [
@@ -500,6 +533,146 @@ def write_status(root, receipt):
     os.replace(tmp, path)
 
 
+# Checks a composed-world receipt must carry as true before the restored world may be
+# marked environment_available. Produced on the Copperline host by the composed restore
+# run (apps started, real readbacks, reconciliation, connector paused), never by DB counts.
+REQUIRED_COMPOSED_CHECKS = (
+    "apps_started",
+    "app_readback_ok",
+    "reconciliation_available",
+    "connector_paused",
+    "no_split_state_actions",
+    "native_records_match",
+    "files_and_links_restored",
+)
+REMOTE_TOOL_NAME = "ares-composed-restore.py"
+COMPOSED_TOOL = Path(__file__).resolve().parents[1] / "bin" / REMOTE_TOOL_NAME
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+
+
+def run_retrying(cmd, attempts=3, pause=10, timeout=120):
+    """Retry only transient transport failures (ssh/scp exit 255), never a remote command result."""
+    for attempt in range(attempts - 1):
+        proc = run(cmd, timeout=timeout)
+        if proc.returncode != 255:
+            return proc
+        time.sleep(pause)
+    return run(cmd, timeout=timeout)
+
+
+def wait_for_runner(popen, runner_finished, interval=30, limit=5400):
+    """Wait for the remote runner without trusting ssh to close its stream.
+
+    ssh has stayed open after the remote runner exited, which blocks a plain wait for hours. Once the
+    runner is gone, the ssh client is stopped and the receipt is fetched from the run folder instead.
+    """
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            out, err = popen.communicate(timeout=interval)
+            return out, err, popen.returncode
+        except subprocess.TimeoutExpired:
+            pass
+        if runner_finished() or time.monotonic() > deadline:
+            popen.terminate()
+            try:
+                out, err = popen.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                popen.kill()
+                out, err = popen.communicate()
+            return out, err, popen.returncode
+
+
+def run_composed_on_host(host, extract_dir, snapshot_id, manifest_sha, tool_path=COMPOSED_TOOL):
+    """Stream the verified plaintext tree to the lab host, run the composed restore there,
+    and always tear the run down. Returns (receipt dict, teardown dict)."""
+    run_id = "p15-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    base = f"$HOME/ares-restore/{run_id}"
+    remote_tool = f"{base}/{REMOTE_TOOL_NAME}"
+    receipt: dict = {"errors": ["composed restore did not run"]}
+    teardown: dict = {}
+    try:
+        prep = run_retrying(["ssh", *SSH_OPTS, host, f"umask 077 && mkdir -p {base}/snapshot && chmod 700 {base}"], timeout=60)
+        require_ok(prep, "prepare host restore dir")
+        tar = subprocess.Popen(["tar", "-C", str(extract_dir), "-cf", "-", "."], stdout=subprocess.PIPE)
+        if tar.stdout is None:
+            raise RestoreError("cannot stream the snapshot")
+        put = subprocess.run(
+            ["ssh", *SSH_OPTS, host, f"tar -C {base}/snapshot -xf -"],
+            stdin=tar.stdout, capture_output=True, timeout=1200,
+        )
+        tar.stdout.close()
+        tar.wait(timeout=60)
+        if tar.returncode != 0 or put.returncode != 0:
+            raise RestoreError("streaming the snapshot to the lab host failed")
+        copied = run_retrying(["scp", "-q", *SSH_OPTS, str(tool_path), f"{host}:ares-restore/{run_id}/{REMOTE_TOOL_NAME}"], timeout=120)
+        require_ok(copied, "copy composed restore tool")
+        remote_cmd = (
+            f"python3 {remote_tool} run --run-id {run_id} --snapshot-dir {base}/snapshot "
+            f"--snapshot-id {snapshot_id} --expect-manifest-sha {manifest_sha}"
+        )
+        popen = subprocess.Popen(
+            ["ssh", *SSH_OPTS, host, remote_cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        # "[r]un" keeps this check's own shell from matching the pattern.
+        check_cmd = f"pgrep -f '[r]un --run-id {run_id}' >/dev/null && echo running || echo done"
+        out, err, rc = wait_for_runner(
+            popen,
+            lambda: run(["ssh", *SSH_OPTS, host, check_cmd], timeout=60).stdout.strip() == "done",
+        )
+        proc = subprocess.CompletedProcess(args=remote_cmd, returncode=rc, stdout=out, stderr=err)
+        try:
+            receipt = json.loads(proc.stdout or "{}")
+        except ValueError:
+            receipt = {}
+        if "composed_world_ok" not in receipt:
+            # Stdout is lost when ssh hangs after the remote exits. The runner also keeps its receipt in
+            # the run folder, and this fetch runs before teardown moves that folder away.
+            fetched = run(["ssh", *SSH_OPTS, host, f"cat {base}/receipt.json"], timeout=120)
+            try:
+                receipt = json.loads(fetched.stdout or "{}")
+            except ValueError:
+                receipt = {}
+            if "composed_world_ok" not in receipt:
+                receipt = {"errors": [f"composed restore printed no receipt (rc={proc.returncode})"]}
+        if proc.returncode != 0 and not receipt.get("errors"):
+            receipt["errors"] = [f"composed restore rc={proc.returncode}"]
+    finally:
+        down = run_retrying(["ssh", *SSH_OPTS, host, f"python3 {remote_tool} teardown --run-id {run_id}"], timeout=900)
+        try:
+            teardown = json.loads(down.stdout or "{}")
+        except ValueError:
+            teardown = {"parse_error": True}
+        teardown["rc"] = down.returncode
+    receipt["run_id"] = run_id
+    return receipt, teardown
+
+
+def check_composed_receipt(path, snapshot, manifest_sha256):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RestoreError(f"composed-world receipt unreadable: {exc}") from exc
+    if data.get("schema") != 1:
+        raise RestoreError("composed-world receipt has an unknown schema")
+    if data.get("snapshot") != snapshot:
+        raise RestoreError("composed-world receipt is for a different snapshot")
+    if data.get("manifest_sha256") != manifest_sha256:
+        raise RestoreError("composed-world receipt manifest does not match this snapshot")
+    if data.get("composed_world_ok") is not True:
+        raise RestoreError("composed-world check did not pass")
+    checks = data.get("checks") or {}
+    failed = sorted(name for name in REQUIRED_COMPOSED_CHECKS if checks.get(name) is not True)
+    if failed:
+        raise RestoreError(f"composed-world checks not passed: {failed}")
+    return {
+        "receipt_file": path.name,
+        "receipt_sha256": sha256_file(path),
+        "checks": {name: True for name in REQUIRED_COMPOSED_CHECKS},
+        "readbacks": data.get("readbacks") or {},
+    }
+
+
 def verify_restore(args):
     root = Path(args.root)
     (root / "state").mkdir(parents=True, exist_ok=True)
@@ -539,16 +712,19 @@ def verify_restore(args):
             raise RestoreError("manifest checksum does not match snapshot.json")
         extract_dir = work / "extracted"
         extract_dir.mkdir(mode=0o700)
-        skipped_links = extract_regular_files(plain_path, extract_dir)
-        receipt["symlinks_skipped"] = skipped_links
+        snapshot_links = extract_regular_files(plain_path, extract_dir)
         plain_path.unlink()
-        extracted_files = sum(1 for p in extract_dir.rglob("*") if p.is_file())
+        extracted_files = sum(1 for p in extract_dir.rglob("*") if p.is_file() and not p.is_symlink())
         if extracted_files != summary["files"] + 2:
             raise RestoreError(
                 f"extracted file count {extracted_files} does not match manifest "
                 f"({summary['files']} listed + 2 manifest files)"
             )
         receipt["extracted_files"] = extracted_files
+        restored_links, unresolved_links = restore_links(extract_dir, snapshot_links)
+        receipt["symlinks_in_snapshot"] = len(snapshot_links)
+        receipt["symlinks_restored"] = restored_links
+        receipt["symlinks_unresolved"] = unresolved_links
         receipt["versions"] = summary.get("versions") or {}
         receipt["volumes"] = {
             key: value.get("files", 0)
@@ -566,6 +742,9 @@ def verify_restore(args):
             dump_path = extract_dir / dump_rel
             if not dump_path.is_file():
                 raise RestoreError(f"dump missing after extract: {dump_rel}")
+            users_rel = info.get("users_dump")
+            if users_rel and not (extract_dir / users_rel).is_file():
+                raise RestoreError(f"database accounts dump missing after extract: {users_rel}")
             expected = counts.get(key) or {}
             if info.get("engine") == "mariadb":
                 db_results[key] = restore_mariadb(
@@ -607,8 +786,34 @@ def verify_restore(args):
                 list((native_dir).glob("*/accepted.json")) if native_dir.is_dir() else []
             ),
         }
+        # DB-level and file-level checks passed. That is NOT the same as a running
+        # environment: nothing here starts an app, reconciles, or reads back an API.
         receipt["restore_ok"] = True
-        receipt["environment_available"] = True
+        receipt["scope"] = "database_restore_only"
+        receipt["environment_available"] = False
+        receipt["environment_unavailable_reason"] = (
+            "Database, file and ledger checks passed. No composed-world check was "
+            "accepted for this snapshot, so the restored world is not available to act on."
+        )
+        composed_path = None
+        if getattr(args, "composed_host", None):
+            composed, teardown = run_composed_on_host(
+                args.composed_host, extract_dir, entry.name, summary["manifest_sha256"]
+            )
+            receipt["composed_teardown"] = teardown
+            composed_path = root / "state" / f"composed-{composed['run_id']}.json"
+            composed_path.write_text(json.dumps(composed, indent=1, sort_keys=True) + "\n")
+            os.chmod(composed_path, 0o600)
+            receipt["composed_run"] = composed["run_id"]
+        elif args.composed_receipt:
+            composed_path = Path(args.composed_receipt)
+        if composed_path is not None:
+            receipt["composed_world"] = check_composed_receipt(
+                composed_path, entry.name, summary["manifest_sha256"]
+            )
+            receipt["scope"] = "composed_world"
+            receipt["environment_available"] = True
+            receipt["environment_unavailable_reason"] = None
         receipt["completed_at"] = iso_now()
         write_status(root, receipt)
         return receipt, None
@@ -646,6 +851,18 @@ def main():
     parser.add_argument("--mariadb-image", default=DEFAULT_MARIADB_IMAGE)
     parser.add_argument("--postgres-image", default=DEFAULT_POSTGRES_IMAGE)
     parser.add_argument("--output", default=None)
+    parser.add_argument(
+        "--composed-receipt",
+        default=None,
+        help="composed-world receipt from the Copperline composed restore run; "
+        "without it the receipt stays database_restore_only with environment_available=false",
+    )
+    parser.add_argument(
+        "--composed-host",
+        default=None,
+        help="ssh host alias (e.g. copperline): stream the verified snapshot there, run the "
+        "composed world restore, tear it down, and set environment_available only from its receipt",
+    )
     args = parser.parse_args()
     if not args.gpg:
         for candidate in ("/opt/homebrew/bin/gpg", "/usr/local/bin/gpg"):

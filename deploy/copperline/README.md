@@ -22,11 +22,14 @@ operator project directory on the host in untracked files with mode 0600.
 | `host/journald.conf` | Journald retention cap (1 GB, 30 days). |
 | `bin/bench-start.sh` | Starts one Frappe/ERPNext bench container with the flow server and gunicorn in the foreground so Docker log rotation bounds its output. |
 | `bin/ares-host-status.py` | Read-only host snapshot: disk/inodes, OOM journal lines, Compose containers and limits/health, systemd units, Hermes timer jobs, crontab, host worker processes and OpenRig port. |
-| `bin/ares-backup-export.py` | Streams one consistent encrypted-ready backup tar.gz to stdout. |
+| `bin/ares-backup-export.py` | Streams one consistent encrypted-ready backup tar.gz to stdout. Restarts netns dependents (`NETNS_DEPENDENTS`) after their owner restarts. |
+| `bin/ares-composed-restore.py` | Host-side builder of one isolated copy of the compose world from a verified snapshot, with readbacks, isolation checks and teardown. |
+| `bin/openrig-daemon-foreground.sh` | Foreground OpenRig daemon entry for systemd. Sources the private env file without printing it. |
+| `systemd/` | Slice and service units for the OpenRig daemon, connector worker and settlement worker (P15). |
 | `mac/ares-alert` | The single alert sink. Writes JSONL history, system log and a desktop notification. |
 | `mac/ares-hostwatch.py` | Runs every 5 minutes, reads the host snapshot over SSH and evaluates the alert categories. |
 | `mac/ares-backup.py` | Daily off-host encrypted backup with manifest/checksum verification, retention and failure alerts. |
-| `mac/ares-restore-verify.py` | Rehearses a restore of one encrypted snapshot into isolated local Docker containers and compares restored counts. |
+| `mac/ares-restore-verify.py` | Rehearses a restore of one encrypted snapshot into isolated local Docker containers and compares restored counts. `--composed-host` builds the isolated composed world on the host and sets availability only from its receipt. |
 | `mac/install-mac.py` | Installs the Mac scripts and renders/bootstraps the two `launchd` agents. |
 | `mac/com.ares.copperline.hostwatch.plist.in` | Watcher launchd template (every 300 seconds). |
 | `mac/com.ares.copperline.backup.plist.in` | Backup launchd template (daily 03:15 local time). |
@@ -79,11 +82,16 @@ the planning envelope:
 | Group | Memory ceiling | CPU ceiling | CPU shares |
 |---|---:|---:|---:|
 | P03 and P09 ERPNext benches, MariaDB and Redis | 6.75 GiB | 3.68 cores | 1024 DB/app, 512 Redis |
-| Zammad, PostgreSQL, Redis and memcached | 9 GiB | 1.9 cores | 768 DB/app, 512 cache |
+| Zammad, PostgreSQL, Redis, memcached and Elasticsearch | 9 GiB | 2.35 cores | 768 DB/app, 512 cache |
 | Kill Bill, Formance and their databases | 4 GiB | 2.0 cores | 768 |
 | Stalwart and Mailpit | 1.5 GiB | 1.0 core | 512, 256 |
 | P09 bridge database | 0.375 GiB | 0.25 core | 512 |
 | P04 PostgreSQL (agent state database) | 0.5 GiB | 0.25 core | 128 |
+
+Zammad's Redis is capped at 0.5 core. At 0.15 core its event loop starved under
+shared host load, and Zammad's Rails maintenance thread and scheduler died on
+Redis read timeouts. Do not lower it to fix a memory or CPU alarm without
+re-running the search and identity proofs.
 
 Business databases and applications have higher CPU shares than P04 and the
 mail sink. Host worker processes (connector, settlement worker, OpenRig daemon
@@ -164,6 +172,10 @@ waits for health:
 - MariaDB exports: P03 ERPNext (`org_a`, `org_b`, `copperline_operator`),
   P09 ERPNext (`copperline_operator`) and Kill Bill (`killbill`, `kaui`) via
   `mariadb-dump --single-transaction --routines --triggers --events`.
+  Each MariaDB container also exports its database accounts, host patterns and
+  grants with `mariadb-dump --system=users` (`db/<key>.users.sql`, password
+  hashes included, no table data). Without it, a restored app cannot log in to
+  its own database.
 - PostgreSQL exports: Zammad, Formance, P09 bridge (MVCC dump, worker not
   stopped) and P04 over its private Unix socket via `pg_dump --no-owner
   --no-privileges`.
@@ -206,6 +218,39 @@ compares real restored table and row counts with `MANIFEST.json`
 table counts, and checks connector native-state ledgers are present. All
 throwaway containers and plaintext temporary files are removed afterwards.
 
+A passing database-only run is labelled `scope: database_restore_only` with
+`environment_available: false`. Row counts, file checksums and ledgers prove
+the data restores; they do not start an app, so they never make the world
+available.
+
+`environment_available: true` needs a composed-world run. With
+`--composed-host copperline` the verifier streams the verified plaintext tree
+to the lab host, and `bin/ares-composed-restore.py run` builds one isolated
+copy of the compose world:
+
+- every volume and network is named `ares-restore-<run>-<name>`, networks are
+  `internal`, and no restored service publishes a host port;
+- bind mounts are rewritten to the snapshot's own copies. A bind that would
+  point at live state is refused, and the Postgres socket dir is replaced by a
+  run-local one, so the live OpenRig socket is never shared;
+- database dumps load into fresh database containers, and the same row counts
+  are checked against `state_counts`. Database accounts load first. Their IPv4
+  host patterns become `%` because the isolated network has new addresses, and
+  every application account from the dump must exist afterwards;
+- apps start and readbacks run (Keycloak discovery, Zammad HTTP, ERPNext ping,
+  Formance ledger health, healthchecks of the rest). Elasticsearch is excluded:
+  it is derived search state and is rebuilt only in the live world;
+- the connector is not part of the compose project and is never started;
+- teardown removes only the run's containers, volumes and networks, and moves
+  the plaintext run directory into the junk drawer on the host. Nothing is
+  deleted.
+
+The verifier accepts the composed result only when every required check in
+`REQUIRED_COMPOSED_CHECKS` is true for the same snapshot and manifest. The
+runner also keeps its receipt as `receipt.json` in its run folder. If the ssh
+stream stays open after the remote run has ended, the verifier stops that
+client and reads the saved receipt before teardown.
+
 A failure writes `state/restore-status.json` with `restore_ok: false` and
 `environment_available: false`, and alerts through
 `restore_verification_failure`. While that status is unavailable, the
@@ -247,16 +292,43 @@ checksum verification, tamper rejection, hostwatch check thresholds and
 dedupe, the alert sink, host-status parsing, export copy/filter/SQLite and
 manifest helpers, restore helpers, and launchd template rendering.
 
+## Staff identity, search and supervised host services (P15)
+
+- **Keycloak 26.8.3** (pinned digest) with its own PostgreSQL. Realm
+  `copperline-staff` and public PKCE client `zammad-staff` back Zammad's native
+  OIDC sign-in. Keycloak shares the Zammad railsserver network namespace
+  (`network_mode: service:ares-p03-zammad-railsserver`) so the lab issuer
+  `https://127.0.0.1:18185/realms/copperline-staff` resolves inside Zammad.
+  Restarting the railsserver container detaches Keycloak from the new namespace,
+  so Keycloak must be restarted with it. The backup export does this itself
+  (`NETNS_DEPENDENTS`).
+- **Zammad search** runs on pinned Elasticsearch 9.6.0 with `zammad-scheduler`
+  for background index updates. Native ticket search and global search return
+  new tickets from Zammad's own API.
+- **Lab TLS material** (Keycloak certificate and the Zammad CA bundle) lives in
+  read-only volumes that the snapshot archives as `keycloak_tls` and `zammad_ca`.
+  A restored world cannot start Keycloak without them.
+- **Offboarding proof.** Keycloak logout-all and user disable revoke the
+  Zammad session, and a fresh sign-in is refused while other agents keep
+  signing in. The proof uses a dedicated test user, never the connector's
+  account.
+- **Host services under systemd.** `ares-openrig-daemon.service` runs in
+  `ares-agents.slice` (6 GB, 3 cores). `ares-connector-worker.service` and
+  `ares-settlement-worker.service` run in `ares-connector.slice` (512 MB,
+  0.5 core). Each unit uses `Restart=always`. The daemon starts through
+  `bin/openrig-daemon-foreground.sh`, which sources the private env file without
+  printing it. Seats still need the fresh-seat recovery; agent sessions are not
+  resumed.
+
 ## Known limits and remaining gaps
 
-- Zammad search (Elasticsearch) is not enabled in this deployment. The
-  required search service and `vm.max_map_count` tuning remain a gap for the
-  full Zammad workflow and are reported honestly rather than counted as proof.
-- Keycloak and Nextcloud are not present in this Composed lab; identity is
-  provided by the existing ARES/Railway path.
-- Host connector, settlement worker, OpenRig daemon and Hermes timer run as
-  host processes outside Compose, so they are observed and alerted on but are
-  not cgroup-limited by this project and do not auto-start from the boot unit.
+- Zammad search runs on Elasticsearch (see P15 below). Elasticsearch is derived
+  state, is excluded from the composed restore, and is rebuilt in the live
+  world only. Search is not claimed for the restored world.
+- Nextcloud and Forgejo are not part of this lab (not required by P15).
+- The connector worker, settlement worker and OpenRig daemon are host services
+  under systemd units with cgroup caps (see P15 below). Their scheduled work is
+  observed and alerted on; agent sessions do not auto-resume after a restart.
 - Mailpit is ephemeral and not backed up by design; Stalwart's message size
   and retention settings are embedded in its RocksDB data store and are not
   modified here (image defaults: 75 MB maximum message size, 5-day queue

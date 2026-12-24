@@ -1,0 +1,11 @@
+# Budget for the Copperline connector worker and the settlement worker.
+# Spec (deployment.md planning envelope): Copperline connector 0.5 GB, up to 0.5 core.
+# The settlement worker has no separate budget in the spec, so it shares this slice.
+
+[Unit]
+Description=ARES Copperline connector and settlement workers budget (0.5 GB, 0.5 core)
+
+[Slice]
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=128

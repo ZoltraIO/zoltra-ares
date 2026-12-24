@@ -38,6 +38,12 @@ PROJECT = "ares-copperline"
 DEFAULT_OPT_HOME = Path("/opt/ares")
 DEFAULT_COMPOSE = DEFAULT_OPT_HOME / "copperline" / "compose.yaml"
 
+# Containers that share another container's network namespace (`network_mode: service:<x>`).
+# They must be restarted whenever <x> restarts, or they keep a dead namespace.
+NETNS_DEPENDENTS = {
+    "ares-p03-zammad-railsserver": ["ares-p03-keycloak"],
+}
+
 P03_DBS = ("org_a", "org_b", "copperline_operator")
 P09_DBS = ("copperline_operator",)
 KB_DBS = ("killbill", "kaui")
@@ -158,6 +164,13 @@ class Backup:
             try:
                 self.compose("start", service, timeout=120)
                 self.wait_healthy(service, timeout=timeout)
+                # A container on `network_mode: service:<x>` stays attached to the old
+                # network namespace after <x> restarts (DNS and the shared port break).
+                # Restart each such dependent so it re-joins the live namespace.
+                for dependent in NETNS_DEPENDENTS.get(service, []):
+                    log(f"re-attaching {dependent} to restarted {service}")
+                    self.compose("restart", dependent, timeout=120)
+                    self.wait_healthy(dependent, timeout=600)
             except Exception as exc:  # noqa: BLE001
                 log(f"ERROR restarting {service}: {exc}")
                 if body_error is None:
@@ -231,14 +244,33 @@ class Backup:
                     f"mariadb-dump {key} failed rc={proc.returncode}: "
                     + (tail[-1][:300] if tail else "")
                 )
+        users_rel = self.dump_mariadb_users(key, container)
         self.databases[key] = {
             "engine": "mariadb",
             "container": container,
             "databases": list(databases),
             "dump": f"db/{key}.sql",
+            "users_dump": users_rel,
             "bytes": out_path.stat().st_size,
         }
         log(f"dump {key}: {out_path.stat().st_size} bytes")
+
+    def dump_mariadb_users(self, key, container):
+        """Database accounts, host patterns and grants (with password hashes), not table data."""
+        out_path = self.stage / "db" / f"{key}.users.sql"
+        script = 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -uroot --system=users'
+        cmd = ["docker", "exec", container, "sh", "-c", script]
+        with out_path.open("wb") as handle:
+            proc = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.PIPE)
+            _, err = proc.communicate(timeout=300)
+            if proc.returncode != 0:
+                tail = err.decode("utf-8", "replace").strip().splitlines()
+                raise RuntimeError(
+                    f"mariadb users dump {key} failed rc={proc.returncode}: "
+                    + (tail[-1][:300] if tail else "")
+                )
+        log(f"dump {key} users: {out_path.stat().st_size} bytes")
+        return f"db/{key}.users.sql"
 
     def dump_postgres(self, key, container, socket=False):
         out_path = self.stage / "db" / f"{key}.sql"
@@ -497,6 +529,18 @@ class Backup:
                     ["sh", "-c", "cat /opt/zammad/VERSION 2>/dev/null || true"],
                 )
             ),
+            "p03_keycloak": first_line(
+                exec_text(
+                    "ares-p03-keycloak",
+                    ["sh", "-c", "/opt/keycloak/bin/kc.sh --version 2>/dev/null | tail -n 1"],
+                )
+            ),
+            "p03_elasticsearch": first_line(
+                exec_text(
+                    "ares-p03-zammad-elasticsearch",
+                    ["sh", "-c", "curl -s -m 5 http://127.0.0.1:9200/ | grep -o '\"number\" *: *\"[0-9.]*\"' | head -n1"],
+                )
+            ),
             "killbill_properties": first_line(
                 exec_text(
                     "ares-p09-kb-app",
@@ -647,6 +691,18 @@ class Backup:
                 "ares-p03-zammad-railsserver",
                 "/opt/zammad/storage",
             )
+
+        # P03 Keycloak staff identity: its own PostgreSQL. The dump is MVCC-consistent,
+        # so Keycloak keeps running. Realm, client, user and group state lives only here.
+        self.dump_postgres("keycloak", "ares-p03-keycloak-pg")
+        self.counts["keycloak"] = self.pg_counts(
+            "ares-p03-keycloak-pg",
+            ("realm", "client", "user_entity", "keycloak_group"),
+        )
+        # Static identity material the restored world cannot start without: the Keycloak
+        # TLS certificate and the lab CA bundle Zammad trusts. Archived read-only, no stop.
+        self.export_volume("keycloak_tls", "ares-p03-keycloak", "/opt/keycloak/conf/tls")
+        self.export_volume("zammad_ca", "ares-p03-zammad-railsserver", "/opt/zammad/ca")
 
         # P09 ERPNext.
         with self.stopped_service("ares-p09-erp-app"):

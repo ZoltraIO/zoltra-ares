@@ -239,7 +239,8 @@ services:
       retries: 5
       start_period: 10s
     mem_limit: 512m
-    cpus: 0.15
+    # 0.15 CPU starved Redis under shared load and crashed Zammad's Rails and scheduler on read timeouts.
+    cpus: 0.5
     pids_limit: 64
     cpu_shares: 512
     logging: *default-logging
@@ -317,23 +318,177 @@ services:
     networks:
       ares-p03-zammad-net:
         ipv4_address: 172.19.0.5
+    # Keycloak (network_mode below) shares this namespace, so the OIDC issuer
+    # https://127.0.0.1:18185 is the same address for Rails and the operator tunnel.
     ports:
       - "127.0.0.1:18090:3000"
+      - "127.0.0.1:18185:18185"
+    environment:
+      # Lab CA appended to the system bundle so Zammad's OIDC discovery trusts Keycloak.
+      SSL_CERT_FILE: /opt/zammad/ca/ares-lab-ca-bundle.crt
     volumes:
       - type: volume
         source: p03_zammad_storage
         target: /opt/zammad/storage
+      - type: volume
+        source: p03_zammad_ca
+        target: /opt/zammad/ca
+        read_only: true
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:3000/"]
       interval: 20s
       timeout: 5s
       retries: 6
       start_period: 90s
-    mem_limit: 6144m
-    cpus: 1.15
+    # Zammad group budget 10 GB and 2 cores: pg 2 GB + redis 0.5 + memcached 0.5 +
+    # railsserver 4 GB + scheduler 1 GB + Elasticsearch 2 GB (see services below).
+    mem_limit: 4096m
+    cpus: 0.7
     pids_limit: 512
     cpu_shares: 768
     shm_size: 64m
+    logging: *default-logging
+
+  # Zammad background jobs (search index updates, notifications, escalations). Same
+  # pinned image and env as the railsserver. Without it new tickets are not indexed.
+  ares-p03-zammad-scheduler:
+    image: zammad/zammad@sha256:1656d0b28cdccdd46f501151a4c817f3ed9e2af085d2ecda2ca240797581fc68
+    pull_policy: never
+    container_name: ares-p03-zammad-scheduler
+    restart: unless-stopped
+    user: "1000:1000"
+    working_dir: /opt/zammad
+    command: ["zammad-scheduler"]
+    env_file:
+      - path: ./private/env/ares-p03-zammad-railsserver.env
+        format: raw
+    depends_on:
+      ares-p03-zammad-railsserver:
+        condition: service_healthy
+    networks:
+      ares-p03-zammad-net: {}
+    volumes:
+      - type: volume
+        source: p03_zammad_storage
+        target: /opt/zammad/storage
+    healthcheck:
+      # The Zammad image maps `zammad-scheduler` to script/background-worker.rb as PID 1.
+      test: ["CMD-SHELL", "tr '\\0' ' ' < /proc/1/cmdline | grep -q background-worker"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    mem_limit: 1024m
+    cpus: 0.2
+    pids_limit: 256
+    cpu_shares: 256
+    logging: *default-logging
+
+  # Local Elasticsearch for Zammad ticket search. Internal network only, no host port.
+  # Upstream zammad-docker-compose uses single-node with security off; heap fixed at 1 GB.
+  ares-p03-zammad-elasticsearch:
+    image: elasticsearch@sha256:48b1ab981c4d6b5589eece05dcb26269fd4957105adcfadfca07a2c54b3f5b68
+    pull_policy: never
+    container_name: ares-p03-zammad-elasticsearch
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    networks:
+      ares-p03-zammad-net:
+        ipv4_address: 172.19.0.20
+        aliases:
+          - zammad-elasticsearch
+    volumes:
+      - type: volume
+        source: p03_zammad_es_data
+        target: /usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s'"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    mem_limit: 2048m
+    cpus: 0.35
+    pids_limit: 256
+    cpu_shares: 512
+    logging: *default-logging
+
+  # Keycloak staff identity database (its own Postgres, separate from the Zammad database).
+  ares-p03-keycloak-pg:
+    image: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    pull_policy: never
+    container_name: ares-p03-keycloak-pg
+    restart: unless-stopped
+    stop_signal: SIGINT
+    env_file:
+      - path: ./private/env/ares-p03-keycloak-pg.env
+        format: raw
+    networks:
+      ares-p03-zammad-net:
+        ipv4_address: 172.19.0.21
+        aliases:
+          - keycloak-postgresql
+    volumes:
+      - type: volume
+        source: p03_keycloak_pgdata
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    cpus: 0.3
+    pids_limit: 128
+    cpu_shares: 512
+    shm_size: 64m
+    logging: *default-logging
+
+  # Keycloak 26.8.3 staff identity (realm copperline-staff). Shares the Zammad Rails
+  # network namespace so the HTTPS issuer on 127.0.0.1:18185 is reachable from Rails.
+  # Keycloak group budget 2 GB and 1 core: Keycloak 1.5 GB + its database 0.5 GB.
+  ares-p03-keycloak:
+    image: quay.io/keycloak/keycloak@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    pull_policy: never
+    container_name: ares-p03-keycloak
+    restart: unless-stopped
+    network_mode: "service:ares-p03-zammad-railsserver"
+    command: ["start", "--health-enabled=true"]
+    env_file:
+      - path: ./private/env/ares-p03-keycloak.env
+        format: raw
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-postgresql:5432/keycloak
+      KC_HOSTNAME: https://127.0.0.1:18185
+      KC_HTTP_ENABLED: "false"
+      KC_HTTPS_PORT: "18185"
+      KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/tls/keycloak.crt
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/tls/keycloak.key
+    volumes:
+      - type: volume
+        source: p03_keycloak_tls
+        target: /opt/keycloak/conf/tls
+        read_only: true
+    depends_on:
+      ares-p03-keycloak-pg:
+        condition: service_healthy
+      ares-p03-zammad-railsserver:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/18185"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+    mem_limit: 1536m
+    cpus: 0.6
+    pids_limit: 256
+    cpu_shares: 768
     logging: *default-logging
 
   # ---------------------------------------------------------------- P09 ERPNext
@@ -894,6 +1049,18 @@ volumes:
   p04_pgdata:
     external: true
     name: ${VOL_P04_PGDATA:?preserved P04 PostgreSQL volume required}
+  p03_zammad_es_data:
+    external: true
+    name: ${VOL_ZAMMAD_ES_DATA:?Zammad Elasticsearch data volume required}
+  p03_zammad_ca:
+    external: true
+    name: ${VOL_ZAMMAD_CA:?Zammad lab CA bundle volume required}
+  p03_keycloak_pgdata:
+    external: true
+    name: ${VOL_KEYCLOAK_PGDATA:?Keycloak PostgreSQL volume required}
+  p03_keycloak_tls:
+    external: true
+    name: ${VOL_KEYCLOAK_TLS:?Keycloak TLS volume required}
 
 # Existing lab networks are external so the pinned static addresses and aliases
 # stay identical across recreates and reboots.

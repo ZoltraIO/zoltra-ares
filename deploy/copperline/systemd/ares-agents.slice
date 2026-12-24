@@ -1,0 +1,13 @@
+# Aggregate ceiling for the employee agent seats and the OpenRig daemon that runs them.
+# Spec (deployment.md planning envelope): three staff + two customer agent seats,
+# 6 GB aggregate, up to 3 cores, lower CPU weight than apps and databases.
+# Blast-radius limits, not reservations. Seats launched by the daemon inherit this slice.
+
+[Unit]
+Description=ARES agent seats aggregate budget (6 GB, 3 cores)
+
+[Slice]
+MemoryMax=6G
+CPUQuota=300%
+CPUWeight=50
+TasksMax=768

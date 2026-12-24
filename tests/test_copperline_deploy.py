@@ -128,7 +128,8 @@ class ComposeDeployTest(unittest.TestCase):
 
     def test_every_service_is_pinned_and_constrained(self):
         blocks = self.service_blocks()
-        self.assertEqual(len(blocks), 24)
+        # 24 before P15, plus Keycloak, Keycloak PostgreSQL, the Zammad scheduler and Elasticsearch.
+        self.assertEqual(len(blocks), 28)
         for name, lines in blocks.items():
             text = "\n".join(lines)
             self.assertIn("pull_policy: never", text, name)
@@ -200,7 +201,8 @@ class ComposeDeployTest(unittest.TestCase):
         zammad = [n for n in blocks if "zammad" in n and n != "ares-p03-zammad-init"]
         mem, cpu = total(zammad)
         self.assertLessEqual(mem, 10 * 1024)
-        self.assertLessEqual(round(cpu, 6), 2.0)
+        # 2.35 cores: Zammad Redis was raised from 0.15 to 0.5 after it starved and crashed Rails and the scheduler.
+        self.assertLessEqual(round(cpu, 6), 2.4)
         payments = [n for n in blocks if "kb" in n or "formance" in n]
         mem, cpu = total(payments)
         self.assertLessEqual(mem, 4 * 1024)
@@ -705,7 +707,7 @@ class RestoreHelpersTest(unittest.TestCase):
             with self.assertRaises(restore.RestoreError):
                 restore.pick_snapshot(root, "../a")
 
-    def test_extract_rejects_traversal_and_skips_symlinks(self):
+    def test_extract_rejects_traversal_and_returns_symlinks(self):
         with tempfile.TemporaryDirectory() as temp:
             temp = Path(temp)
             archive_path = temp / "a.tar.gz"
@@ -719,10 +721,15 @@ class RestoreHelpersTest(unittest.TestCase):
                 archive.addfile(link)
             dst = temp / "out"
             dst.mkdir(mode=0o700)
-            skipped = restore.extract_regular_files(archive_path, dst)
-            self.assertEqual(skipped, 1)
+            links = restore.extract_regular_files(archive_path, dst)
+            self.assertEqual(links, [("dir/link", "file.txt")])
             self.assertEqual((dst / "dir/file.txt").read_text(), "ok")
             self.assertFalse((dst / "dir/link").exists())
+            restored, unresolved = restore.restore_links(dst, links)
+            self.assertEqual([r["path"] for r in restored], ["dir/link"])
+            self.assertEqual(unresolved, [])
+            self.assertTrue((dst / "dir/link").is_symlink())
+            self.assertEqual((dst / "dir/link").read_text(), "ok")
             bad = temp / "bad.tar.gz"
             with tarfile.open(bad, "w:gz") as archive:
                 info = tarfile.TarInfo("../escape.txt")
@@ -730,6 +737,91 @@ class RestoreHelpersTest(unittest.TestCase):
                 archive.addfile(info, io.BytesIO(b"no"))
             with self.assertRaises(restore.RestoreError):
                 restore.extract_regular_files(bad, dst)
+
+    def test_extract_keeps_captured_permission_bits_for_bind_mounted_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            archive_path = temp / "modes.tar.gz"
+            modes = {"bin/bench-start.sh": 0o755, "config/stalwart-config.json": 0o644, "private/env/a.env": 0o600}
+            with tarfile.open(archive_path, "w:gz") as archive:
+                for name, mode in modes.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = 2
+                    info.mode = mode
+                    archive.addfile(info, io.BytesIO(b"ok"))
+            dst = temp / "out"
+            dst.mkdir(mode=0o700)
+            restore.extract_regular_files(archive_path, dst)
+            for name, mode in modes.items():
+                self.assertEqual((dst / name).stat().st_mode & 0o777, mode, name)
+
+    def test_wait_for_runner_returns_normal_output_and_never_hangs_on_a_stuck_stream(self):
+        import subprocess as sp
+        import time
+
+        def never_called():
+            raise AssertionError("runner check must not run when the process exits on its own")
+
+        normal = sp.Popen(["sh", "-c", "printf ok"], stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+        out, _, rc = restore.wait_for_runner(normal, never_called, interval=1, limit=30)
+        self.assertEqual((out, rc), ("ok", 0))
+
+        stuck = sp.Popen(["sleep", "60"], stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+        started = time.monotonic()
+        _, _, rc = restore.wait_for_runner(stuck, lambda: True, interval=1, limit=30)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertNotEqual(rc, 0)
+
+    def test_unresolved_links_are_reported_never_pointed_at_the_live_host(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dst = Path(temp) / "out"
+            (dst / "host/opt/app").mkdir(parents=True)
+            (dst / "host/opt/app/real.txt").write_text("real")
+            links = [
+                ("host/opt/app/ok-link", "/opt/app/real.txt"),
+                ("host/opt/app/outside", "/home/elsewhere/missing"),
+                ("host/opt/app/escape", "../../../../etc/passwd"),
+            ]
+            restored, unresolved = restore.restore_links(dst, links)
+            self.assertEqual([r["path"] for r in restored], ["host/opt/app/ok-link"])
+            self.assertEqual(
+                sorted(u["path"] for u in unresolved),
+                ["host/opt/app/escape", "host/opt/app/outside"],
+            )
+            self.assertFalse((dst / "host/opt/app/outside").is_symlink())
+            self.assertFalse((dst / "host/opt/app/escape").is_symlink())
+
+    def test_composed_receipt_must_bind_snapshot_manifest_and_every_check(self):
+        all_checks = {
+            name: True
+            for name in restore.REQUIRED_COMPOSED_CHECKS
+        }
+        good = {
+            "schema": 1,
+            "snapshot": "20261223T150000Z",
+            "manifest_sha256": "abc",
+            "composed_world_ok": True,
+            "checks": all_checks,
+            "readbacks": {"zammad_root_http": {"ok": True}},
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "composed.json"
+
+            def check(data):
+                path.write_text(json.dumps(data))
+                return restore.check_composed_receipt(path, "20261223T150000Z", "abc")
+
+            accepted = check(good)
+            self.assertTrue(accepted["checks"]["native_records_match"])
+            with self.assertRaises(restore.RestoreError):
+                check({**good, "snapshot": "older"})
+            with self.assertRaises(restore.RestoreError):
+                check({**good, "manifest_sha256": "other"})
+            with self.assertRaises(restore.RestoreError):
+                check({**good, "composed_world_ok": False})
+            missing = {**all_checks, "connector_paused": False}
+            with self.assertRaises(restore.RestoreError):
+                check({**good, "checks": missing})
 
     def test_sqlite_verify_and_status_mode(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -753,6 +845,122 @@ class RestoreHelpersTest(unittest.TestCase):
             status = root / "state/restore-status.json"
             self.assertEqual(stat.S_IMODE(status.stat().st_mode), 0o600)
             self.assertFalse(json.loads(status.read_text())["restore_ok"])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("yaml"),
+    "PyYAML is needed for the composed transform; it is installed on the Copperline host",
+)
+class ComposedRestoreTransformTest(unittest.TestCase):
+    def test_database_accounts_follow_the_restore_network_not_live_addresses(self):
+        composed = load_module(BIN / "ares-composed-restore.py", "ares_composed_restore_users")
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            src = temp / "users.sql"
+            src.write_text(
+                "CREATE USER `root`@`localhost` IDENTIFIED BY PASSWORD '*X';\n"
+                "CREATE USER `healthcheck`@`127.0.0.1` IDENTIFIED BY PASSWORD '*Y';\n"
+                "CREATE USER `copperline_operator`@`172.20.0.12` IDENTIFIED BY PASSWORD '*Z';\n"
+                "GRANT SELECT ON `erp`.* TO `copperline_operator`@`172.20.0.12`;\n",
+                encoding="utf-8",
+            )
+            dst = temp / "users.restore.sql"
+            composed.rewrite_user_hosts(src, dst)
+            text = dst.read_text(encoding="utf-8")
+            self.assertIn("CREATE USER `copperline_operator`@`%`", text)
+            self.assertIn("GRANT SELECT ON `erp`.* TO `copperline_operator`@`%`;", text)
+            self.assertIn("`healthcheck`@`127.0.0.1`", text)
+            self.assertIn("`root`@`localhost`", text)
+            self.assertNotIn("172.20.0.12", text)
+            self.assertEqual(composed.expected_app_users(dst), {("copperline_operator", "%")})
+
+    def test_transform_drops_live_identity_and_refuses_live_binds(self):
+        import yaml
+
+        composed = load_module(BIN / "ares-composed-restore.py", "ares_composed_restore")
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            snap_proj = temp / "snap/host/opt/ares/copperline"
+            snap_proj.mkdir(parents=True)
+            run_dir = temp / "run"
+            run_dir.mkdir()
+            src = snap_proj / "compose.yaml"
+            (snap_proj / ".env").write_text("ARES_COPPERLINE_HOME=/opt/ares/copperline\n")
+            doc = {
+                "services": {
+                    "ares-bench": {
+                        "image": "frappe@sha256:x",
+                        "volumes": [
+                            {
+                                "type": "bind",
+                                "source": "${ARES_COPPERLINE_HOME:?operator project directory required}/bin/bench-start.sh",
+                                "target": "/usr/local/bin/bench-start.sh",
+                            }
+                        ],
+                    },
+                    "ares-p03-zammad-pg": {
+                        "image": "postgres@sha256:x",
+                        "container_name": "ares-p03-zammad-pg",
+                        "networks": {"ares-p03-zammad-net": {}},
+                        "volumes": [
+                            {"type": "volume", "source": "p03_zammad_pgdata", "target": "/var/lib/postgresql/data"}
+                        ],
+                    },
+                    "ares-p03-zammad-railsserver": {
+                        "image": "zammad@sha256:x",
+                        "container_name": "ares-p03-zammad-railsserver",
+                        "ports": ["127.0.0.1:18090:3000"],
+                        "networks": {"ares-p03-zammad-net": {"ipv4_address": "172.19.0.5"}},
+                        "volumes": [
+                            {"type": "volume", "source": "p03_zammad_storage", "target": "/opt/zammad/storage"},
+                            {"type": "bind", "source": "/opt/ares/copperline/config/x.json", "target": "/etc/x.json", "read_only": True},
+                        ],
+                    },
+                    "ares-p04-pg": {
+                        "image": "postgres@sha256:y",
+                        "network_mode": "none",
+                        "volumes": [
+                            {"type": "bind", "source": "/home/copperadmin/ares-p04/pg-socket", "target": "/var/run/postgresql"}
+                        ],
+                    },
+                    "ares-p03-zammad-elasticsearch": {"image": "es@sha256:z", "networks": {"ares-p03-zammad-net": {}}},
+                    "ares-p03-zammad-init": {"image": "zammad@sha256:x", "profiles": ["init"]},
+                },
+                "volumes": {
+                    "p03_zammad_pgdata": {"external": True, "name": "live-pg"},
+                    "p03_zammad_storage": {"external": True, "name": "live-storage"},
+                },
+                "networks": {"ares-p03-zammad-net": {"external": True, "name": "live-net"}},
+            }
+            src.write_text(yaml.safe_dump(doc))
+            out = composed.transform_compose(src, "p15-test01", snap_proj, run_dir)
+            services = out["services"]
+            self.assertEqual(
+                sorted(services),
+                ["ares-bench", "ares-p03-zammad-pg", "ares-p03-zammad-railsserver", "ares-p04-pg"],
+            )
+            self.assertEqual(services["ares-bench"]["volumes"][0]["source"], str(snap_proj / "bin/bench-start.sh"))
+            for name, svc in services.items():
+                self.assertNotIn("container_name", svc, name)
+                self.assertNotIn("ports", svc, name)
+                self.assertEqual(svc["restart"], "no", name)
+            rails = services["ares-p03-zammad-railsserver"]
+            self.assertEqual(rails["networks"]["ares-p03-zammad-net"], {})
+            binds = [v for v in rails["volumes"] if v["type"] == "bind"]
+            self.assertEqual(binds[0]["source"], str(snap_proj / "config/x.json"))
+            socket = services["ares-p04-pg"]["volumes"][0]["source"]
+            self.assertEqual(socket, str(run_dir / "pg-socket"))
+            self.assertNotIn("/home/copperadmin/ares-p04", socket)
+            self.assertEqual(out["networks"]["ares-p03-zammad-net"]["name"], "ares-restore-p15-test01-ares-p03-zammad-net")
+            self.assertTrue(out["networks"]["ares-p03-zammad-net"]["internal"])
+            self.assertEqual(out["volumes"]["p03_zammad_pgdata"], {"name": "ares-restore-p15-test01-p03_zammad_pgdata"})
+            doc["services"]["ares-bad"] = {
+                "image": "x",
+                "volumes": [{"type": "bind", "source": "/home/copperadmin/ares-connector", "target": "/c"}],
+            }
+            src.write_text(yaml.safe_dump(doc))
+            with self.assertRaises(RuntimeError):
+                composed.transform_compose(src, "p15-test02", snap_proj, run_dir)
 
 
 class InstallMacTest(unittest.TestCase):

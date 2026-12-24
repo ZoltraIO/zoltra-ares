@@ -1,3 +1,19 @@
 # https://github.com/gitleaks/gitleaks/blob/v8.30.1/README.md#configuration
 [extend]
 useDefault = true
+
+# These exact public service names and password-free JDBC address are not credentials.
+# Match full lines AND their specific source files, never a whole file or a prefix.
+[[allowlists]]
+description = "Public Keycloak backup service identifiers"
+condition = "AND"
+regexTarget = "line"
+paths = ['(?:^|/)deploy/copperline/bin/ares-backup-export\.py$']
+regexes = ['^\s*self\.dump_postgres\("keycloak", "ares-p03-keycloak-pg"\)\s*$', '^\s*self\.export_volume\("keycloak_tls", "ares-p03-keycloak", "/opt/keycloak/conf/tls"\)\s*$']
+
+[[allowlists]]
+description = "Public password-free Keycloak JDBC address"
+condition = "AND"
+regexTarget = "line"
+paths = ['(?:^|/)deploy/copperline/compose\.yaml$']
+regexes = ['^\s*KC_DB_URL: jdbc:postgresql://keycloak-postgresql:5432/keycloak\s*$']

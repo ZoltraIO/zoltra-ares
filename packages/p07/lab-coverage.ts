@@ -323,39 +323,39 @@ export const LAB_TELEMETRY: readonly LabTelemetryEntry[] = [
 export const LAB_NOT_OBSERVABLE: readonly LabNotObservableEntry[] = [
   {
     framework: 'attack-enterprise', tactic_id: 'TA0001',
-    reason: 'No AI gateway or model inference source record is emitted into the lab observation store; the private key service does not write observations.',
+    reason: 'No AI gateway or model inference telemetry is collected.',
   },
   {
     framework: 'attack-enterprise', tactic_id: 'TA0002',
-    reason: 'No host process or execution telemetry source is deployed in this lab; SaaS audit records are not execution telemetry.',
+    reason: 'No host process or execution telemetry is collected.',
   },
   {
     framework: 'attack-enterprise', tactic_id: 'TA0042',
-    reason: 'External resource development outside Copperline is not observable in this lab.',
+    reason: 'This activity happens outside Copperline, where the lab has no visibility.',
   },
   {
     framework: 'attack-enterprise', tactic_id: 'TA0008',
-    reason: 'No cross-app host or session-identity join telemetry is deployed in this lab.',
+    reason: 'No telemetry links hosts or sessions across apps.',
   },
   {
     framework: 'attack-enterprise', tactic_id: 'TA0011',
-    reason: 'No host egress, DNS or network-session telemetry source is deployed in this lab.',
+    reason: 'No host egress, DNS or network session telemetry is collected.',
   },
   {
     framework: 'attack-enterprise', tactic_id: 'TA0112',
-    reason: 'No telemetry-health or logging-configuration change records are produced by the lab sources.',
+    reason: 'Lab sources do not report logging changes or telemetry health.',
   },
   {
     framework: 'atlas', tactic_id: 'AML.TA0003',
-    reason: 'External agent, tool and infrastructure preparation outside Copperline is not observable in this lab.',
+    reason: 'This activity happens outside Copperline, where the lab has no visibility.',
   },
   {
     framework: 'atlas', tactic_id: 'AML.TA0014',
-    reason: 'No host or network egress, DNS or remote-control session telemetry is deployed in this lab.',
+    reason: 'No network egress, DNS or remote-control session telemetry is collected.',
   },
   {
     framework: 'atlas', tactic_id: 'AML.TA0015',
-    reason: 'No stable cross-app session-identity join telemetry is deployed in this lab.',
+    reason: 'No telemetry links user sessions across apps.',
   },
 ];
 

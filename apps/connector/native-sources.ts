@@ -322,9 +322,9 @@ async function readP04(config: AiAgentSourceConfig['p04'], orgId: string) {
        WHERE lab_id=$1 AND org_id=$2 ORDER BY created_at, obligation_id`, [config.lab_id, orgId]);
     const steps = await client.query<{
       subject_kind: string; subject_id: string; revision: number; operation: string;
-      actor_participant_id: string | null; recorded_at: Date; record: unknown;
+      actor_participant_id: string | null; request_id: string | null; recorded_at: Date; record: unknown;
     }>(`SELECT subject_kind, subject_id::text AS subject_id, revision, operation,
-               actor_participant_id, recorded_at, record::text AS record
+               actor_participant_id, request_id, recorded_at, record::text AS record
         FROM p04_work_steps WHERE lab_id=$1
         ORDER BY recorded_at, subject_kind, subject_id, revision`, [config.lab_id]);
     return {
@@ -659,7 +659,7 @@ export async function collectNativeSource(
     const openrigRecords = mapOpenRigTransitions(source.org_id, openrig.transitions, owners, eligible);
     return {
       orgId: source.org_id, source: name, records: sortNativeStream([...p04Records, ...openrigRecords]),
-      acknowledged: ['agent_non_business_queue_items_excluded'],
+      acknowledged: ['agent_non_business_queue_items_excluded', 'product_http_route_and_session_not_recorded_by_p04'],
     };
   }
   if (name === 'mail') {

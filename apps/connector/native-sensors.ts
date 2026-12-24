@@ -450,6 +450,7 @@ export type P04StepRaw = {
   revision: number | string;
   operation: string;
   actor_participant_id?: string | null;
+  request_id?: string | null;
   recorded_at: string | Date;
   record?: unknown;
 };
@@ -550,6 +551,29 @@ export function mapP04Steps(
         resolution_ref: optionalText(rec.resolution_ref),
       }),
     }));
+    // A durable coordinator request is an actual business-boundary receipt,
+    // not an HTTP access log. Keep the original work-step record immutable.
+    const requestId = optionalText(step.request_id);
+    if (recordOrg === orgId && requestId && /^[A-Za-z0-9_-]{1,80}$/.test(requestId)) {
+      const work = records.at(-1)!;
+      records.push(record({
+        v: '1.0', subject: work.subject,
+        native_id: 'p04-request-' + digest([requestId, subjectId, revision]),
+        source_revision: 1, occurred_at: work.occurred_at,
+        actor: kind && actor ? actor : null,
+        actor_kind: kind && actor ? actorKind : 'unknown',
+        record_kind: 'native_observation', operation: 'agent.product_request.recorded',
+        result: work.result,
+        facts: facts({
+          site_id: 'p04', request_ref: requestId,
+          work_step_ref: work.native_id, work_item_ref: workItemRef,
+          operation_name: stepOperation, tool_name: 'p04.coordinator',
+          subject_ref: work.facts.subject_ref, principal_ref: ownerRef,
+          source_ref: 'p04:request:' + requestId,
+          route_state: 'not_recorded', session_state: 'not_recorded',
+        }),
+      }));
+    }
   }
   return records;
 }

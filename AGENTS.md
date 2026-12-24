@@ -17,7 +17,7 @@ The [local manual quickstart](docs/local-manual.md) lists build and test command
 - `python3 -B scripts/check-public-tree.py` checks the staged candidate against the public-tree rules.
 - `git diff --cached --check` looks for whitespace errors and conflict markers in staged changes.
 
-Tested versions and staging notes are in [CONTRIBUTING.md](CONTRIBUTING.md#repository-checks). Passing these checks says nothing about lab behavior. Check the Actions run for the exact commit before reporting a hosted CI pass.
+Tested versions and staging notes are in [CONTRIBUTING.md](CONTRIBUTING.md#repository-checks). Passing these checks says nothing about lab behavior. Record the local check results for the exact candidate and obtain independent review before merge. Hosted CI is not required.
 
 ## Keep the public boundary intact
 

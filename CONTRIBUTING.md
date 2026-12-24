@@ -28,7 +28,7 @@ git diff --cached --check
 
 The last two look at what is staged, so stage your change before relying on them. A clean clone does not need anything staged first.
 
-The CI configuration pins Gitleaks and `actions/checkout`. GitHub Actions runs the repository tooling checks on pushes and pull requests to main. See the Actions tab for hosted results.
+These local checks are the release gate, not a hosted workflow. Run all three against the exact proposed tree, along with applicable build and feature tests. Record the tree hash and actual results in the pull request for independent review. Do not merge if a required check failed or was skipped. No GitHub Actions account or billing setup is needed.
 
 ## What fits
 

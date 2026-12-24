@@ -16,9 +16,9 @@ import { Value } from '@sinclair/typebox/value';
 import pg from 'pg';
 import { Id } from '../../packages/contracts/v1.js';
 import {
-  makeId, mapErpIdentity, mapErpInvoices, mapMailEnvelopes, mapOpenRigTransitions, mapP04Steps,
+  makeId, mapKeycloakIdentity, mapErpIdentity, mapErpInvoices, mapMailEnvelopes, mapOpenRigTransitions, mapP04Steps,
   mapSettlement, mapZammadIdentity, mapZammadTickets, obligationOwners, participantKinds, sortNativeStream,
-  type ErpInvoiceRaw, type ErpSelfUserRaw, type ErpUserRaw, type MailEnvelopeRaw, type NativeStream,
+  type KeycloakAccount, type ErpInvoiceRaw, type ErpSelfUserRaw, type ErpUserRaw, type MailEnvelopeRaw, type NativeStream,
   type OpenRigTransitionRaw, type P04ObligationRaw, type P04ParticipantRaw, type P04StepRaw,
   type SettlementPaymentRaw, type SettlementStepRaw, type ZammadArticleRaw, type ZammadRoleRaw,
   type ZammadTicketRaw, type ZammadUserRaw,
@@ -51,6 +51,13 @@ const NativeConfigSchema = Type.Object({
     }, Closed)),
     identity: Type.Optional(Type.Object({
       ...Base, zammad: Type.Optional(ZammadAccess), erp: Type.Optional(ErpAccess),
+      keycloak: Type.Optional(Type.Object({
+        port: Port, realm: Id, client_id: Id, secret_file: AbsPath, ca_file: AbsPath,
+        accounts: Type.Array(Type.Object({
+          id: Type.String({ pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }),
+          kind: Type.Union([Type.Literal('human'), Type.Literal('service')]),
+        }, Closed), { minItems: 1, maxItems: 100 }),
+      }, Closed)),
     }, Closed)),
     ticketing: Type.Optional(Type.Object({
       ...Base, zammad: ZammadAccess,
@@ -115,7 +122,7 @@ export async function loadNativeConfig(configPath: string): Promise<NativeConfig
   if (!configured.length) throw new Error('invalid_native_config');
   const directories = configured.map((name) => raw.sources[name]!.state_dir);
   if (new Set(directories).size !== directories.length) throw new Error('invalid_native_config');
-  if (raw.sources.identity && !raw.sources.identity.zammad && !raw.sources.identity.erp) {
+  if (raw.sources.identity && !raw.sources.identity.zammad && !raw.sources.identity.erp && !raw.sources.identity.keycloak) {
     throw new Error('invalid_native_config');
   }
   return raw;
@@ -544,6 +551,70 @@ async function readMail(config: MailSourceConfig): Promise<NativeStream> {
   };
 }
 
+type KeycloakAccess = NonNullable<IdentitySourceConfig['keycloak']>;
+async function readKeycloakIdentity(config: KeycloakAccess, orgId: string) {
+  const ca = await readPrivateFile(config.ca_file);
+  const secret = await readSecretFile(config.secret_file);
+  // Loopback only, certificate IP SAN verified by Node. Never log response
+  // bodies or forward bearer credentials to a redirected destination.
+  function request(path: string, bearer?: string, body?: string): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      const req = httpsRequest({
+        hostname: '127.0.0.1', port: config.port, ca, path,
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { Accept: 'application/json',
+          ...(bearer ? { Authorization: 'Bearer ' + bearer } : {}),
+          ...(body === undefined ? {} : { 'Content-Type': 'application/x-www-form-urlencoded',
+            'Content-Length': Buffer.byteLength(body) }) },
+      }, res => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > 4 * 1024 * 1024) req.destroy(new Error('keycloak_response_too_large'));
+          else chunks.push(chunk);
+        });
+        res.on('end', () => {
+          if (res.statusCode !== 200) return reject(new Error('keycloak_read_' + res.statusCode));
+          try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+          catch { reject(new Error('keycloak_invalid_json')); }
+        });
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }
+  const token = await request('/realms/' + config.realm + '/protocol/openid-connect/token', undefined,
+    new URLSearchParams({ grant_type: 'client_credentials', client_id: config.client_id, client_secret: secret }).toString()) as { access_token?: unknown };
+  if (typeof token.access_token !== 'string' || !token.access_token) throw new Error('keycloak_invalid_access');
+  const get = (path: string) => request('/admin/realms/' + config.realm + path, token.access_token as string);
+  const list = async (path: string) => {
+    const rows: Record<string, unknown>[] = [];
+    for (let page = 0; page < 50; page++) {
+      const batch = await get(path + (path.includes('?') ? '&' : '?') + 'first=' + page * 100 + '&max=100');
+      if (!Array.isArray(batch)) throw new Error('keycloak_invalid_list');
+      rows.push(...batch);
+      if (batch.length < 100) return rows;
+    }
+    throw new Error('keycloak_pagination_limit');
+  };
+  const accounts: KeycloakAccount[] = [];
+  const events: Record<string, unknown>[] = [];
+  for (const account of config.accounts) {
+    const user = await get('/users/' + account.id) as { id?: string; enabled?: boolean; createdTimestamp?: number };
+    if (user.id !== account.id || typeof user.enabled !== 'boolean') throw new Error('keycloak_account_mismatch');
+    const roles = await get('/users/' + account.id + '/role-mappings/realm/composite');
+    if (!Array.isArray(roles) || roles.some(role => typeof role.name !== 'string' || !/^[a-zA-Z0-9_.-]{1,80}$/.test(role.name))) {
+      throw new Error('keycloak_invalid_roles');
+    }
+    accounts.push({ ...account, enabled: user.enabled, roles: roles.map(role => role.name),
+      ...(typeof user.createdTimestamp === 'number' && Number.isSafeInteger(user.createdTimestamp)
+        ? { created_at: new Date(user.createdTimestamp).toISOString() } : {}) });
+    events.push(...await list('/events?user=' + account.id));
+  }
+  return mapKeycloakIdentity(orgId, config.realm, accounts, events, await list('/admin-events'));
+}
+
 export async function collectNativeSource(
   name: NativeSourceName, config: NativeConfig,
 ): Promise<NativeStream> {
@@ -562,9 +633,10 @@ export async function collectNativeSource(
     const records = [];
     if (source.zammad) records.push(...await readZammadIdentity(source.zammad, source.org_id));
     if (source.erp) records.push(...await readErpIdentity(source.erp, source.org_id, source.erp.time_zone));
+    if (source.keycloak) records.push(...await readKeycloakIdentity(source.keycloak, source.org_id));
     return {
       orgId: source.org_id, source: name, records: sortNativeStream(records),
-      acknowledged: ['identity_current_account_state_only', 'identity_role_state_partial'],
+      acknowledged: ['identity_site_local_role_state_partial', ...(source.keycloak ? ['keycloak_retained_events_only', 'keycloak_current_realm_roles_not_historical'] : ['identity_current_account_state_only'])],
     };
   }
   if (name === 'ticketing') {

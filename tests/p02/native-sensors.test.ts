@@ -1029,3 +1029,27 @@ test('store accepts native connector records, rejects sensitive fact keys and ke
       accepted.observation.ref)).native_id, 'erp-invoice-test-1');
   });
 });
+
+test('Keycloak identity preserves scoped native history and separates current access', async () => {
+  const { mapKeycloakIdentity } = await import('../../apps/connector/native-sensors.js');
+  const user = '00000000-0000-4000-8000-000000000001';
+  const other = '00000000-0000-4000-8000-000000000002';
+  const account = { id: user, enabled: true, kind: 'human' as const, roles: ['support'] };
+  const events = [
+    { id: 'one', time: 1760000000000, type: 'LOGIN', userId: user, clientId: 'staff', details: { payload: 'private-marker' } },
+    { id: 'two', time: 1760000000001, type: 'LOGIN', userId: other },
+  ];
+  const admin = [{ id: 'three', time: 1760000000002, operationType: 'UPDATE', resourceType: 'USER', resourcePath: 'users/' + user,
+    authDetails: { userId: other }, representation: 'private-marker' }];
+  const records = mapKeycloakIdentity('org-a', 'staff', [account], events, admin);
+  assertValid(records);
+  assert.equal(records.length, 3);
+  assert.equal(records[0].actor, 'keycloak-' + user);
+  assert.equal(records[1].actor, null);
+  assert.equal(records[2].facts.effective_realm_roles, 'support');
+  assert.ok(!JSON.stringify(records).includes('private-marker'));
+  assert.ok(!JSON.stringify(records).includes(other));
+  const changed = mapKeycloakIdentity('org-a', 'staff', [{ ...account, enabled: false }], events, admin);
+  assert.deepEqual(changed.slice(0, 2), records.slice(0, 2));
+  assert.notEqual(changed[2].native_id, records[2].native_id);
+});

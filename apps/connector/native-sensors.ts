@@ -301,6 +301,77 @@ export function mapErpIdentity(
     ? left.native_id.localeCompare(right.native_id) : left.occurred_at.localeCompare(right.occurred_at));
 }
 
+// Keycloak event history is immutable. Only explicitly scoped account UUIDs
+// enter an org stream; admin actor identity is not inferred from a target.
+export type KeycloakAccount = { id: string; kind: 'human' | 'service'; enabled: boolean; roles: string[]; created_at?: string };
+export function mapKeycloakIdentity(
+  orgId: string, realm: string, accounts: readonly KeycloakAccount[],
+  events: readonly Record<string, unknown>[], adminEvents: readonly Record<string, unknown>[],
+): NativeObservationRecord[] {
+  const scoped = new Map(accounts.map(account => [account.id, account]));
+  const uuid = (value: unknown) => typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : undefined;
+  const enumValue = (value: unknown) => typeof value === 'string' &&
+    /^[A-Z][A-Z_]{0,59}$/.test(value) ? value : undefined;
+  const id = (value: unknown) => typeof value === 'string' &&
+    /^[a-zA-Z0-9_-]{1,80}$/.test(value) ? value : undefined;
+  const out = new Map<string, NativeObservationRecord>();
+  for (const [admin, rows] of [[false, events], [true, adminEvents]] as const) {
+    for (const row of rows) {
+      const auth = row.authDetails as Record<string, unknown> | undefined;
+      const path = typeof row.resourcePath === 'string' ? row.resourcePath : '';
+      const target = admin ? uuid(/^users\/([^/]+)(?:\/|$)/.exec(path)?.[1]) : uuid(row.userId);
+      if (!target || !scoped.has(target)) continue;
+      const operation = enumValue(admin ? row.operationType : row.type);
+      if (!operation || typeof row.time !== 'number' || !Number.isSafeInteger(row.time)) continue;
+      const occurredAt = new Date(row.time).toISOString();
+      const actorId = uuid(admin ? auth?.userId : row.userId);
+      const actor = actorId ? scoped.get(actorId) : undefined;
+      const resource = admin ? enumValue(row.resourceType) : undefined;
+      const client = admin ? undefined : id(row.clientId);
+      const nativeEventId = id(row.id);
+      const result = row.error ? 'failed' : 'observed';
+      const revision = digest([realm, nativeEventId ?? '', occurredAt, target, actor?.id ?? '', operation,
+        resource ?? '', client ?? '', result, admin ? path.split('/').slice(2).filter(part => id(part)).join('/') : '']);
+      const nativeId = 'keycloak-' + (admin ? 'admin-' : 'event-') + revision;
+      out.set(nativeId, record({
+        v: '1.0', subject: { org_id: orgId, source: 'identity', native_invoice_id: 'keycloak-' + target },
+        native_id: nativeId, source_revision: 1, occurred_at: occurredAt,
+        actor: actor ? 'keycloak-' + actor.id : null, actor_kind: actor?.kind ?? 'unknown',
+        record_kind: 'native_observation',
+        operation: 'identity.keycloak.' + (admin ? 'admin.' : 'login.') + operation.toLowerCase(),
+        result, facts: facts({
+          site_id: 'keycloak', realm, account_ref: 'keycloak-' + target,
+          native_event_ref: nativeEventId, resource_type: resource, client_ref: client,
+          source_ref: 'keycloak:' + realm + ':' + (nativeEventId ?? revision),
+          prior_state: 'missing',
+        }),
+      }));
+    }
+  }
+  // Snapshot is separate from immutable event history; never attach today's
+  // access to yesterday's login. Use the latest source event time for each
+  // account, and explicitly label the state as current, not an access delta.
+  for (const account of accounts) {
+    const latest = [...out.values()].filter(r => r.facts.account_ref === 'keycloak-' + account.id)
+      .map(r => r.occurred_at).sort().at(-1) ?? account.created_at;
+    if (!latest) continue;
+    const roles = [...new Set(account.roles)].sort().join(',') || 'none';
+    const revision = digest([realm, account.id, String(account.enabled), roles, latest]);
+    const nativeId = 'keycloak-access-' + revision;
+    out.set(nativeId, record({
+      v: '1.0', subject: { org_id: orgId, source: 'identity', native_invoice_id: 'keycloak-' + account.id },
+      native_id: nativeId, source_revision: 1, occurred_at: latest, actor: null, actor_kind: 'unknown',
+      record_kind: 'native_observation', operation: 'identity.keycloak.current_access', result: 'observed',
+      facts: facts({ site_id: 'keycloak', realm, account_ref: 'keycloak-' + account.id,
+        enabled_state: account.enabled ? 'enabled' : 'disabled', effective_realm_roles: roles,
+        prior_state: 'missing', snapshot_basis: 'current_read_not_event_time',
+        source_ref: 'keycloak:' + realm + ':account:' + account.id + ':' + revision }),
+    }));
+  }
+  return [...out.values()];
+}
+
 export type ZammadTicketRaw = {
   id: number;
   number?: number | string;

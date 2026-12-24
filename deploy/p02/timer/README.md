@@ -47,3 +47,26 @@ Each fired job runs `native-collect` over every configured source. The collector
 - Each run reports per-source counts including `uploaded`, `skipped`, `changed_known`, `cursor`, `total` and `acknowledged` limitation codes (current snapshot only, excluded private content, unavailable native history).
 
 The timer compiles no new queue service and starts no new daemon. It relies on the same host cron line that ticks Hermes every minute, as described in `deploy/p04/timer/README.md`. A successful tick is sensor continuity evidence only; it is not a detection, an action or final V1 acceptance.
+
+### Keycloak identity source
+
+The existing identity stream can also read the lab's loopback Keycloak
+service. Set the optional `sources.identity.keycloak` object with `port`,
+`realm`, `client_id`, absolute owner-only `secret_file` and `ca_file` paths,
+and `accounts` (explicit site-local account UUIDs with `kind`: human or
+service). Use a dedicated confidential service-account client with only
+`realm-management`'s `view-events` and `view-users` roles. On Keycloak
+26.8, assign its built-in `kc-admin-api` client scope for the required
+Admin REST audience. Enable retained user and admin events without admin
+representations; do not give the collector a realm administrator credential.
+
+The collector verifies HTTPS to loopback using the supplied CA, reads only
+the configured accounts' user events, filters admin history to those
+account targets, and reads current effective realm roles separately.
+Unscoped actors and historical role deltas remain unknown. It does not
+publish session identifiers, IP addresses, payloads or credentials.
+The identity cursor remains the same; no second scheduler or source
+scope is required.
+
+Reference: [Keycloak Admin REST API](https://www.keycloak.org/docs-api/latest/rest-api/index.html)
+and [Keycloak upgrade guide](https://www.keycloak.org/docs/latest/upgrading/#admin-rest-api-now-enforces-an-audience-check).

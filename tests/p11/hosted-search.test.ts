@@ -1,0 +1,1073 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { Pool } from 'pg';
+import { FixtureAuthKitProvider, type VerifiedZoltraUser } from '../../apps/api/identity-route.js';
+import { createHostedApp, HOSTED_LAB } from '../../apps/api/hosted.js';
+import { disposableLab } from '../../apps/api/synthetic.js';
+
+const REDIRECT_URI = 'https://ares.zoltra.io/auth/callback';
+const SESSION_SECRET = 'hosted-search-test-session-secret-at-least-thirty-two-bytes';
+const CONNECTOR_TOKEN = 'hosted-search-connector-token';
+const NATIVE_TOKENS = {
+  erp: 'hosted-search-native-erp-token',
+  ticketing: 'hosted-search-native-ticketing-token',
+} as const;
+const OTHER_CONNECTOR_TOKEN = 'hosted-search-other-connector-token';
+const OTHER_MAIL_TOKEN = 'hosted-search-other-mail-token';
+
+type Hosted = Awaited<ReturnType<typeof createHostedApp>>;
+type Injected = Awaited<ReturnType<Hosted['inject']>>;
+
+function setCookies(response: Injected): string[] {
+  const raw = response.headers['set-cookie'];
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw.map(String) : [String(raw)];
+}
+
+function cookieFor(response: Injected, name: string): string | null {
+  for (const header of setCookies(response)) {
+    const first = header.split(';')[0] ?? '';
+    const index = first.indexOf('=');
+    if (index > 0 && first.slice(0, index).trim() === name) return `${name}=${first.slice(index + 1).trim()}`;
+  }
+  return null;
+}
+
+async function signIn(
+  hosted: Hosted, provider: FixtureAuthKitProvider, user: VerifiedZoltraUser,
+): Promise<string> {
+  const started = await hosted.inject({ method: 'GET', url: '/auth/start?return_to=/shift' });
+  assert.equal(started.statusCode, 302, started.body);
+  const state = new URL(String(started.headers.location)).searchParams.get('state');
+  assert.ok(state);
+  const stateCookie = cookieFor(started, 'ares_auth_state');
+  assert.ok(stateCookie);
+  const code = provider.issueCode(user, REDIRECT_URI);
+  const callback = await hosted.inject({
+    method: 'GET',
+    url: `/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+    headers: { cookie: stateCookie },
+  });
+  assert.equal(callback.statusCode, 303, callback.body);
+  const session = cookieFor(callback, 'ares_session');
+  assert.ok(session);
+  return session;
+}
+
+type SearchObservation = {
+  ref: string; native_id: string; native_invoice_id: string;
+  occurred_at: string; received_at: string;
+  subject: { org_id: string; source: string; native_invoice_id: string };
+};
+
+type SearchCase = {
+  case_id: string; evidence_refs: string[]; owner: string; owner_display_name: string;
+  status: string; scope: { org_id: string; source: string; native_invoice_id: string };
+};
+
+type SearchBucket = { from: string; to: string; count: number };
+
+type SourceFreshnessEntry = {
+  source: string; collected: boolean;
+  state: 'fresh' | 'stale' | 'unknown' | 'unavailable';
+  source_read_at: string | null; stale: boolean;
+};
+
+type SourceReadAck = { v: string; source: string; read_at: string; error?: string };
+
+type SearchBody = {
+  v: string; lab_id: string;
+  query: { q: string; org_id: string; source: string; native_invoice_id: string };
+  filters: {
+    q: string; org: string; source: string; item: string;
+    only: string[]; not: string[]; by: string;
+    from: string | null; to: string | null; last: number | null;
+  };
+  pinned_at: string; window: { from: string | null; to: string | null };
+  page_size: number; next_cursor: string | null;
+  source_freshness: {
+    checked_at: string; stale_after_seconds: number; sources: SourceFreshnessEntry[];
+  };
+  totals: {
+    observations: { count: number; exact: boolean };
+    cases: { count: number; exact: boolean };
+    newer: { count: number; exact: boolean };
+    newer_cases: { count: number; exact: boolean };
+  };
+  count_cap: number;
+  buckets: null | { by: string; step_minutes: number; observations: SearchBucket[]; cases: SearchBucket[] };
+  observations: SearchObservation[];
+  cases: SearchCase[];
+  highlights: Array<{ kind: string; id: string; label: string }>;
+  labels: Record<string, string>;
+  error?: string; field?: string;
+};
+
+type SearchParams = Record<string, string | string[] | undefined>;
+
+async function requestSearch(hosted: Hosted, cookie: string, params: SearchParams) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) for (const entry of value) query.append(key, entry);
+    else query.set(key, value);
+  }
+  const text = query.toString();
+  const response = await hosted.inject({
+    method: 'GET', url: `/api/v1/search${text ? `?${text}` : ''}`, headers: { cookie },
+  });
+  return { response, body: response.json<SearchBody>() };
+}
+
+async function expectSearch(hosted: Hosted, cookie: string, params: SearchParams): Promise<SearchBody> {
+  const { response, body } = await requestSearch(hosted, cookie, params);
+  assert.equal(response.statusCode, 200, `${JSON.stringify(params)} -> ${response.statusCode} ${response.body}`);
+  return body;
+}
+
+async function reportSourceRead(hosted: Hosted, token: string, payload: unknown = { v: '1.0' }) {
+  const response = await hosted.inject({
+    method: 'POST', url: '/api/v1/lab/source-reads',
+    headers: { authorization: `Bearer ${token}` },
+    payload: payload as Record<string, unknown>,
+  });
+  return { response, body: response.json<SourceReadAck>() };
+}
+
+function refs(body: SearchBody): string[] {
+  return body.observations.map((observation) => observation.ref);
+}
+
+function sourceStatus(body: SearchBody, source: string): SourceFreshnessEntry {
+  const matches = body.source_freshness.sources.filter((entry) => entry.source === source);
+  assert.equal(matches.length, 1, `exactly one freshness entry for ${source}`);
+  return matches[0]!;
+}
+
+function refFor(group: string, n: number): string {
+  return `${group}-0000-4000-8000-${String(n).padStart(12, '0')}`;
+}
+
+function sorted(values: string[]): string[] {
+  return [...values].sort();
+}
+
+function expectRefSet(body: SearchBody, expected: string[], label: string) {
+  assert.deepEqual(sorted(refs(body)), sorted(expected), `${label}: refs`);
+  assert.equal(body.totals.observations.count, expected.length, `${label}: total`);
+  assert.equal(body.totals.observations.exact, true, `${label}: exact total`);
+}
+
+type FilterRowSpec = {
+  n: number; org: string; source: string; nativeId: string; invoiceId: string;
+  actor: string | null; actorKind: 'human' | 'service' | 'unknown';
+  operation: string; result: string; occurredAt: string; receivedAt: string;
+  facts: Record<string, string | number>;
+  extra?: Record<string, unknown>;
+};
+
+function makeRecord(spec: FilterRowSpec) {
+  return {
+    v: '1.0',
+    subject: { org_id: spec.org, source: spec.source, native_invoice_id: spec.invoiceId },
+    native_id: spec.nativeId,
+    source_revision: 1,
+    occurred_at: spec.occurredAt,
+    actor: spec.actor,
+    actor_kind: spec.actorKind,
+    operation: spec.operation,
+    result: spec.result,
+    facts: spec.facts,
+    ...spec.extra,
+  };
+}
+
+async function insertObservation(
+  pool: Pool, lab: string, ref: string, spec: FilterRowSpec, receivedAt: string,
+) {
+  const record = makeRecord(spec);
+  await pool.query(`
+    INSERT INTO observations (lab_id, ref, org_id, source, native_id, native_invoice_id, record, received_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)`,
+  [lab, ref, spec.org, spec.source, spec.nativeId, spec.invoiceId, JSON.stringify(record), receivedAt]);
+}
+
+async function insertLateObservation(
+  pool: Pool, lab: string, ref: string, spec: FilterRowSpec,
+) {
+  const record = makeRecord(spec);
+  await pool.query(`
+    INSERT INTO observations (lab_id, ref, org_id, source, native_id, native_invoice_id, record, received_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,clock_timestamp())`,
+  [lab, ref, spec.org, spec.source, spec.nativeId, spec.invoiceId, JSON.stringify(record)]);
+}
+
+async function insertCase(
+  pool: Pool, lab: string, caseId: string, spec: FilterRowSpec, evidenceRef: string, requestId: string,
+  changedAt: string,
+) {
+  await pool.query(`
+    INSERT INTO cases (lab_id, case_id, org_id, source, native_invoice_id, evidence_ref, owner, revision, status)
+    VALUES ($1,$2,$3,$4,$5,$6,'analyst',0,'open')`,
+  [lab, caseId, spec.org, spec.source, spec.invoiceId, evidenceRef]);
+  await pool.query(`
+    INSERT INTO case_changes (lab_id, principal_id, request_id, case_id, revision, change, snapshot, recorded_at)
+    VALUES ($1,'analyst',$2,$3,0,'{}'::jsonb,'{}'::jsonb,$4::timestamptz)`,
+  [lab, requestId, caseId, changedAt]);
+}
+
+function decodeCursor(cursor: string): { payload: Record<string, unknown>; mac: string } {
+  const parts = cursor.split('.');
+  assert.equal(parts.length, 3, 'cursor has three parts');
+  assert.equal(parts[0], 'v1', 'cursor version prefix');
+  const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Record<string, unknown>;
+  return { payload, mac: parts[2]! };
+}
+
+function encodeCursor(payload: Record<string, unknown>, mac?: string): string {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return mac === undefined ? body : `v1.${body}.${mac}`;
+}
+
+const FILTER_ROWS: FilterRowSpec[] = [
+  {
+    n: 1, org: 'org-f1', source: 'billing', nativeId: 'filter-1', invoiceId: 'FINV-1',
+    actor: 'alice', actorKind: 'human', operation: 'invoice.dispute.recorded', result: 'recorded',
+    occurredAt: '2026-12-14T08:00:00.000Z', receivedAt: '2026-12-15T10:00:00.000Z',
+    facts: { invoice_number: 'FINV-1', currency: 'USD', batch: 'A' },
+  },
+  {
+    n: 2, org: 'org-f1', source: 'billing', nativeId: 'filter-2', invoiceId: 'FINV-2',
+    actor: 'bob', actorKind: 'human', operation: 'invoice.dispute.recorded', result: 'held',
+    occurredAt: '2026-12-14T09:00:00.000Z', receivedAt: '2026-12-15T10:01:00.000Z',
+    facts: { invoice_number: 'FINV-2', currency: 'USD', batch: 'A' },
+  },
+  {
+    n: 3, org: 'org-f1', source: 'billing', nativeId: 'filter-3', invoiceId: 'FINV-3',
+    actor: null, actorKind: 'unknown', operation: 'invoice.dispute.recorded', result: 'recorded',
+    occurredAt: '2026-12-14T10:00:00.000Z', receivedAt: '2026-12-15T10:02:00.000Z',
+    facts: { invoice_number: 'FINV-3', currency: 'USD', batch: 'B' },
+  },
+  {
+    n: 4, org: 'org-f2', source: 'erp', nativeId: 'filter-4', invoiceId: 'FINV-4',
+    actor: 'alice', actorKind: 'human', operation: 'invoice.dispute.recorded', result: 'recorded',
+    occurredAt: '2026-12-14T11:00:00.000Z', receivedAt: '2026-12-15T10:03:00.000Z',
+    facts: { invoice_number: 'FINV-4', currency: 'USD' },
+  },
+  {
+    n: 5, org: 'org-f2', source: 'erp', nativeId: 'filter-5', invoiceId: 'FINV-5',
+    actor: 'service-1', actorKind: 'service', operation: 'invoice.hold.requested', result: 'failed',
+    occurredAt: '2026-12-14T12:00:00.000Z', receivedAt: '2026-12-15T10:04:00.000Z',
+    facts: { invoice_number: 'FINV-5', currency: 'USD', batch: 'A' },
+    extra: { acting_as: 'bot', delegated_by: 'ops' },
+  },
+  {
+    n: 6, org: 'org-f1', source: 'erp', nativeId: 'filter-6', invoiceId: 'FINV-6',
+    actor: 'bob', actorKind: 'human', operation: 'invoice.dispute.recorded', result: 'ignored',
+    occurredAt: '2026-12-14T13:00:00.000Z', receivedAt: '2026-12-15T10:05:00.000Z',
+    facts: { invoice_number: 'FINV-6', currency: 'USD', batch: 'B' },
+  },
+  {
+    n: 7, org: 'org-f2', source: 'billing', nativeId: 'filter-7', invoiceId: 'FINV-7',
+    actor: 'carol', actorKind: 'service', operation: 'payment.recorded', result: 'recorded',
+    occurredAt: '2026-12-14T14:00:00.000Z', receivedAt: '2026-12-15T10:06:00.000Z',
+    facts: { invoice_number: 'FINV-7', currency: 'EUR', batch: 'A' },
+  },
+  {
+    n: 8, org: 'org-f1', source: 'billing', nativeId: 'filter-8', invoiceId: 'FINV-8',
+    actor: null, actorKind: 'unknown', operation: 'invoice.dispute.recorded', result: 'recorded',
+    occurredAt: '2026-12-14T15:00:00.000Z', receivedAt: '2026-12-15T10:07:00.000Z',
+    facts: { invoice_number: 'FINV-8', currency: 'USD', batch: 'B' },
+  },
+];
+
+function filterRef(n: number): string {
+  return refFor('30000000', n);
+}
+
+function filterRefs(...ns: number[]): string[] {
+  return ns.map(filterRef);
+}
+
+test('P16B hosted search: filters over everything stored, stable paging, honest totals and newer matches', async (t) => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    let fixedNow: number | null = null;
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: false,
+      nowMs: () => fixedNow ?? Date.now(),
+      connectorToken: CONNECTOR_TOKEN,
+      nativeConnectors: [
+        { token: NATIVE_TOKENS.erp, orgId: 'org-a', source: 'erp' },
+        { token: NATIVE_TOKENS.ticketing, orgId: 'org-a', source: 'ticketing' },
+      ],
+    });
+    try {
+      const cookie = await signIn(hosted, provider, {
+        subject: 'zoltra-search-1', email: 'rina.search@zoltra.test', email_verified: true,
+        givenName: 'Rina', familyName: 'K',
+      });
+
+      // Filter dataset: eight records with varied fields, plus four matching cases.
+      for (const spec of FILTER_ROWS) {
+        await insertObservation(pool, HOSTED_LAB, filterRef(spec.n), spec, spec.receivedAt);
+      }
+      const caseRows = [1, 2, 5, 7];
+      for (const n of caseRows) {
+        const spec = FILTER_ROWS[n - 1]!;
+        await insertCase(
+          pool, HOSTED_LAB, refFor('60000000', n), spec, filterRef(n), `case-${n}`,
+          `2026-12-16T00:00:0${n}.000Z`);
+      }
+
+      // Page dataset: 65 records; 60 share one received_at and the boundary splits them.
+      const pageBase = Date.UTC(2026, 10, 1, 0, 0, 0);
+      for (let n = 1; n <= 65; n += 1) {
+        const spec: FilterRowSpec = {
+          n, org: 'org-p', source: 'page', nativeId: `page-${n}`, invoiceId: `PAGE-${n}`,
+          actor: 'page-bot', actorKind: 'service', operation: 'page.event', result: 'recorded',
+          occurredAt: new Date(pageBase + n * 60_000).toISOString(),
+          receivedAt: n <= 60 ? '2026-12-10T00:00:00.000000Z' : '2026-12-10T00:00:01.000000Z',
+          facts: { invoice_number: `PAGE-${n}`, currency: 'USD' },
+        };
+        await insertObservation(pool, HOSTED_LAB, refFor('20000000', n), spec, spec.receivedAt);
+      }
+
+      // Recent dataset for the moving "last" window.
+      const recentNow = Date.now();
+      for (const [n, receivedAgo, occurredAgo] of [
+        [1, 2 * 60_000, 3 * 60_000],
+        [2, 2 * 60 * 60_000, 5 * 60 * 60_000],
+      ] as const) {
+        const spec: FilterRowSpec = {
+          n, org: 'org-r', source: 'recent', nativeId: `recent-${n}`, invoiceId: `RINV-${n}`,
+          actor: 'recent-actor', actorKind: 'human', operation: 'recent.event', result: 'recorded',
+          occurredAt: new Date(recentNow - occurredAgo).toISOString(),
+          receivedAt: new Date(recentNow - receivedAgo).toISOString(),
+          facts: { invoice_number: `RINV-${n}`, currency: 'USD' },
+        };
+        await insertObservation(pool, HOSTED_LAB, refFor('70000000', n), spec, spec.receivedAt);
+      }
+
+      // Another lab's records must never surface in this lab's search or cursors.
+      for (let n = 1; n <= 51; n += 1) {
+        const foreignSpec: FilterRowSpec = {
+          n, org: 'org-o', source: 'page', nativeId: `other-secret-${n}`, invoiceId: `SECRET-INV-${n}`,
+          actor: 'other', actorKind: 'human', operation: 'secret.op', result: 'recorded',
+          occurredAt: '2026-12-10T00:00:00.000Z',
+          receivedAt: `2026-12-10T00:00:${String(n).padStart(2, '0')}.000000Z`,
+          facts: { invoice_number: `SECRET-INV-${n}`, currency: 'USD' },
+        };
+        await insertObservation(pool, 'other-lab', refFor('80000000', n), foreignSpec, foreignSpec.receivedAt);
+      }
+
+      await t.test('filters apply before the page limit with OR within a field, AND across fields and missing values', async () => {
+        const base = await expectSearch(hosted, cookie, { q: 'FINV' });
+        assert.equal(base.observations.length, 8);
+        assert.equal(base.totals.observations.exact, true);
+        assert.equal(base.totals.cases.count, 4);
+        assert.equal(base.totals.cases.exact, true);
+        assert.equal(base.next_cursor, null);
+        assert.equal(base.lab_id, HOSTED_LAB);
+        assert.match(base.pinned_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+        assert.deepEqual(base.window, { from: null, to: null });
+        assert.equal(base.cases.every((item) => typeof item.owner_display_name === 'string' && item.owner_display_name.length > 0), true);
+
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['result:recorded', 'result:held'] }), filterRefs(1, 2, 3, 4, 7, 8), 'OR within result');
+        expectRefSet(await expectSearch(hosted, cookie, {
+          q: 'FINV', only: ['result:recorded', 'result:held', 'source:billing'],
+        }), filterRefs(1, 2, 3, 7, 8), 'AND with source');
+        expectRefSet(await expectSearch(hosted, cookie, {
+          q: 'FINV', only: ['actor:alice', 'actor:bob', 'result:recorded'],
+        }), filterRefs(1, 4), 'OR actor then AND result');
+
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['actor:'] }), filterRefs(3, 8), 'missing actor matched');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['fact.batch:'] }), filterRefs(4), 'missing fact matched');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', not: ['actor:'] }), filterRefs(1, 2, 4, 5, 6, 7), 'not missing actor');
+        expectRefSet(await expectSearch(hosted, cookie, {
+          q: 'FINV', not: ['result:recorded', 'result:ignored'],
+        }), filterRefs(2, 5), 'not OR within field');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', not: ['fact.batch:A'] }), filterRefs(3, 4, 6, 8), 'not fact');
+        expectRefSet(await expectSearch(hosted, cookie, {
+          q: 'FINV', only: ['fact.batch:A', 'fact.batch:B'],
+        }), filterRefs(1, 2, 3, 5, 6, 7, 8), 'OR facts');
+
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['operation:invoice.hold.requested'] }), filterRefs(5), 'operation');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['actor:bob'] }), filterRefs(2, 6), 'actor');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['actor_kind:service'] }), filterRefs(5, 7), 'actor kind');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['result:held'] }), filterRefs(2), 'result');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['native_id:filter-3'] }), filterRefs(3), 'record id');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['item:FINV-4'] }), filterRefs(4), 'item');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['org:org-f2'] }), filterRefs(4, 5, 7), 'org filter');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['source:erp'] }), filterRefs(4, 5, 6), 'source filter');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['fact.currency:EUR'] }), filterRefs(7), 'fact');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['acting_as:bot'] }), filterRefs(5), 'acting as');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', only: ['delegated_by:ops'] }), filterRefs(5), 'delegated by');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', org_id: 'org-f1', native_invoice_id: 'FINV-2' }), filterRefs(2), 'legacy aliases');
+
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'filter-3' }), filterRefs(3), 'q native id');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'invoice.hold.requested' }), filterRefs(5), 'q operation');
+
+        expectRefSet(await expectSearch(hosted, cookie, {
+          q: 'FINV', from: '2026-12-15T10:02:00.000Z', to: '2026-12-15T10:05:00.000Z',
+        }), filterRefs(3, 4, 5), 'received from inclusive to exclusive');
+        expectRefSet(await expectSearch(hosted, cookie, {
+          q: 'FINV', from: '2026-12-15T10:02:00.000Z', to: '2026-12-15T10:02:00.000Z',
+        }), [], 'received empty boundary window');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', from: '2026-12-15T10:02:00.000Z' }), filterRefs(3, 4, 5, 6, 7, 8), 'received from only');
+        expectRefSet(await expectSearch(hosted, cookie, { q: 'FINV', to: '2026-12-15T10:02:00.000Z' }), filterRefs(1, 2), 'received to exclusive');
+
+        const occurred = await expectSearch(hosted, cookie, {
+          q: 'FINV', by: 'occurred', from: '2026-12-14T09:00:00.000Z', to: '2026-12-14T12:00:00.000Z',
+        });
+        assert.deepEqual(refs(occurred), filterRefs(4, 3, 2), 'ordered by chosen occurred time');
+        assert.equal(occurred.filters.by, 'occurred');
+        expectRefSet(await expectSearch(hosted, cookie, {
+          q: 'FINV', by: 'occurred', to: '2026-12-14T09:00:00.000Z',
+        }), filterRefs(1), 'occurred to exclusive');
+
+        const lastHour = await expectSearch(hosted, cookie, { source: 'recent', last: '60' });
+        expectRefSet(lastHour, [refFor('70000000', 1)], 'last 60 minutes received');
+        assert.equal(lastHour.window.to, null);
+        assert.notEqual(lastHour.window.from, null);
+        expectRefSet(await expectSearch(hosted, cookie, { source: 'recent', last: '180' }), [refFor('70000000', 2), refFor('70000000', 1)], 'last 180 minutes received');
+        const lastOccurred = await expectSearch(hosted, cookie, { source: 'recent', last: '60', by: 'occurred' });
+        expectRefSet(lastOccurred, [refFor('70000000', 1)], 'last 60 minutes occurred');
+        assert.equal(lastOccurred.window.to, lastOccurred.pinned_at);
+        assert.ok(lastOccurred.buckets);
+        assert.equal(
+          lastOccurred.buckets.observations.reduce((sum, bucket) => sum + bucket.count, 0),
+          lastOccurred.totals.observations.count,
+          'occurred buckets cover rows under a microsecond pinned boundary');
+      });
+
+      await t.test('invalid filters, times, pins and buckets are rejected before reading records', async () => {
+        const cases: Array<[SearchParams, string]> = [
+          [{ q: 'FINV', only: ['unknown:x'] }, 'only'],
+          [{ q: 'FINV', only: ['constructor:x'] }, 'only'],
+          [{ q: 'FINV', only: ['__proto__:x'] }, 'only'],
+          [{ q: 'FINV', not: ['toString:x'] }, 'not'],
+          [{ q: 'FINV', not: ['missing-field'] }, 'not'],
+          [{ q: 'FINV', from: 'not-a-time' }, 'from'],
+          [{ q: 'FINV', to: '2026-02-30T10:00:00Z' }, 'to'],
+          [{ q: 'FINV', by: 'other' }, 'by'],
+          [{ q: 'FINV', last: '60', from: '2026-12-15T10:00:00.000Z' }, 'last'],
+          [{ q: 'FINV', org: 'org-f1', org_id: 'org-f2' }, 'org'],
+          [{ q: 'FINV', item: 'FINV-1', native_invoice_id: 'FINV-2' }, 'item'],
+          [{ q: 'FINV', pin: 'not-a-pin' }, 'pin'],
+          [{ q: 'FINV', pin: '2026-02-30T10:00:00.000000Z' }, 'pin'],
+          [{ q: 'FINV', bucket: '0' }, 'bucket'],
+          [{ q: 'FINV', only: Array.from({ length: 51 }, (_, index) => `actor:a${index}`) }, 'only'],
+          [{ q: 'FINV', only: ['fact.bad key:x'] }, 'only'],
+        ];
+        for (const [params, field] of cases) {
+          const { response, body } = await requestSearch(hosted, cookie, params);
+          assert.equal(response.statusCode, 422, `${JSON.stringify(params)} -> ${response.statusCode} ${response.body}`);
+          assert.deepEqual(body, { error: 'invalid_filter', field }, JSON.stringify(params));
+          assert.equal(response.headers['cache-control'], 'no-store');
+        }
+      });
+
+      await t.test('paging stays stable across timestamp ties and the chosen time', async () => {
+        expectRefSet(await expectSearch(hosted, cookie, { source: 'page', only: ['native_id:page-5'] }),
+          [refFor('20000000', 5)], 'field filter finds a record older than the newest 50');
+        expectRefSet(await expectSearch(hosted, cookie, {
+          source: 'page', by: 'occurred', from: '2026-11-01T00:04:30.000Z', to: '2026-11-01T00:06:00.000Z',
+        }), [refFor('20000000', 5)], 'time filter finds a record older than the newest 50');
+
+        const expectedReceived = [
+          ...Array.from({ length: 5 }, (_, index) => 65 - index),
+          ...Array.from({ length: 60 }, (_, index) => 60 - index),
+        ].map((n) => refFor('20000000', n));
+        const page1 = await expectSearch(hosted, cookie, { source: 'page' });
+        assert.equal(page1.observations.length, 50);
+        assert.equal(page1.totals.observations.count, 65);
+        assert.equal(page1.totals.observations.exact, true);
+        assert.deepEqual(refs(page1), expectedReceived.slice(0, 50));
+        assert.ok(page1.next_cursor);
+        assert.ok(page1.buckets);
+        const page2 = await expectSearch(hosted, cookie, { source: 'page', cursor: page1.next_cursor });
+        assert.deepEqual(refs(page2), expectedReceived.slice(50));
+        assert.equal(page2.next_cursor, null);
+        assert.equal(page2.totals.observations.count, 65);
+        assert.equal(page2.pinned_at, page1.pinned_at);
+        assert.deepEqual(page2.buckets, page1.buckets);
+        const collected = [...refs(page1), ...refs(page2)];
+        assert.equal(new Set(collected).size, 65, 'no repeated rows across pages');
+        assert.deepEqual(collected, expectedReceived, 'no gaps or reordered rows');
+
+        const expectedOccurred = Array.from({ length: 65 }, (_, index) => 65 - index)
+          .map((n) => refFor('20000000', n));
+        const occurred1 = await expectSearch(hosted, cookie, { source: 'page', by: 'occurred' });
+        assert.deepEqual(refs(occurred1), expectedOccurred.slice(0, 50));
+        assert.ok(occurred1.next_cursor);
+        const occurred2 = await expectSearch(hosted, cookie, { source: 'page', by: 'occurred', cursor: occurred1.next_cursor });
+        assert.deepEqual(refs(occurred2), expectedOccurred.slice(50));
+        assert.equal(occurred2.next_cursor, null);
+        assert.equal(occurred2.totals.observations.count, 65);
+
+        const rePinned = await expectSearch(hosted, cookie, { source: 'page', pin: page1.pinned_at });
+        assert.deepEqual(refs(rePinned), refs(page1));
+        assert.equal(rePinned.next_cursor, page1.next_cursor);
+        assert.equal(rePinned.pinned_at, page1.pinned_at);
+        assert.deepEqual(rePinned.totals, page1.totals);
+
+        const bucketPage = await expectSearch(hosted, cookie, { source: 'page', cursor: page1.next_cursor, bucket: '1' });
+        assert.deepEqual(refs(bucketPage), refs(page2));
+        assert.equal(bucketPage.buckets?.step_minutes, 1);
+        const pinCursor = await expectSearch(hosted, cookie, {
+          source: 'page', cursor: page1.next_cursor, pin: page1.pinned_at,
+        });
+        assert.deepEqual(refs(pinCursor), refs(page2));
+      });
+
+      await t.test('invalid, mismatched, tampered and cross-lab cursors are rejected', async () => {
+        const page1 = await expectSearch(hosted, cookie, { source: 'page' });
+        assert.ok(page1.next_cursor);
+        const cursor = page1.next_cursor;
+        const { payload, mac } = decodeCursor(cursor);
+
+        for (const malformed of [
+          '', 'not-json', 'bm90LWpzb24', encodeCursor(payload),
+          `v1.${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}.`,
+        ]) {
+          const { response, body } = await requestSearch(hosted, cookie, { source: 'page', cursor: malformed });
+          assert.equal(response.statusCode, 400, `${JSON.stringify(malformed)} -> ${response.statusCode} ${response.body}`);
+          assert.deepEqual(body, { error: 'invalid_cursor' });
+        }
+        const tamperedCases: Array<[Record<string, unknown>, string, string?]> = [
+          [{ ...payload, lab: 'other-lab' }, 'invalid_cursor'],
+          [{ ...payload, ref: 'not-a-uuid' }, 'invalid_cursor'],
+          [{ ...payload, t: 'not-a-time' }, 'invalid_cursor'],
+          [{ ...payload, t: '2000-01-01T00:00:00.000000Z' }, 'invalid_cursor'],
+          [{ ...payload, v: 2 }, 'invalid_cursor'],
+          [{ ...payload, scope: 'different' }, 'invalid_cursor'],
+          [{ ...payload, t: '2000-01-01T00:00:00.000000Z' }, 'invalid_cursor', mac],
+          [{ ...payload, pinned_at: '2000-01-01T00:00:00.000000Z' }, 'invalid_cursor', mac],
+          [{ ...payload, from_at: '2000-01-01T00:00:00.000000Z' }, 'invalid_cursor', mac],
+          [{ ...payload, ref: '20000000-0000-4000-8000-000000000001' }, 'invalid_cursor', mac],
+          [{ ...payload, scope: 'different' }, 'invalid_cursor', mac],
+        ];
+        for (const [tampered, expected, originalMac] of tamperedCases) {
+          const { response, body } = await requestSearch(hosted, cookie, {
+            source: 'page', cursor: encodeCursor(tampered, originalMac),
+          });
+          assert.equal(response.statusCode, 400, `${JSON.stringify(tampered)} -> ${response.body}`);
+          assert.deepEqual(body, { error: expected }, JSON.stringify(tampered));
+        }
+
+        const mismatches: Array<[SearchParams, string]> = [
+          [{ source: 'page', q: 'page' }, 'cursor_scope_mismatch'],
+          [{ source: 'page', only: ['result:recorded'] }, 'cursor_scope_mismatch'],
+          [{ source: 'page', by: 'occurred' }, 'cursor_scope_mismatch'],
+          [{ source: 'page', from: '2026-12-10T00:00:00.000Z' }, 'cursor_scope_mismatch'],
+          [{ source: 'page', org: 'org-p' }, 'cursor_scope_mismatch'],
+        ];
+        for (const [filters, expected] of mismatches) {
+          const { response, body } = await requestSearch(hosted, cookie, { ...filters, cursor });
+          assert.equal(response.statusCode, 400, `${JSON.stringify(filters)} -> ${response.body}`);
+          assert.deepEqual(body, { error: expected }, JSON.stringify(filters));
+        }
+
+        const pinMismatch = await requestSearch(hosted, cookie, {
+          source: 'page', cursor, pin: '2026-12-10T00:00:00.000000Z',
+        });
+        assert.equal(pinMismatch.response.statusCode, 400, pinMismatch.response.body);
+        assert.deepEqual(pinMismatch.body, { error: 'invalid_cursor' });
+
+        const otherProvider = new FixtureAuthKitProvider();
+        const otherHosted = await createHostedApp({
+          pool, provider: otherProvider, sessionSecret: SESSION_SECRET,
+          redirectUri: REDIRECT_URI, labId: 'other-lab', seed: false, migrations: false,
+        });
+        try {
+          const otherCookie = await signIn(otherHosted, otherProvider, {
+            subject: 'zoltra-search-other', email: 'other.search@zoltra.test', email_verified: true,
+            givenName: 'Other', familyName: 'K',
+          });
+          const otherPage = await expectSearch(otherHosted, otherCookie, { source: 'page' });
+          assert.ok(otherPage.next_cursor);
+          const crossLab = await requestSearch(hosted, cookie, { source: 'page', cursor: otherPage.next_cursor });
+          assert.equal(crossLab.response.statusCode, 400, crossLab.response.body);
+          assert.deepEqual(crossLab.body, { error: 'invalid_cursor' });
+        } finally {
+          await otherHosted.close();
+        }
+
+        const foreign = await expectSearch(hosted, cookie, { q: 'SECRET-INV-1' });
+        assert.deepEqual(refs(foreign), []);
+        assert.deepEqual(foreign.cases, []);
+        assert.equal(foreign.totals.observations.count, 0);
+        assert.equal(foreign.totals.cases.count, 0);
+        const labScoped = await expectSearch(hosted, cookie, { source: 'page' });
+        assert.equal(labScoped.totals.observations.count, 65, 'foreign lab row is not counted');
+      });
+
+      await t.test('source freshness separates confirmed connector reads, stale, unknown and unavailable per lab', async () => {
+        const now = Date.now();
+        const p06At = new Date(now - 30_000).toISOString();
+        const otherAt = new Date(now - 5_000).toISOString();
+        await pool.query(`
+          INSERT INTO connector_scopes (lab_id, connector_id, org_id, source) VALUES
+            ($1,'stub','org-a','ledger'),
+            ($1,'hosted-lab','org-a','billing'),
+            ($1,'hosted-native','org-a','erp'),
+            ($1,'hosted-native','org-a','ticketing'),
+            ('other-lab','hosted-lab','org-a','billing'),
+            ('other-lab','hosted-native','org-a','mail')
+          ON CONFLICT DO NOTHING`, [HOSTED_LAB]);
+        // Delayed defender completion timestamps must never be read as source reads.
+        await pool.query(`
+          INSERT INTO p06_source_cursors (lab_id, source, cursor_seq, updated_at) VALUES
+            ($1,'billing',4,$2::timestamptz), ($1,'erp',7,$2::timestamptz),
+            ($1,'ticketing',1,$2::timestamptz),
+            ('other-lab','billing',2,$3::timestamptz), ('other-lab','other-only',1,$3::timestamptz)`,
+        [HOSTED_LAB, p06At, otherAt]);
+        const erpArrivalSpec: FilterRowSpec = {
+          n: 1, org: 'org-f1', source: 'erp', nativeId: 'fresh-arrival-erp-1', invoiceId: 'FARR-1',
+          actor: 'erp-sync', actorKind: 'service', operation: 'invoice.dispute.recorded', result: 'recorded',
+          occurredAt: new Date(now - 30_000).toISOString(), receivedAt: new Date(now - 30_000).toISOString(),
+          facts: { invoice_number: 'FARR-1', currency: 'USD' },
+        };
+        await insertObservation(
+          pool, HOSTED_LAB, refFor('90000000', 1), erpArrivalSpec, erpArrivalSpec.receivedAt);
+        await pool.query(`
+          INSERT INTO hosted_source_reads (lab_id, source, read_at)
+          VALUES ('other-lab','billing',$1::timestamptz)`, [otherAt]);
+
+        // No connector read receipt yet: defender cursors and recent arrivals do not count.
+        const emptyAll = await expectSearch(hosted, cookie, { q: 'NO-SUCH-ALL-XYZ' });
+        assert.deepEqual(emptyAll.observations, []);
+        assert.equal(emptyAll.source_freshness.stale_after_seconds, 900);
+        assert.match(emptyAll.source_freshness.checked_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        assert.deepEqual(
+          emptyAll.source_freshness.sources.map((entry) => entry.source),
+          ['billing', 'erp', 'ledger', 'page', 'recent', 'ticketing'],
+          'lab sources only, sorted, including configured and observed sources');
+        for (const source of ['billing', 'erp', 'ledger', 'recent', 'ticketing']) {
+          assert.deepEqual(sourceStatus(emptyAll, source), {
+            source, collected: true, state: 'unknown', source_read_at: null, stale: false,
+          }, `${source}: no confirmed read before the connector reports one`);
+        }
+
+        // A failed report is rejected and never advances freshness.
+        const rejected = await reportSourceRead(hosted, 'wrong-token');
+        assert.equal(rejected.response.statusCode, 401, rejected.response.body);
+        assert.deepEqual(rejected.body, { error: 'connector_auth' });
+        const badBody = await reportSourceRead(hosted, NATIVE_TOKENS.ticketing, {
+          v: '1.0', source: 'erp', read_at: p06At,
+        });
+        assert.equal(badBody.response.statusCode, 422, badBody.response.body);
+        assert.deepEqual(badBody.body, { error: 'invalid_source_read' });
+        const stillUnknown = await expectSearch(hosted, cookie, { source: 'ticketing' });
+        assert.deepEqual(stillUnknown.observations, []);
+        assert.equal(sourceStatus(stillUnknown, 'ticketing').state, 'unknown');
+
+        // A successful empty read from the connector path confirms freshness.
+        const ticketRead = await reportSourceRead(hosted, NATIVE_TOKENS.ticketing);
+        assert.equal(ticketRead.response.statusCode, 200, ticketRead.response.body);
+        assert.equal(ticketRead.response.headers['cache-control'], 'no-store');
+        assert.equal(ticketRead.body.v, '1.0');
+        assert.equal(ticketRead.body.source, 'ticketing');
+        assert.match(ticketRead.body.read_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        const ticketEmpty = await expectSearch(hosted, cookie, { source: 'ticketing', q: 'NO-SUCH-TICKETING-XYZ' });
+        assert.deepEqual(ticketEmpty.observations, []);
+        assert.deepEqual(ticketEmpty.cases, []);
+        assert.deepEqual(ticketEmpty.totals.observations, { count: 0, exact: true });
+        assert.deepEqual(ticketEmpty.totals.cases, { count: 0, exact: true });
+        assert.equal(ticketEmpty.buckets, null);
+        assert.equal(ticketEmpty.next_cursor, null);
+        assert.deepEqual(sourceStatus(ticketEmpty, 'ticketing'), {
+          source: 'ticketing', collected: true, state: 'fresh',
+          source_read_at: ticketRead.body.read_at, stale: false,
+        });
+        const ticketRow = (await pool.query<{ read_at: Date }>(
+          "SELECT read_at FROM hosted_source_reads WHERE lab_id=$1 AND source='ticketing'", [HOSTED_LAB])).rows[0];
+        assert.equal(ticketRow?.read_at.toISOString(), ticketRead.body.read_at);
+
+        // A failed or invalid report after a confirmed read leaves it unchanged.
+        const failedLater = await reportSourceRead(hosted, 'wrong-token');
+        assert.equal(failedLater.response.statusCode, 401, failedLater.response.body);
+        const invalidLater = await reportSourceRead(hosted, NATIVE_TOKENS.ticketing, { v: '1.0', source: 'erp' });
+        assert.equal(invalidLater.response.statusCode, 422, invalidLater.response.body);
+        const ticketStill = await expectSearch(hosted, cookie, { source: 'ticketing' });
+        assert.deepEqual(sourceStatus(ticketStill, 'ticketing'), {
+          source: 'ticketing', collected: true, state: 'fresh',
+          source_read_at: ticketRead.body.read_at, stale: false,
+        });
+
+        // A later defender completion must not replace the connector read timestamp.
+        const defenderLater = new Date(Date.now() + 60_000).toISOString();
+        await pool.query(`
+          UPDATE p06_source_cursors SET updated_at=$2::timestamptz, cursor_seq=cursor_seq+1
+          WHERE lab_id=$1 AND source='ticketing'`, [HOSTED_LAB, defenderLater]);
+        const ticketAfterDefender = await expectSearch(hosted, cookie, { source: 'ticketing' });
+        assert.deepEqual(ticketAfterDefender.observations, []);
+        assert.deepEqual(sourceStatus(ticketAfterDefender, 'ticketing'), {
+          source: 'ticketing', collected: true, state: 'fresh',
+          source_read_at: ticketRead.body.read_at, stale: false,
+        });
+
+        // A source with stored records gets the same confirmed connector timestamp.
+        const billingRead = await reportSourceRead(hosted, CONNECTOR_TOKEN);
+        assert.equal(billingRead.response.statusCode, 200, billingRead.response.body);
+        assert.equal(billingRead.body.source, 'billing');
+        const billingFresh = await expectSearch(hosted, cookie, { source: 'billing', q: 'FINV-1' });
+        assert.deepEqual(refs(billingFresh), filterRefs(1));
+        assert.deepEqual(sourceStatus(billingFresh, 'billing'), {
+          source: 'billing', collected: true, state: 'fresh',
+          source_read_at: billingRead.body.read_at, stale: false,
+        });
+        const emptyFresh = await expectSearch(hosted, cookie, { source: 'billing', q: 'NO-SUCH-BILLING-XYZ' });
+        assert.deepEqual(emptyFresh.observations, []);
+        assert.deepEqual(emptyFresh.cases, []);
+        assert.deepEqual(emptyFresh.totals.observations, { count: 0, exact: true });
+        assert.deepEqual(emptyFresh.totals.cases, { count: 0, exact: true });
+        assert.equal(emptyFresh.buckets, null);
+        assert.equal(emptyFresh.next_cursor, null);
+        assert.deepEqual(sourceStatus(emptyFresh, 'billing'), sourceStatus(billingFresh, 'billing'));
+
+        // A recent observation arrival and defender cursor do not confirm erp.
+        const erpRecent = await expectSearch(hosted, cookie, { source: 'erp', q: 'FARR-1' });
+        assert.deepEqual(refs(erpRecent), [refFor('90000000', 1)]);
+        assert.deepEqual(sourceStatus(erpRecent, 'erp'), {
+          source: 'erp', collected: true, state: 'unknown', source_read_at: null, stale: false,
+        });
+
+        // Now report erp through its bound native token and observe the projection.
+        const erpRead = await reportSourceRead(hosted, NATIVE_TOKENS.erp);
+        assert.equal(erpRead.response.statusCode, 200, erpRead.response.body);
+        assert.equal(erpRead.body.source, 'erp');
+        const erpFresh = await expectSearch(hosted, cookie, { source: 'erp', q: 'FARR-1' });
+        assert.deepEqual(sourceStatus(erpFresh, 'erp'), {
+          source: 'erp', collected: true, state: 'fresh',
+          source_read_at: erpRead.body.read_at, stale: false,
+        });
+
+        // Staleness is evaluated at request time from the confirmed read.
+        const erpReadMs = Date.parse(erpRead.body.read_at);
+        assert.ok(Number.isFinite(erpReadMs));
+        fixedNow = erpReadMs + 901_000;
+        try {
+          const erpStale = await expectSearch(hosted, cookie, { source: 'erp', q: 'FARR-1' });
+          assert.equal(erpStale.source_freshness.checked_at, new Date(fixedNow).toISOString());
+          assert.deepEqual(sourceStatus(erpStale, 'erp'), {
+            source: 'erp', collected: true, state: 'stale',
+            source_read_at: erpRead.body.read_at, stale: true,
+          });
+        } finally {
+          fixedNow = null;
+        }
+
+        // Configured source with no confirmed read yet: unknown, not stale or fresh.
+        const ledgerEmpty = await expectSearch(hosted, cookie, { source: 'ledger', q: 'NO-SUCH-LEDGER-XYZ' });
+        assert.deepEqual(ledgerEmpty.observations, []);
+        assert.deepEqual(sourceStatus(ledgerEmpty, 'ledger'), {
+          source: 'ledger', collected: true, state: 'unknown', source_read_at: null, stale: false,
+        });
+
+        // Recent observations alone are not proof of a successful read.
+        const recentEmpty = await expectSearch(hosted, cookie, { source: 'recent', q: 'NO-SUCH-RECENT-XYZ' });
+        assert.deepEqual(recentEmpty.observations, []);
+        assert.deepEqual(sourceStatus(recentEmpty, 'recent'), {
+          source: 'recent', collected: true, state: 'unknown', source_read_at: null, stale: false,
+        });
+
+        // A source named by the request that the lab does not collect: unavailable.
+        const ghost = await expectSearch(hosted, cookie, { source: 'ghost-source', q: 'anything' });
+        assert.deepEqual(ghost.observations, []);
+        assert.deepEqual(ghost.cases, []);
+        assert.equal(ghost.buckets, null);
+        assert.deepEqual(sourceStatus(ghost, 'ghost-source'), {
+          source: 'ghost-source', collected: false, state: 'unavailable', source_read_at: null, stale: false,
+        });
+        const onlyGhost = await expectSearch(hosted, cookie, { only: ['source:ghost-only'] });
+        assert.equal(sourceStatus(onlyGhost, 'ghost-only').state, 'unavailable');
+        const notGhost = await expectSearch(hosted, cookie, { not: ['source:ghost-not'] });
+        assert.equal(sourceStatus(notGhost, 'ghost-not').state, 'unavailable');
+
+        // Cursor pages keep the additive projection; freshness is not part of the cursor scope.
+        const page1 = await expectSearch(hosted, cookie, { source: 'page' });
+        assert.ok(page1.next_cursor);
+        assert.deepEqual(sourceStatus(page1, 'page'), {
+          source: 'page', collected: true, state: 'unknown', source_read_at: null, stale: false,
+        });
+        const page2 = await expectSearch(hosted, cookie, { source: 'page', cursor: page1.next_cursor });
+        assert.equal(page2.pinned_at, page1.pinned_at);
+        assert.deepEqual(sourceStatus(page2, 'page'), sourceStatus(page1, 'page'));
+        assert.equal(page2.source_freshness.stale_after_seconds, 900);
+
+        // Another lab's source reads stay in that lab.
+        assert.equal(sourceStatus(billingFresh, 'billing').source_read_at === otherAt, false);
+        const otherProvider = new FixtureAuthKitProvider();
+        const otherHosted = await createHostedApp({
+          pool, provider: otherProvider, sessionSecret: SESSION_SECRET,
+          redirectUri: REDIRECT_URI, labId: 'other-lab', seed: false, migrations: false,
+          connectorToken: OTHER_CONNECTOR_TOKEN,
+          nativeConnectors: [{ token: OTHER_MAIL_TOKEN, orgId: 'org-a', source: 'mail' }],
+        });
+        try {
+          const otherCookie = await signIn(otherHosted, otherProvider, {
+            subject: 'zoltra-search-other-fresh', email: 'other.fresh@zoltra.test', email_verified: true,
+            givenName: 'Other', familyName: 'F',
+          });
+          const otherMailRead = await reportSourceRead(otherHosted, OTHER_MAIL_TOKEN);
+          assert.equal(otherMailRead.response.statusCode, 200, otherMailRead.response.body);
+          assert.equal(otherMailRead.body.source, 'mail');
+          const other = await expectSearch(otherHosted, otherCookie, {});
+          assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'mail'), true);
+          assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'other-only'), true);
+          assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'ledger'), false);
+          assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'erp'), false);
+          assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'recent'), false);
+          assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'ticketing'), false);
+          assert.deepEqual(sourceStatus(other, 'billing'), {
+            source: 'billing', collected: true, state: 'fresh', source_read_at: otherAt, stale: false,
+          });
+          assert.deepEqual(sourceStatus(other, 'mail'), {
+            source: 'mail', collected: true, state: 'fresh',
+            source_read_at: otherMailRead.body.read_at, stale: false,
+          });
+          assert.deepEqual(sourceStatus(other, 'other-only'), {
+            source: 'other-only', collected: true, state: 'unknown', source_read_at: null, stale: false,
+          });
+          assert.equal(emptyAll.source_freshness.sources.some((entry) => entry.source === 'mail'), false);
+          const ghostMail = await expectSearch(hosted, cookie, { source: 'mail', q: 'anything' });
+          assert.deepEqual(sourceStatus(ghostMail, 'mail'), {
+            source: 'mail', collected: false, state: 'unavailable', source_read_at: null, stale: false,
+          });
+        } finally {
+          await otherHosted.close();
+        }
+      });
+
+      await t.test('a late arrival stays out of the pinned list and is counted as newer', async () => {
+        const first = await expectSearch(hosted, cookie, { source: 'page' });
+        assert.ok(first.next_cursor);
+        assert.equal(first.totals.newer.count, 0);
+        assert.equal(first.totals.newer_cases.count, 0);
+
+        const lateSpec: FilterRowSpec = {
+          n: 99, org: 'org-p', source: 'page', nativeId: 'page-late', invoiceId: 'PAGE-99',
+          actor: 'page-bot', actorKind: 'service', operation: 'invoice.dispute.late', result: 'late',
+          occurredAt: '2026-12-10T00:00:30.000Z', receivedAt: first.pinned_at,
+          facts: { invoice_number: 'PAGE-99', currency: 'USD' },
+        };
+        const lateRef = refFor('40000000', 1);
+        await insertLateObservation(pool, HOSTED_LAB, lateRef, lateSpec);
+        await insertCase(
+          pool, HOSTED_LAB, refFor('60000000', 99), lateSpec, lateRef, 'case-late', '2026-12-25T00:00:00.000Z');
+
+        const page2 = await expectSearch(hosted, cookie, { source: 'page', cursor: first.next_cursor });
+        assert.equal(page2.observations.length, 15);
+        assert.equal(page2.observations.some((item) => item.ref === lateRef), false, 'late row is not in later page');
+        assert.equal(page2.totals.observations.count, 65);
+        assert.equal(page2.totals.observations.exact, true);
+        assert.deepEqual(page2.totals.newer, { count: 1, exact: true });
+        assert.equal(page2.totals.cases.count, 0);
+        assert.equal(page2.totals.cases.exact, true);
+        assert.deepEqual(page2.totals.newer_cases, { count: 1, exact: true });
+        assert.equal(page2.pinned_at, first.pinned_at);
+        assert.deepEqual(page2.buckets, first.buckets);
+        assert.equal(page2.next_cursor, null);
+
+        const pinnedAgain = await expectSearch(hosted, cookie, { source: 'page', pin: first.pinned_at });
+        assert.deepEqual(refs(pinnedAgain), refs(first));
+        assert.equal(pinnedAgain.observations.some((item) => item.ref === lateRef), false);
+        assert.equal(pinnedAgain.totals.observations.count, 65);
+        assert.deepEqual(pinnedAgain.totals.newer, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer_cases, { count: 1, exact: true });
+        assert.equal(pinnedAgain.next_cursor, first.next_cursor);
+
+        const fresh = await expectSearch(hosted, cookie, { source: 'page' });
+        assert.notEqual(fresh.pinned_at, first.pinned_at);
+        assert.equal(fresh.observations[0]?.ref, lateRef, 'new pinned search shows the late arrival first');
+        assert.equal(fresh.totals.observations.count, 66);
+        assert.equal(fresh.totals.cases.count, 1);
+        assert.deepEqual(fresh.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(fresh.totals.newer_cases, { count: 0, exact: true });
+
+        const recordedOnly = await expectSearch(hosted, cookie, { source: 'page', only: ['result:recorded'] });
+        assert.equal(recordedOnly.totals.observations.count, 65);
+        assert.deepEqual(recordedOnly.totals.newer, { count: 0, exact: true });
+        assert.equal(recordedOnly.totals.cases.count, 0);
+        const lateOnly = await expectSearch(hosted, cookie, { source: 'page', only: ['result:late'] });
+        assert.deepEqual(refs(lateOnly), [lateRef]);
+        assert.equal(lateOnly.totals.cases.count, 1);
+      });
+
+      await t.test('totals cap honestly, buckets cover the whole scope and cases match the same filters', async () => {
+        await pool.query(`
+          INSERT INTO observations (lab_id, ref, org_id, source, native_id, native_invoice_id, record, received_at)
+          SELECT $1,
+                 ('50000000-0000-4000-8000-' || lpad(i::text, 12, '0'))::uuid,
+                 'org-bulk', 'bulk',
+                 'bulk-ticket-' || lpad(i::text, 4, '0'),
+                 'BULK-INV-' || lpad(i::text, 4, '0'),
+                 jsonb_build_object(
+                   'v', '1.0',
+                   'subject', jsonb_build_object('org_id','org-bulk','source','bulk','native_invoice_id','BULK-INV-' || lpad(i::text,4,'0')),
+                   'native_id', 'bulk-ticket-' || lpad(i::text, 4, '0'),
+                   'source_revision', 1,
+                   'occurred_at', to_char(timestamp '2026-12-01 00:00:00' + make_interval(mins => i), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                   'actor', 'bulk-bot',
+                   'actor_kind', 'service',
+                   'operation', CASE WHEN i <= 2 THEN 'bulk.rare' ELSE 'bulk.recorded' END,
+                   'result', 'recorded',
+                   'facts', jsonb_build_object('invoice_number','BULK-INV-' || lpad(i::text,4,'0'),'amount_minor',i,'currency','USD')
+                 ),
+                 timestamptz '2026-12-01 00:00:00+00' + make_interval(secs => i)
+          FROM generate_series(1, 1005) AS i`, [HOSTED_LAB]);
+
+        const bulk = await expectSearch(hosted, cookie, { source: 'bulk' });
+        assert.deepEqual(bulk.totals.observations, { count: 1000, exact: false });
+        assert.equal(bulk.count_cap, 1000);
+        assert.equal(bulk.observations.length, 50);
+        assert.ok(bulk.next_cursor);
+        assert.deepEqual(bulk.totals.cases, { count: 0, exact: true });
+        assert.ok(bulk.buckets);
+        const bulkBucketSum = bulk.buckets.observations.reduce((sum, bucket) => sum + bucket.count, 0);
+        assert.equal(bulkBucketSum, 1005, 'bucket counts are not truncated by the total cap');
+        assert.equal(bulk.buckets.cases.reduce((sum, bucket) => sum + bucket.count, 0), 0);
+        assert.equal(bulk.buckets.observations.length <= 366, true);
+
+        await pool.query(`
+          INSERT INTO cases (lab_id, case_id, org_id, source, native_invoice_id, evidence_ref, owner, revision, status)
+          SELECT $1, ref, org_id, source, native_invoice_id, ref, 'analyst', 0, 'open'
+          FROM observations WHERE lab_id=$1 AND source='bulk' ORDER BY ref LIMIT 1001`, [HOSTED_LAB]);
+        const bulkCases = await expectSearch(hosted, cookie, { source: 'bulk' });
+        assert.deepEqual(bulkCases.totals.cases, { count: 1000, exact: false });
+        assert.equal(bulkCases.cases.length, 50);
+        assert.ok(bulkCases.buckets);
+        assert.equal(
+          bulkCases.buckets.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1001,
+          'case bucket counts are not truncated by the total cap');
+        assert.equal(bulkCases.buckets.by, 'received');
+        assert.equal(bulkCases.cases.every((item) => item.owner_display_name.length > 0), true);
+
+        const rare = await expectSearch(hosted, cookie, { source: 'bulk', only: ['operation:bulk.rare'] });
+        assert.deepEqual(rare.totals.observations, { count: 2, exact: true });
+        assert.deepEqual(rare.totals.cases, { count: 2, exact: true });
+        assert.equal(rare.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 2);
+        assert.equal(rare.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 2);
+        assert.deepEqual(rare.cases.map((item) => item.evidence_refs[0]), [refFor('50000000', 2), refFor('50000000', 1)]);
+
+        const fixed = await expectSearch(hosted, cookie, { q: 'FINV', bucket: '1' });
+        assert.ok(fixed.buckets);
+        assert.equal(fixed.buckets.by, 'received');
+        assert.equal(fixed.buckets.step_minutes, 1);
+        assert.equal(fixed.buckets.observations.length, 8);
+        assert.deepEqual(fixed.buckets.observations.map((bucket) => bucket.count), [1, 1, 1, 1, 1, 1, 1, 1]);
+        assert.equal(fixed.buckets.observations[0]?.from, '2026-12-15T10:00:00.000Z');
+        assert.equal(fixed.buckets.observations[0]?.to, '2026-12-15T10:01:00.000Z');
+        assert.equal(fixed.buckets.observations[7]?.from, '2026-12-15T10:07:00.000Z');
+        assert.equal(fixed.buckets.observations[7]?.to, '2026-12-15T10:08:00.000Z');
+        assert.deepEqual(fixed.buckets.cases.map((bucket) => bucket.count), [1, 1, 0, 0, 1, 0, 1, 0]);
+
+        const occurredBuckets = await expectSearch(hosted, cookie, { q: 'FINV', by: 'occurred', bucket: '60' });
+        assert.ok(occurredBuckets.buckets);
+        assert.equal(occurredBuckets.buckets.by, 'occurred');
+        assert.equal(occurredBuckets.buckets.step_minutes, 60);
+        assert.equal(occurredBuckets.buckets.observations.length, 8);
+        assert.equal(occurredBuckets.buckets.observations[0]?.from, '2026-12-14T08:00:00.000Z');
+        assert.deepEqual(occurredBuckets.buckets.observations.map((bucket) => bucket.count), [1, 1, 1, 1, 1, 1, 1, 1]);
+        assert.deepEqual(occurredBuckets.buckets.cases.map((bucket) => bucket.count), [1, 1, 0, 0, 1, 0, 1, 0]);
+
+        const windowed = await expectSearch(hosted, cookie, {
+          q: 'FINV', by: 'occurred', from: '2026-12-14T09:00:00.000Z', to: '2026-12-14T12:00:00.000Z', bucket: '60',
+        });
+        assert.ok(windowed.buckets);
+        assert.equal(windowed.buckets.observations.length, 3);
+        assert.equal(windowed.buckets.observations[0]?.from, '2026-12-14T09:00:00.000Z');
+        assert.equal(windowed.buckets.observations[2]?.to, '2026-12-14T12:00:00.000Z');
+        assert.deepEqual(windowed.buckets.observations.map((bucket) => bucket.count), [1, 1, 1]);
+        assert.deepEqual(windowed.buckets.cases.map((bucket) => bucket.count), [1, 0, 0]);
+        assert.deepEqual(windowed.totals.observations, { count: 3, exact: true });
+        assert.deepEqual(windowed.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(windowed.cases.map((item) => item.case_id), [refFor('60000000', 2)]);
+
+        const tooSmall = await requestSearch(hosted, cookie, {
+          q: 'FINV', from: '1970-01-01T00:00:00.000Z', to: '2026-12-31T00:00:00.000Z', bucket: '1',
+        });
+        assert.equal(tooSmall.response.statusCode, 422, tooSmall.response.body);
+        assert.deepEqual(tooSmall.body, { error: 'invalid_filter', field: 'bucket' });
+
+        const empty = await expectSearch(hosted, cookie, { q: 'NO-SUCH-RECORD-XYZ' });
+        assert.deepEqual(empty.observations, []);
+        assert.deepEqual(empty.cases, []);
+        assert.deepEqual(empty.totals.observations, { count: 0, exact: true });
+        assert.deepEqual(empty.totals.cases, { count: 0, exact: true });
+        assert.deepEqual(empty.totals.newer, { count: 0, exact: true });
+        assert.equal(empty.buckets, null);
+        assert.equal(empty.next_cursor, null);
+
+        const ticket = await expectSearch(hosted, cookie, { q: 'filter-5' });
+        assert.deepEqual(refs(ticket), filterRefs(5));
+        assert.deepEqual(ticket.cases.map((item) => item.case_id), [refFor('60000000', 5)]);
+        assert.deepEqual(ticket.totals.cases, { count: 1, exact: true });
+
+        const caseId = await expectSearch(hosted, cookie, { q: refFor('60000000', 1) });
+        assert.deepEqual(refs(caseId), []);
+        assert.deepEqual(caseId.cases.map((item) => item.case_id), [refFor('60000000', 1)]);
+
+        const heldCases = await expectSearch(hosted, cookie, { q: 'FINV', only: ['result:held'] });
+        assert.deepEqual(refs(heldCases), filterRefs(2));
+        assert.deepEqual(heldCases.cases.map((item) => item.case_id), [refFor('60000000', 2)]);
+        assert.deepEqual(heldCases.totals.cases, { count: 1, exact: true });
+      });
+
+      await t.test('a failed read is reported as search_unavailable and recovery works', async () => {
+        const originalQuery = pool.query.bind(pool);
+        let failed = false;
+        (pool as unknown as { query: (...args: unknown[]) => unknown }).query = (first: unknown, ...rest: unknown[]) => {
+          const text = typeof first === 'string' ? first
+            : typeof (first as { text?: unknown } | undefined)?.text === 'string' ? String((first as { text: string }).text) : '';
+          if (/FROM observations|JOIN observations/.test(text)) {
+            failed = true;
+            return Promise.reject(new Error('fixture_read_failed'));
+          }
+          return (originalQuery as (...args: unknown[]) => unknown)(first, ...rest);
+        };
+        try {
+          const { response, body } = await requestSearch(hosted, cookie, { q: 'FINV' });
+          assert.equal(failed, true, 'the fixture failure was triggered by a search read');
+          assert.equal(response.statusCode, 500, response.body);
+          assert.deepEqual(body, { error: 'search_unavailable' });
+          assert.equal(response.headers['cache-control'], 'no-store');
+          assert.equal(/fixture_read_failed|stack/i.test(response.body), false, 'internal failure detail is not leaked');
+        } finally {
+          (pool as unknown as { query: unknown }).query = originalQuery;
+        }
+        const recovered = await expectSearch(hosted, cookie, { q: 'FINV' });
+        assert.equal(recovered.totals.observations.count, 8);
+
+        let freshnessFailed = false;
+        (pool as unknown as { query: (...args: unknown[]) => unknown }).query = (first: unknown, ...rest: unknown[]) => {
+          const text = typeof first === 'string' ? first
+            : typeof (first as { text?: unknown } | undefined)?.text === 'string' ? String((first as { text: string }).text) : '';
+          if (/FROM hosted_source_reads/.test(text)) {
+            freshnessFailed = true;
+            return Promise.reject(new Error('fixture_freshness_failed'));
+          }
+          return (originalQuery as (...args: unknown[]) => unknown)(first, ...rest);
+        };
+        try {
+          const { response, body } = await requestSearch(hosted, cookie, { q: 'FINV' });
+          assert.equal(freshnessFailed, true, 'the fixture failure was triggered by the source freshness read');
+          assert.equal(response.statusCode, 500, response.body);
+          assert.deepEqual(body, { error: 'search_unavailable' });
+          assert.equal(response.headers['cache-control'], 'no-store');
+          assert.equal(/fixture_freshness_failed|stack/i.test(response.body), false, 'internal failure detail is not leaked');
+        } finally {
+          (pool as unknown as { query: unknown }).query = originalQuery;
+        }
+        const recoveredFreshness = await expectSearch(hosted, cookie, { q: 'FINV' });
+        assert.equal(recoveredFreshness.totals.observations.count, 8);
+        assert.equal(recoveredFreshness.source_freshness.sources.some((entry) => entry.source === 'billing'), true);
+      });
+    } finally {
+      await hosted.close();
+    }
+  });
+});

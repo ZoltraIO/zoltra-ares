@@ -19,7 +19,7 @@
     "test:p08": "npm run build && node --test dist/tests/p08/actions.test.js",
     "test:p09": "npm run build && node --test dist/tests/p09/bridge.test.js",
     "test:p10": "npm run build && node --test dist/tests/p10/intervene.test.js",
-    "test:p11": "npm run build && node --test dist/tests/p11/explorer.test.js dist/tests/p11/identity.test.js dist/tests/p11/hosted.test.js dist/tests/p11/hosted-worker.test.js dist/tests/p11/hosted-obligation.test.js dist/tests/p11/hosted-inquiry-coverage.test.js dist/tests/p11/hosted-native.test.js dist/tests/p11/key-service.test.js",
+    "test:p11": "npm run build && node --test dist/tests/p11/explorer.test.js dist/tests/p11/identity.test.js dist/tests/p11/hosted.test.js dist/tests/p11/hosted-search.test.js dist/tests/p11/hosted-worker.test.js dist/tests/p11/hosted-obligation.test.js dist/tests/p11/hosted-inquiry-coverage.test.js dist/tests/p11/hosted-native.test.js dist/tests/p11/key-service.test.js",
     "test:p12": "npm run build && node --test dist/tests/p12/invitation.test.js dist/tests/p12/continuity.test.js",
     "test:p12:alternate-defender": "npm run build && node --test dist/tests/p12/alternate-defender.test.js",
     "tick:p04": "npm run --silent build && node dist/apps/p04/tick-to-queue.js",

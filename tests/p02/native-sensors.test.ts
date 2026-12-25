@@ -13,7 +13,8 @@ import {
 import {
   mapErpIdentity, mapErpInvoices, mapMailEnvelopes, mapOpenRigTransitions, mapP04Steps,
   mapSettlement, mapZammadIdentity, mapZammadTickets, obligationOwners, participantKinds,
-  sortNativeStream, syncNativeStream, type MailEnvelopeRaw, type NativeUploadClient,
+  sortNativeStream, syncAndReportRead, syncNativeStream,
+  type MailEnvelopeRaw, type NativeReadClient, type NativeUploadClient,
 } from '../../apps/connector/native-sensors.js';
 import { collectNativeSource, loadNativeConfig, type NativeConfig } from '../../apps/connector/native-sources.js';
 import { readCheckpoint } from '../../apps/connector/local.js';
@@ -490,6 +491,65 @@ test('native ledger uploads updated ERP snapshots, late arrivals and reports in-
   } finally {
     await cleanState(erpState);
     await cleanState(ticketState);
+  }
+});
+
+test('native source read is reported only after a successful sync, including an empty stream', async () => {
+  const state = await mkdtemp('/tmp/ares-native-report-');
+  const failedUploadState = await mkdtemp('/tmp/ares-native-report-upload-');
+  try {
+    const records = mapZammadTickets('org-a', 2,
+      [{ id: 2, number: 78002, organization_id: 2, state: 'open' }],
+      new Map([[2, [
+        { id: 2, sender: 'Customer', internal: false, created_by_id: 4, created_at: '2026-12-23T00:22:00.886Z' },
+      ]]]));
+    assert.equal(records.length, 1);
+    const events: string[] = [];
+    const base = fakeUploadClient(state, []);
+    const client: NativeReadClient = {
+      async upload(input) {
+        events.push(`upload:${input.cursor}`);
+        return base.upload(input);
+      },
+      async reportRead(source) {
+        events.push(`read:${source}`);
+        return { v: '1.0', source, read_at: '2026-12-23T01:02:03.000Z' };
+      },
+    };
+    const first = await syncAndReportRead(client, state, { orgId: 'org-a', source: 'ticketing', records });
+    assert.equal(first.result.uploaded, 1);
+    assert.deepEqual(first.read, { v: '1.0', source: 'ticketing', read_at: '2026-12-23T01:02:03.000Z' });
+    assert.deepEqual(events, ['upload:1', 'read:ticketing']);
+
+    // A successful read with no new records still confirms the source read.
+    events.length = 0;
+    const empty = await syncAndReportRead(client, state, { orgId: 'org-a', source: 'ticketing', records: [] });
+    assert.equal(empty.result.uploaded, 0);
+    assert.equal(empty.result.total, 0);
+    assert.deepEqual(events, ['read:ticketing']);
+
+    // A failed upload never reports a successful source read.
+    events.length = 0;
+    const failingUpload: NativeReadClient = {
+      async upload() { throw new Error('upload_failed'); },
+      reportRead: client.reportRead,
+    };
+    await assert.rejects(syncAndReportRead(failingUpload, failedUploadState, {
+      orgId: 'org-a', source: 'ticketing', records,
+    }), { message: 'upload_failed' });
+    assert.deepEqual(events, []);
+
+    // A failed read report surfaces as an error after the sync succeeded.
+    const failingReport: NativeReadClient = {
+      upload: base.upload,
+      async reportRead() { throw new Error('read_report_failed'); },
+    };
+    await assert.rejects(syncAndReportRead(failingReport, state, {
+      orgId: 'org-a', source: 'ticketing', records: [],
+    }), { message: 'read_report_failed' });
+  } finally {
+    await cleanState(state);
+    await cleanState(failedUploadState);
   }
 });
 

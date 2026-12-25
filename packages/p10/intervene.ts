@@ -98,7 +98,7 @@ async function transaction<T>(pool: Pool, run: (db: PoolClient) => Promise<T>): 
   }
 }
 
-function loadFreshness(url: URL): FreshnessConfig {
+export function loadFreshness(url: URL): FreshnessConfig {
   const raw: unknown = JSON.parse(readFileSync(url, 'utf8'));
   if (!Value.Check(FreshnessConfig, raw)) throw new Error('invalid_freshness_config');
   return raw;

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { Value } from '@sinclair/typebox/value';
 import { FixtureAuthKitProvider, type VerifiedZoltraUser } from '../../apps/api/identity-route.js';
 import { createHostedApp, HOSTED_LAB, HOSTED_NATIVE_CONNECTOR_ID } from '../../apps/api/hosted.js';
 import { disposableLab } from '../../apps/api/synthetic.js';
+import { ActionView } from '../../packages/contracts/p08.js';
 import { baseConfig, staffConfig, STAFF } from '../p03/fixture.js';
 
 const REDIRECT_URI = 'https://ares.zoltra.io/auth/callback';
@@ -1311,6 +1315,363 @@ test('P11 hosted case facts: every ticket reply keeps its own body, receipt and 
       const counts = await pool.query<{ works: string }>(
         'SELECT count(*)::text AS works FROM hosted_connector_work WHERE lab_id=$1', [HOSTED_LAB]);
       assert.equal(counts.rows[0]?.works, '6');
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+type ManualActionsResult =
+  | { ok: true; value: { actions: Array<Record<string, any>> } }
+  | { ok: false; kind: string };
+type ManualClient = {
+  actions(caseId: string): Promise<ManualActionsResult>;
+  caseTurns(caseId: string): Promise<{ ok: boolean; kind?: string }>;
+};
+
+async function manualReaderFor(hosted: Hosted, cookie: string): Promise<ManualClient> {
+  const source = readFileSync(new URL('../../../apps/web/manual-client.js', import.meta.url), 'utf8');
+  const fetchStub = async (path: string, init?: Record<string, unknown>) => {
+    const reply = await hosted.inject({
+      method: init?.method === 'POST' ? 'POST' : 'GET',
+      url: path,
+      headers: { cookie },
+      ...(typeof init?.body === 'string' ? { payload: init.body } : {}),
+    });
+    return { status: reply.statusCode, json: async () => reply.json<unknown>() };
+  };
+  const createManualClient = runInNewContext(
+    `${source}\n;createManualClient`,
+    {
+      document: {
+        head: {
+          querySelectorAll: (selector: string) => selector === 'meta[name="ares-test-profile"]'
+            ? [{ content: 'p05b-manual' }] : [],
+        },
+      },
+      location: { origin: 'http://ares.p05b.test' },
+      fetch: fetchStub,
+      URLSearchParams,
+      crypto: globalThis.crypto,
+    },
+  ) as () => ManualClient | null;
+  const manual = createManualClient();
+  assert.ok(manual);
+  return manual;
+}
+
+test('P11 hosted obligation: recorded invoice and payable-account currencies ride hosted reads while strict manual reads stay 20-key', async () => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    let clock = Date.parse('2026-12-22T10:06:30.000Z');
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET, redirectUri: REDIRECT_URI,
+      labId: HOSTED_LAB, connectorToken: CONNECTOR_TOKEN, p03Config: config,
+      nowMs: () => clock,
+    });
+    try {
+      const { connectorHeaders, requester, caseId, actionId, holdWork } = await setupApprovedHold(hosted, provider);
+      const malformed = await hosted.inject({
+        method: 'PUT', url: `/api/v1/lab/work/${holdWork.work_id}/receipt`, headers: connectorHeaders,
+        payload: holdReceiptFor(holdWork, {
+          before: observation(INVOICE, { outstanding_currency: 'eur' }),
+          after: heldObservation(INVOICE, { outstanding_currency: 'eur' }),
+        }),
+      });
+      assert.equal(malformed.statusCode, 422, malformed.body);
+
+      const held = await hosted.inject({
+        method: 'PUT', url: `/api/v1/lab/work/${holdWork.work_id}/receipt`, headers: connectorHeaders,
+        payload: holdReceiptFor(holdWork, {
+          before: observation(INVOICE, { currency: 'EUR', outstanding_currency: 'USD' }),
+          after: heldObservation(INVOICE, { currency: 'EUR', outstanding_currency: 'USD' }),
+          peer_before: peerBase(),
+          peer_after: peerBase(),
+        }),
+      });
+      assert.equal(held.statusCode, 200, held.body);
+
+      const obligationFor = async () => {
+        const response = await hosted.inject({
+          method: 'GET', url: `/api/v1/obligations?case_id=${encodeURIComponent(caseId)}`,
+          headers: { cookie: requester },
+        });
+        assert.equal(response.statusCode, 200, response.body);
+        return response.json<{ obligations: Array<Record<string, any>> }>().obligations[0]!;
+      };
+
+      const afterHold = await obligationFor();
+      // The primary invoice records EUR for its total and USD for the payable
+      // account; the outstanding balance carries only its payable-account code.
+      assert.equal(afterHold.effect.invoice_before.currency, 'EUR');
+      assert.equal(afterHold.effect.invoice_before.outstanding_currency, 'USD');
+      assert.equal(afterHold.effect.invoice_before.grand_total, 240);
+      assert.equal(afterHold.effect.invoice_before.outstanding_amount, 240);
+      assert.equal(afterHold.effect.invoice_after.currency, 'EUR');
+      assert.equal(afterHold.effect.invoice_after.outstanding_currency, 'USD');
+      assert.equal(afterHold.effect.invoice_after.on_hold, true);
+      assert.equal(afterHold.effect.invoice_after.grand_total, 240);
+      // The peer invoice readback recorded neither currency even though the case
+      // facts say USD; both stay unknown rather than borrowing another value.
+      for (const peerReadback of [afterHold.peer.before, afterHold.peer.after]) {
+        assert.equal(Object.hasOwn(peerReadback, 'currency'), false);
+        assert.equal(Object.hasOwn(peerReadback, 'outstanding_currency'), false);
+        assert.equal(Object.keys(peerReadback).length, 20);
+        assert.equal(peerReadback.name, PEER);
+        assert.equal(peerReadback.grand_total, 410);
+      }
+      assert.equal(afterHold.actions[0].targets[0].before.currency, 'EUR');
+      assert.equal(afterHold.actions[0].targets[0].before.outstanding_currency, 'USD');
+      assert.equal(afterHold.actions[0].targets[0].after.currency, 'EUR');
+      assert.equal(afterHold.actions[0].targets[0].after.outstanding_currency, 'USD');
+      assert.equal(afterHold.effect.protection.targets[0].readback.currency, 'EUR');
+      assert.equal(afterHold.effect.protection.targets[0].readback.outstanding_currency, 'USD');
+      assert.equal(Object.hasOwn(afterHold.effect.protection.peer_readback, 'currency'), false);
+      assert.equal(
+        Object.hasOwn(afterHold.effect.protection.peer_readback, 'outstanding_currency'), false);
+      assert.equal(afterHold.recheck.recorded.conflict, null);
+      assert.equal(afterHold.recheck.independent, null);
+
+      // Strict manual v1 action reads project the recorded currencies out at the boundary.
+      const listed = await hosted.inject({
+        method: 'GET', url: '/api/v1/actions', headers: { cookie: requester },
+      });
+      assert.equal(listed.statusCode, 200, listed.body);
+      const listedAction = listed.json<{ actions: Array<Record<string, any>> }>()
+        .actions.find((item) => item.action_id === actionId)!;
+      assert.ok(Value.Check(ActionView, listedAction));
+      const listedTarget = listedAction.targets[0]!;
+      assert.ok(listedTarget.before && listedTarget.after);
+      assert.equal(Object.hasOwn(listedTarget.before, 'currency'), false);
+      assert.equal(Object.hasOwn(listedTarget.before, 'outstanding_currency'), false);
+      assert.equal(Object.hasOwn(listedTarget.after, 'currency'), false);
+      assert.equal(Object.hasOwn(listedTarget.after, 'outstanding_currency'), false);
+      assert.equal(Object.keys(listedTarget.after).length, 20);
+      assert.equal(listedTarget.after.grand_total, 240);
+      const manual = await manualReaderFor(hosted, requester);
+      const manualActions = await manual.actions(caseId);
+      if (!manualActions.ok) assert.fail(`manual actions reader rejected currency history: ${manualActions.kind}`);
+      assert.equal(manualActions.value.actions.length, 1);
+      assert.equal(Object.hasOwn(manualActions.value.actions[0]!.targets[0].before, 'currency'), false);
+      assert.equal(
+        Object.hasOwn(manualActions.value.actions[0]!.targets[0].before, 'outstanding_currency'), false);
+      const turns = await manual.caseTurns(caseId);
+      if (!turns.ok) assert.fail(`manual case turns reader rejected the case: ${turns.kind}`);
+
+      // Independent recheck readback carries recorded currency on the invoice
+      // and keeps the unrecorded peer unknown.
+      const claim = async () => hosted.inject({
+        method: 'POST', url: '/api/v1/lab/work/claim', headers: connectorHeaders, payload: { v: '1.0' },
+      });
+      const begin = async (work: { work_id: string; attempt_id: string }) => hosted.inject({
+        method: 'POST', url: `/api/v1/lab/work/${work.work_id}/begin`, headers: connectorHeaders,
+        payload: { v: '1.0', attempt_id: work.attempt_id },
+      });
+      const submit = async (work: { work_id: string }, receipt: Record<string, unknown>) => hosted.inject({
+        method: 'PUT', url: `/api/v1/lab/work/${work.work_id}/receipt`, headers: connectorHeaders, payload: receipt,
+      });
+      const recheckWork = (await claim()).json<{ work: { work_id: string; attempt_id: string; kind: string } }>().work;
+      assert.equal(recheckWork.kind, 'invoice.recheck');
+      assert.equal((await begin(recheckWork)).json<{ authorized: boolean }>().authorized, true);
+      const confirmed = await submit(recheckWork, recheckReceiptFor(recheckWork, {
+        invoice: heldObservation(INVOICE, { currency: 'EUR', outstanding_currency: 'USD' }),
+        peer: peerBase(),
+      }));
+      assert.equal(confirmed.statusCode, 200, confirmed.body);
+
+      const afterRecheck = await obligationFor();
+      assert.equal(afterRecheck.recheck.independent.invoice.currency, 'EUR');
+      assert.equal(afterRecheck.recheck.independent.invoice.outstanding_currency, 'USD');
+      assert.equal(afterRecheck.recheck.independent.invoice.outstanding_amount, 240);
+      assert.equal(Object.hasOwn(afterRecheck.recheck.independent.peer, 'currency'), false);
+      assert.equal(Object.hasOwn(afterRecheck.recheck.independent.peer, 'outstanding_currency'), false);
+      assert.equal(afterRecheck.recheck.recorded.last_result, 'held');
+
+      const replyWork = (await claim()).json<{
+        work: { work_id: string; attempt_id: string; kind: string };
+      }>().work;
+      assert.equal(replyWork.kind, 'ticket.reply');
+      assert.equal((await begin(replyWork)).json<{ authorized: boolean }>().authorized, true);
+      const replyDone = await submit(replyWork, replyReceiptFor(replyWork));
+      assert.equal(replyDone.statusCode, 200, replyDone.body);
+
+      // A later lapse records a conflict whose readbacks keep the recorded currency.
+      clock = Date.parse('2026-12-22T11:00:05.000Z');
+      const due = (await claim()).json<{ work: { work_id: string; attempt_id: string; kind: string } }>().work;
+      assert.equal(due.kind, 'invoice.recheck');
+      assert.equal((await begin(due)).json<{ authorized: boolean }>().authorized, true);
+      clock = Date.parse('2026-12-22T11:00:10.000Z');
+      const lapsed = await submit(due, recheckReceiptFor(due, {
+        invoice: releasedObservation(INVOICE, { currency: 'EUR', outstanding_currency: 'USD' }),
+        peer: peerBase(),
+        finished_at: '2026-12-22T11:00:10.000Z',
+      }));
+      assert.equal(lapsed.statusCode, 200, lapsed.body);
+
+      const afterLapse = await obligationFor();
+      const conflict = afterLapse.recheck.recorded.conflict;
+      assert.equal(conflict.kind, 'released_by_finance');
+      assert.equal(conflict.previous_readback.currency, 'EUR');
+      assert.equal(conflict.previous_readback.outstanding_currency, 'USD');
+      assert.equal(conflict.current_readback.currency, 'EUR');
+      assert.equal(conflict.current_readback.outstanding_currency, 'USD');
+      assert.equal(conflict.previous_readback.grand_total, 240);
+      assert.equal(conflict.current_readback.outstanding_amount, 240);
+      assert.equal(afterLapse.recheck.independent.invoice.currency, 'EUR');
+      assert.equal(afterLapse.recheck.independent.invoice.outstanding_currency, 'USD');
+
+      const shift = await hosted.inject({ method: 'GET', url: '/api/v1/shift', headers: { cookie: requester } });
+      assert.equal(shift.statusCode, 200, shift.body);
+      const shiftObligation = shift.json<{ obligations: Array<Record<string, any>> }>()
+        .obligations.find((item) => item.case_id === caseId)!;
+      assert.equal(shiftObligation.effect.invoice_after.currency, 'EUR');
+      assert.equal(shiftObligation.effect.invoice_after.outstanding_currency, 'USD');
+      assert.equal(Object.hasOwn(shiftObligation.peer.after, 'currency'), false);
+      assert.equal(Object.hasOwn(shiftObligation.peer.after, 'outstanding_currency'), false);
+
+      const lapsedAction = await hosted.inject({
+        method: 'GET', url: `/api/v1/actions/${encodeURIComponent(actionId)}`, headers: { cookie: requester },
+      });
+      assert.equal(lapsedAction.statusCode, 200, lapsedAction.body);
+      const lapsedView = lapsedAction.json<Record<string, any>>();
+      assert.ok(Value.Check(ActionView, lapsedView));
+      assert.equal(lapsedView.recheck.last_result, 'conflict');
+      const lapsedConflict = lapsedView.recheck.conflict;
+      assert.ok(lapsedConflict);
+      assert.equal(Object.hasOwn(lapsedConflict.current_readback, 'currency'), false);
+      assert.equal(Object.hasOwn(lapsedConflict.current_readback, 'outstanding_currency'), false);
+      assert.equal(Object.keys(lapsedConflict.current_readback).length, 20);
+      const manualAfterLapse = await manual.actions(caseId);
+      if (!manualAfterLapse.ok) assert.fail(`manual actions reader rejected conflict history: ${manualAfterLapse.kind}`);
+      assert.equal(
+        Object.hasOwn(manualAfterLapse.value.actions[0]!.recheck.conflict.current_readback, 'currency'), false);
+      assert.equal(
+        Object.hasOwn(
+          manualAfterLapse.value.actions[0]!.recheck.conflict.current_readback, 'outstanding_currency'),
+        false);
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P11 hosted obligation: missing payable-account currency stays unknown even with invoice currency and old receipts never borrow peer, case or payment currency', async () => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const clock = Date.parse('2026-12-22T10:06:30.000Z');
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET, redirectUri: REDIRECT_URI,
+      labId: HOSTED_LAB, connectorToken: CONNECTOR_TOKEN, p03Config: config,
+      nowMs: () => clock,
+    });
+    try {
+      const { connectorHeaders, requester, caseId, actionId, holdWork } = await setupApprovedHold(hosted, provider);
+      await pool.query(`
+        INSERT INTO p09_payments(lab_id, business_payment_ref, org_id, kill_bill_invoice_id, case_id,
+          amount_minor, currency, kill_bill_payment_status, formance_settlement_status, erpnext_mirror_status,
+          workflow_status, needs_reconciliation, reconciliation_reason, settle_at, created_at, updated_at)
+        VALUES ($1, 'pay-currency-proof', 'org-a', $2, $3::uuid, 24000, 'USD',
+          'NOT_STARTED', 'NONE', 'NOT_MIRRORED', 'created', false, NULL,
+          '2026-12-23T10:00:00.000Z', '2026-12-22T10:00:00.000Z', '2026-12-22T10:00:00.000Z')`,
+      [HOSTED_LAB, randomUUID(), caseId]);
+      const peerWithCurrency = () => observation(PEER, {
+        bill_no: 'SUP-OBL-0002', grand_total: 410, outstanding_amount: 410,
+        currency: 'EUR', outstanding_currency: 'GBP',
+      });
+      const held = await hosted.inject({
+        method: 'PUT', url: `/api/v1/lab/work/${holdWork.work_id}/receipt`, headers: connectorHeaders,
+        payload: holdReceiptFor(holdWork, {
+          before: observation(INVOICE, { currency: 'EUR' }),
+          after: heldObservation(INVOICE, { currency: 'EUR' }),
+          peer_before: peerWithCurrency(),
+          peer_after: peerWithCurrency(),
+        }),
+      });
+      assert.equal(held.statusCode, 200, held.body);
+
+      const obligationFor = async () => {
+        const response = await hosted.inject({
+          method: 'GET', url: `/api/v1/obligations?case_id=${encodeURIComponent(caseId)}`,
+          headers: { cookie: requester },
+        });
+        assert.equal(response.statusCode, 200, response.body);
+        return response.json<{ obligations: Array<Record<string, any>> }>().obligations[0]!;
+      };
+      const afterHold = await obligationFor();
+      // The invoice currency is recorded for the total, but the missing
+      // payable-account currency leaves the outstanding balance currency unknown.
+      assert.equal(afterHold.effect.invoice_before.currency, 'EUR');
+      assert.equal(Object.hasOwn(afterHold.effect.invoice_before, 'outstanding_currency'), false);
+      assert.equal(Object.keys(afterHold.effect.invoice_before).length, 21);
+      assert.equal(afterHold.effect.invoice_before.grand_total, 240);
+      assert.equal(afterHold.effect.invoice_after.currency, 'EUR');
+      assert.equal(Object.hasOwn(afterHold.effect.invoice_after, 'outstanding_currency'), false);
+      assert.equal(Object.keys(afterHold.effect.invoice_after).length, 21);
+      assert.equal(afterHold.effect.invoice_after.on_hold, true);
+      assert.equal(afterHold.actions[0].targets[0].before.currency, 'EUR');
+      assert.equal(Object.hasOwn(afterHold.actions[0].targets[0].before, 'outstanding_currency'), false);
+      assert.equal(Object.hasOwn(afterHold.actions[0].targets[0].after, 'outstanding_currency'), false);
+      assert.equal(afterHold.effect.protection.targets[0].readback.currency, 'EUR');
+      assert.equal(
+        Object.hasOwn(afterHold.effect.protection.targets[0].readback, 'outstanding_currency'), false);
+      assert.equal(Object.keys(afterHold.effect.protection.targets[0].readback).length, 21);
+      // The peer's own recorded invoice and payable-account currencies stay on
+      // the peer readback only.
+      assert.equal(afterHold.effect.protection.peer_readback.currency, 'EUR');
+      assert.equal(afterHold.effect.protection.peer_readback.outstanding_currency, 'GBP');
+      assert.equal(afterHold.peer.before.currency, 'EUR');
+      assert.equal(afterHold.peer.before.outstanding_currency, 'GBP');
+      assert.equal(afterHold.peer.after.currency, 'EUR');
+      assert.equal(afterHold.peer.after.outstanding_currency, 'GBP');
+      // The case facts and the linked payment row say USD; neither fills the invoice.
+      assert.equal(afterHold.observation.record.facts.currency, 'USD');
+      assert.equal(afterHold.payment.state, 'linked');
+      assert.equal(afterHold.payment.links[0].currency, 'USD');
+
+      const actionRead = await hosted.inject({
+        method: 'GET', url: `/api/v1/actions/${encodeURIComponent(actionId)}`, headers: { cookie: requester },
+      });
+      assert.equal(actionRead.statusCode, 200, actionRead.body);
+      const actionView = actionRead.json<Record<string, any>>();
+      assert.ok(Value.Check(ActionView, actionView));
+      const legacyTarget = actionView.targets[0]!;
+      assert.ok(legacyTarget.before && legacyTarget.after);
+      assert.equal(Object.keys(legacyTarget.before).length, 20);
+      assert.equal(Object.keys(legacyTarget.after).length, 20);
+      assert.equal(Object.hasOwn(legacyTarget.before, 'currency'), false);
+      assert.equal(Object.hasOwn(legacyTarget.before, 'outstanding_currency'), false);
+      assert.equal(Object.hasOwn(legacyTarget.after, 'currency'), false);
+      assert.equal(Object.hasOwn(legacyTarget.after, 'outstanding_currency'), false);
+      const manual = await manualReaderFor(hosted, requester);
+      const manualActions = await manual.actions(caseId);
+      if (!manualActions.ok) assert.fail(`manual actions reader rejected legacy history: ${manualActions.kind}`);
+      assert.equal(manualActions.value.actions.length, 1);
+
+      const claim = await hosted.inject({
+        method: 'POST', url: '/api/v1/lab/work/claim', headers: connectorHeaders, payload: { v: '1.0' },
+      });
+      const recheckWork = claim.json<{ work: { work_id: string; attempt_id: string; kind: string } }>().work;
+      assert.equal(recheckWork.kind, 'invoice.recheck');
+      const begun = await hosted.inject({
+        method: 'POST', url: `/api/v1/lab/work/${recheckWork.work_id}/begin`, headers: connectorHeaders,
+        payload: { v: '1.0', attempt_id: recheckWork.attempt_id },
+      });
+      assert.equal(begun.json<{ authorized: boolean }>().authorized, true);
+      const confirmed = await hosted.inject({
+        method: 'PUT', url: `/api/v1/lab/work/${recheckWork.work_id}/receipt`, headers: connectorHeaders,
+        payload: recheckReceiptFor(recheckWork, { peer: peerWithCurrency() }),
+      });
+      assert.equal(confirmed.statusCode, 200, confirmed.body);
+
+      const afterRecheck = await obligationFor();
+      assert.equal(Object.hasOwn(afterRecheck.recheck.independent.invoice, 'currency'), false);
+      assert.equal(Object.hasOwn(afterRecheck.recheck.independent.invoice, 'outstanding_currency'), false);
+      assert.equal(Object.keys(afterRecheck.recheck.independent.invoice).length, 20);
+      assert.equal(afterRecheck.recheck.independent.invoice.outstanding_amount, 240);
+      assert.equal(afterRecheck.recheck.independent.peer.currency, 'EUR');
+      assert.equal(afterRecheck.recheck.independent.peer.outstanding_currency, 'GBP');
+      assert.equal(afterRecheck.recheck.recorded.last_result, 'held');
+      assert.equal(afterRecheck.recheck.recorded.conflict, null);
     } finally {
       await hosted.close();
     }

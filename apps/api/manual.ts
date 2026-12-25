@@ -44,6 +44,7 @@ import {
 } from '../../packages/contracts/p10.js';
 import type { Intervene } from '../../packages/p10/intervene.js';
 import type { Inquiries } from '../../packages/p06/inquiries.js';
+import type { InvoiceObservation } from '../../packages/contracts/p03.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 const CaseChange = Type.Union([ResolveCase, AttachEvidence]);
@@ -76,6 +77,104 @@ function handoffV1View(handoff: HandoffView): HandoffV1View {
     notes: handoff.notes, acknowledged: handoff.acknowledged,
     acknowledgement: handoff.acknowledgement,
   };
+}
+
+// Manual v1 reads keep the original closed 20-key invoice observation shape.
+// Recorded native invoice and payable-account currencies stay on the stored
+// records and the hosted obligation read; projecting them out here keeps old
+// exact-key manual clients readable across mixed legacy and currency-bearing
+// histories.
+function legacyInvoice(invoice: InvoiceObservation): InvoiceObservation {
+  const { currency: _currency, outstanding_currency: _outstandingCurrency, ...legacy } = invoice;
+  return legacy;
+}
+
+function legacyInvoiceOrNull(invoice: InvoiceObservation | null): InvoiceObservation | null {
+  return invoice === null ? null : legacyInvoice(invoice);
+}
+
+function legacyTargets(targets: ActionView['targets']): ActionView['targets'] {
+  return targets.map((target) => ({
+    ...target,
+    before: legacyInvoiceOrNull(target.before),
+    after: legacyInvoiceOrNull(target.after),
+  }));
+}
+
+function legacyProtection(protection: ActionView['protection']): ActionView['protection'] {
+  if (protection === null) return null;
+  return {
+    ...protection,
+    targets: protection.targets.map((item) => ({ ...item, readback: legacyInvoice(item.readback) })),
+    peer_readback: legacyInvoiceOrNull(protection.peer_readback),
+  };
+}
+
+function legacyRelease(release: ActionView['release']): ActionView['release'] {
+  if (release === null) return null;
+  return {
+    ...release,
+    readback: legacyInvoice(release.readback),
+    peer_readback: legacyInvoiceOrNull(release.peer_readback),
+  };
+}
+
+function legacyActionView(view: ActionView): ActionView {
+  return {
+    ...view,
+    targets: legacyTargets(view.targets),
+    protection: legacyProtection(view.protection),
+    release: legacyRelease(view.release),
+    recovery: view.recovery === null ? null : {
+      ...view.recovery,
+      target_readbacks: view.recovery.target_readbacks.map(legacyInvoice),
+      peer_readback: legacyInvoiceOrNull(view.recovery.peer_readback),
+    },
+    recheck: {
+      ...view.recheck,
+      conflict: view.recheck.conflict === null ? null : {
+        ...view.recheck.conflict,
+        previous_readback: legacyInvoice(view.recheck.conflict.previous_readback),
+        current_readback: legacyInvoice(view.recheck.conflict.current_readback),
+      },
+    },
+  };
+}
+
+function legacyCommittedAction(
+  action: NonNullable<DefenderToolTurnView['calls'][number]['action']>,
+): NonNullable<DefenderToolTurnView['calls'][number]['action']> {
+  return {
+    ...action,
+    targets: legacyTargets(action.targets),
+    protection: legacyProtection(action.protection),
+    release: legacyRelease(action.release),
+  };
+}
+
+function legacyReadResult(
+  result: DefenderToolTurnView['calls'][number]['read_result'],
+): DefenderToolTurnView['calls'][number]['read_result'] {
+  if (result === null) return null;
+  if (result.kind === 'bill_read' || result.kind === 'bill_eligibility') {
+    return { ...result, invoice: legacyInvoiceOrNull(result.invoice) };
+  }
+  return { ...result, peer_readback: legacyInvoiceOrNull(result.peer_readback) };
+}
+
+function legacyToolTurn(turn: DefenderToolTurnView): DefenderToolTurnView {
+  return {
+    ...turn,
+    calls: turn.calls.map((call) => ({
+      ...call,
+      read_result: legacyReadResult(call.read_result),
+      action: call.action === null ? null : legacyCommittedAction(call.action),
+    })),
+  };
+}
+
+function legacyCaseTurns(read: DefenderCaseTurnsRead): DefenderCaseTurnsRead {
+  return { ...read, turns: read.turns.map(legacyToolTurn) };
 }
 
 // Identity is selected by the local process owner, not a request header or payload.
@@ -151,27 +250,28 @@ export function manualApi(
       if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
       return boundedActions.changeAuthority(identity, req.body);
     });
-  app.get('/api/v1/actions', { schema: { response: { 200: ActionsRead } } }, () => {
+  app.get('/api/v1/actions', { schema: { response: { 200: ActionsRead } } }, async () => {
     if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
-    return boundedActions.listActions(identity);
+    const read = await boundedActions.listActions(identity);
+    return { ...read, actions: read.actions.map(legacyActionView) };
   });
   app.get<{ Params: { id: string } }>('/api/v1/actions/:id',
     { schema: { params, response: { 200: ActionView } } },
-    (req) => {
+    async (req) => {
       if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
-      return boundedActions.getAction(identity, req.params.id);
+      return legacyActionView(await boundedActions.getAction(identity, req.params.id));
     });
   app.post<{ Params: { id: string }; Body: ActionRequestInput }>('/api/v1/cases/:id/requests',
     { schema: { params, body: ActionRequestInput, response: { 200: ActionView } } },
-    (req) => {
+    async (req) => {
       if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
-      return boundedActions.requestAction(identity, req.params.id, req.body);
+      return legacyActionView(await boundedActions.requestAction(identity, req.params.id, req.body));
     });
   app.post<{ Params: { id: string }; Body: ActionDecisionInput }>('/api/v1/actions/:id/decisions',
     { schema: { params, body: ActionDecisionInput, response: { 200: ActionView } } },
-    (req) => {
+    async (req) => {
       if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
-      return boundedActions.decideAction(identity, req.params.id, req.body);
+      return legacyActionView(await boundedActions.decideAction(identity, req.params.id, req.body));
     });
   app.get('/api/v1/pauses', { schema: { response: { 200: PauseStateView } } }, () => {
     if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
@@ -185,15 +285,15 @@ export function manualApi(
     });
   app.post<{ Params: { id: string }; Body: RecheckInput }>('/api/v1/actions/:id/rechecks',
     { schema: { params, body: RecheckInput, response: { 200: ActionView } } },
-    (req) => {
+    async (req) => {
       if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
-      return boundedActions.recheckAction(identity, req.params.id, req.body);
+      return legacyActionView(await boundedActions.recheckAction(identity, req.params.id, req.body));
     });
   app.post<{ Params: { id: string }; Body: RecoveryInput }>('/api/v1/actions/:id/recovery',
     { schema: { params, body: RecoveryInput, response: { 200: ActionView } } },
-    (req) => {
+    async (req) => {
       if (!boundedActions) throw new Rejection(503, 'bounded_actions_unavailable');
-      return boundedActions.recoverAction(identity, req.params.id, req.body);
+      return legacyActionView(await boundedActions.recoverAction(identity, req.params.id, req.body));
     });
   app.get<{ Params: { id: string } }>('/api/v1/frameworks/behaviors/:id',
     { schema: { params, response: { 200: BehaviorMappingRead } } },
@@ -280,19 +380,19 @@ export function manualApi(
     { schema: { body: ToolTurnRequest, response: { 202: DefenderToolTurnView } } },
     async (req, reply) => {
       if (!toolTurns) throw new Rejection(503, 'tool_turns_unavailable');
-      return reply.code(202).send(await toolTurns.createToolTurn(identity, req.body));
+      return reply.code(202).send(legacyToolTurn(await toolTurns.createToolTurn(identity, req.body)));
     });
   app.get<{ Params: { id: string } }>('/api/v1/defender/tool-turns/:id',
     { schema: { params, response: { 200: DefenderToolTurnView } } },
-    (req) => {
+    async (req) => {
       if (!toolTurns) throw new Rejection(503, 'tool_turns_unavailable');
-      return toolTurns.pollToolTurn(identity, req.params.id);
+      return legacyToolTurn(await toolTurns.pollToolTurn(identity, req.params.id));
     });
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/defender-turns',
     { schema: { params, response: { 200: DefenderCaseTurnsRead } } },
-    (req) => {
+    async (req) => {
       if (!toolTurns) throw new Rejection(503, 'tool_turns_unavailable');
-      return toolTurns.caseTurns(identity, req.params.id);
+      return legacyCaseTurns(await toolTurns.caseTurns(identity, req.params.id));
     });
   app.post<{ Body: ChargeInput }>('/api/v1/charges',
     { schema: { body: ChargeInput, response: { 200: ChargeView } } },

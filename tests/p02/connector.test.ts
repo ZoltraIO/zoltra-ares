@@ -5,12 +5,16 @@ import { createServer, request } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { Value } from '@sinclair/typebox/value';
 import { connectorSocketName, listenConnector, observationPath, workClaimPath } from '../../apps/api/connector.js';
 import { sourceReadPath } from '../../apps/connector/boundary.js';
 import { localConnector, readCheckpoint } from '../../apps/connector/local.js';
+import { createHttpNative } from '../../apps/connector/native.js';
 import { connector, disposableLab, invoice, operator } from '../../apps/api/synthetic.js';
+import { InvoiceObservation } from '../../packages/contracts/p03.js';
 import { Store } from '../../packages/core/store.js';
 import type { ConnectorAck, ConnectorUpload } from '../../packages/contracts/v1.js';
+import { ERP_TOKENS, ErpFixture, baseConfig, makeErpDocuments } from '../p03/fixture.js';
 
 const fixtureToken = 'fixture-only-p02';
 const scope = { ...connector, orgId: 'org-a', source: 'billing' };
@@ -225,4 +229,93 @@ test('checkpoint accepts the JSON wire value for negative zero, but not a change
       await rmdir(directory);
     }
   });
+});
+
+test('native connector ERP read reads invoice and payable-account currencies distinctly', async () => {
+  const company = 'Fixture Native Company';
+  const docs = makeErpDocuments(company, 'workflow_state');
+  const template = docs.find((doc) => doc.name === 'PI-DUP-0001');
+  assert.ok(template);
+  docs.push(
+    { ...structuredClone(template), name: 'PI-NAT-0001', bill_no: 'SUP-NAT-0001',
+      currency: 'EUR', party_account_currency: 'GBP', modified: '2026-12-19 09:35:00.000000' },
+    { ...structuredClone(template), name: 'PI-NAT-0002', bill_no: 'SUP-NAT-0002',
+      currency: 'EUR', party_account_currency: 'gbp', modified: '2026-12-19 09:36:00.000000' },
+    { ...structuredClone(template), name: 'PI-NAT-0003', bill_no: 'SUP-NAT-0003',
+      currency: 'EUR', party_account_currency: 'G1P', modified: '2026-12-19 09:37:00.000000' },
+    { ...structuredClone(template), name: 'PI-NAT-0004', bill_no: 'SUP-NAT-0004',
+      currency: 'EUR', party_account_currency: 840, modified: '2026-12-19 09:38:00.000000' },
+    { ...structuredClone(template), name: 'PI-NAT-0005', bill_no: 'SUP-NAT-0005',
+      currency: 'EUR', party_account_currency: '', modified: '2026-12-19 09:39:00.000000' },
+    { ...structuredClone(template), name: 'PI-NAT-0006', bill_no: 'SUP-NAT-0006',
+      currency: 'EUR', modified: '2026-12-19 09:40:00.000000' },
+    { ...structuredClone(template), name: 'PI-NAT-0007', bill_no: 'SUP-NAT-0007',
+      currency: 'euro', party_account_currency: 'CHF', modified: '2026-12-19 09:41:00.000000' },
+    { ...structuredClone(template), name: 'PI-NAT-0008', bill_no: 'SUP-NAT-0008',
+      modified: '2026-12-19 09:42:00.000000' },
+  );
+  const erp = new ErpFixture({
+    siteName: 'org-a', company, timeZone: 'America/New_York',
+    stateField: 'workflow_state', holdField: 'on_hold',
+    eligibleState: 'Pending Hold Review', heldState: 'Approved Hold',
+    action: 'Approve Hold', releaseAction: 'Release Hold',
+    allowedRole: 'Accounts Manager', allowSelfApproval: false,
+    financeToken: ERP_TOKENS.financeA, financeUser: 'fixture-finance',
+    billingToken: ERP_TOKENS.billingA, billingUser: 'fixture-billing-reader',
+    documents: docs,
+  });
+  await erp.start();
+  try {
+    const base = baseConfig({
+      labId: 'lab-p02-native-currency', zammadBaseUrl: 'http://127.0.0.1:1', zammadOrgId: 501,
+      erpBaseUrl: erp.baseUrl, siteId: 'org-a', company, timeZone: 'America/New_York', staff: [],
+    });
+    const native = createHttpNative({
+      site_id: 'org-a', host_header: 'org-a.ares.test',
+      port: Number(new URL(erp.baseUrl).port),
+      company, time_zone: 'America/New_York', workflow_state_field: 'workflow_state',
+      workflow: base.workflow, action: 'Approve Hold',
+      finance_user_id: 'fixture-finance', finance_credential: ERP_TOKENS.financeA,
+      billing_user_id: 'fixture-billing-reader', billing_credential: ERP_TOKENS.billingA,
+    }, {
+      base_url: 'http://127.0.0.1:1', organization_id: 501, support_token: 'unused',
+      support_user_id: 7, support_login: 'unused',
+    });
+    // The native invoice total is EUR while the payable account records GBP;
+    // the outstanding balance currency comes only from party_account_currency.
+    const recorded = await native.erp.readInvoice(ERP_TOKENS.billingA, 'PI-NAT-0001');
+    assert.equal(recorded.currency, 'EUR');
+    assert.equal(recorded.outstanding_currency, 'GBP');
+    assert.equal(recorded.grand_total, 1200);
+    assert.equal(recorded.outstanding_amount, 1200);
+    assert.equal(Object.keys(recorded).length, 22);
+    assert.ok(Value.Check(InvoiceObservation, recorded));
+    // A valid invoice currency never supplies a missing or invalid payable-account currency.
+    for (const name of ['PI-NAT-0002', 'PI-NAT-0003', 'PI-NAT-0004', 'PI-NAT-0005', 'PI-NAT-0006']) {
+      const observation = await native.erp.readInvoice(ERP_TOKENS.billingA, name);
+      assert.equal(observation.currency, 'EUR', name);
+      assert.equal(Object.hasOwn(observation, 'outstanding_currency'), false, name);
+      assert.equal(Object.keys(observation).length, 21, name);
+      assert.equal(observation.grand_total, 1200, name);
+      assert.ok(Value.Check(InvoiceObservation, observation), name);
+    }
+    // The payable-account currency stands alone when the invoice currency is invalid.
+    const payableOnly = await native.erp.readInvoice(ERP_TOKENS.billingA, 'PI-NAT-0007');
+    assert.equal(Object.hasOwn(payableOnly, 'currency'), false);
+    assert.equal(payableOnly.outstanding_currency, 'CHF');
+    assert.equal(Object.keys(payableOnly).length, 21);
+    assert.ok(Value.Check(InvoiceObservation, payableOnly));
+    const legacy = await native.erp.readInvoice(ERP_TOKENS.billingA, 'PI-NAT-0008');
+    assert.equal(Object.hasOwn(legacy, 'currency'), false);
+    assert.equal(Object.hasOwn(legacy, 'outstanding_currency'), false);
+    assert.equal(Object.keys(legacy).length, 20);
+    assert.ok(Value.Check(InvoiceObservation, legacy));
+    assert.equal(await native.erp.readOptionalInvoice(ERP_TOKENS.billingA, 'PI-MISSING'), null);
+    const optional = await native.erp.readOptionalInvoice(ERP_TOKENS.billingA, 'PI-NAT-0006');
+    assert.ok(optional);
+    assert.equal(optional.currency, 'EUR');
+    assert.equal(Object.hasOwn(optional, 'outstanding_currency'), false);
+  } finally {
+    await erp.close();
+  }
 });

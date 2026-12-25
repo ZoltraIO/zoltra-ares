@@ -97,6 +97,8 @@ export class FrappeClient {
       throw new AdapterFailure('invalid');
     }
     const releaseDate = raw.release_date == null || raw.release_date === '' ? null : raw.release_date;
+    const currency = record.currency;
+    const outstandingCurrency = record.party_account_currency;
     const observation: InvoiceObservation = {
       site_id: context.site.site_id,
       name: raw.name,
@@ -115,6 +117,9 @@ export class FrappeClient {
       bill_no: raw.bill_no ?? '',
       grand_total: raw.grand_total,
       outstanding_amount: raw.outstanding_amount,
+      ...(typeof currency === 'string' && /^[A-Z]{3}$/.test(currency) ? { currency } : {}),
+      ...(typeof outstandingCurrency === 'string' && /^[A-Z]{3}$/.test(outstandingCurrency)
+        ? { outstanding_currency: outstandingCurrency } : {}),
       is_return: raw.is_return === 1,
       is_paid: raw.is_paid === 1,
       observed_at: nowUtc(),

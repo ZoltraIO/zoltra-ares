@@ -179,6 +179,13 @@ export const InvoiceObservation = Type.Object({
   bill_no: Type.String({ maxLength: 140 }),
   grand_total: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
   outstanding_amount: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+  // Native Purchase Invoice `currency` (ERPNext grand_total currency) from the exact-invoice read.
+  // Absent when legacy or when the read did not return a valid code (unknown).
+  currency: Type.Optional(Type.String({ pattern: '^[A-Z]{3}$' })),
+  // Native Purchase Invoice `party_account_currency` (the payable-account currency ERPNext
+  // records outstanding_amount in). Absent when legacy or missing/invalid, even when
+  // `currency` is known (unknown).
+  outstanding_currency: Type.Optional(Type.String({ pattern: '^[A-Z]{3}$' })),
   is_return: Type.Boolean(),
   is_paid: Type.Boolean(),
   observed_at: P03Time,

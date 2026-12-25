@@ -260,6 +260,7 @@ pre { max-width: 100%; margin-top: 12px; padding: 14px 16px; overflow-x: auto; b
 .entity-links li + li { margin-top: 8px; }
 .finding { padding-left: 12px; border-left: 2px solid var(--edge); }
 .finding blockquote { margin-top: 4px; }
+.added-record { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--edge); }
 .draft-line { display: flex; justify-content: space-between; gap: 12px; margin: 6px 0 12px; font-size: 12px; line-height: 18px; }
 #disposition-form .primary { margin-top: 14px; }
 .sim-note { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; color: var(--second); font-size: 12px; line-height: 18px; }

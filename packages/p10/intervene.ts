@@ -110,11 +110,11 @@ type CaseRow = {
   opened_at: Date;
 };
 
-function caseSnapshot(row: CaseRow): CaseSnapshot {
+function caseSnapshot(row: CaseRow, attached: string[] = []): CaseSnapshot {
   const view: CaseSnapshot = {
     case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
     scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
-    evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
+    evidence_refs: [...new Set([row.evidence_ref, ...attached])], outstanding_action_ids: [],
   };
   if (!Value.Check(CaseSnapshot, view)) throw new Error('invalid_case_snapshot');
   return view;
@@ -219,6 +219,15 @@ export class Intervene {
       FROM cases WHERE lab_id=$1 AND case_id::text=$2${lock ? ' FOR UPDATE' : ''}`,
       [labId, caseId]);
     return row;
+  }
+
+  private async attachedRefs(db: PoolClient, labId: string, caseId: string): Promise<string[]> {
+    const { rows } = await db.query<{ ref: string }>(`
+      SELECT change->'input'->>'evidence_ref' AS ref
+      FROM case_changes
+      WHERE lab_id=$1 AND case_id=$2::uuid AND change->'input'->>'kind'='attach'
+      ORDER BY revision`, [labId, caseId]);
+    return rows.map((row) => row.ref);
   }
 
   private async pauseFor(
@@ -327,8 +336,9 @@ export class Intervene {
       }
       const current = await this.caseFor(db, actor.labId, caseId, true);
       if (!current) throw new Rejection(404, 'case_not_found');
+      const attached = await this.attachedRefs(db, actor.labId, caseId);
       if (current.revision !== input.expected_revision || current.status !== 'open')
-        throw new StaleDecision(caseSnapshot(current));
+        throw new StaleDecision(caseSnapshot(current, attached));
       const at = this.now();
       const revision = current.revision + 1;
       const { rows: [updated] } = await db.query<CaseRow>(`
@@ -339,7 +349,7 @@ export class Intervene {
         actor.labId, caseId, actor.principalId, revision,
       ]);
       if (!updated) throw new Rejection(404, 'case_not_found');
-      const snapshot = caseSnapshot(updated);
+      const snapshot = caseSnapshot(updated, attached);
       const pause: PauseRecord = {
         scope: 'case', case_id: caseId, paused_at: at,
         paused_by: actor.principalId, reason: input.reason,

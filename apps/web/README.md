@@ -93,4 +93,4 @@ The browser test for this screen uses `tests/p07b/stdio.ts` in place of `tests/p
 - Sign-in, or any use outside the isolated test
 - Bundled fonts; the page uses matching fonts if they are installed and system fonts otherwise
 
-The version 1.0 contract has no severity field, so the console shows "Not set". Its only case change after opening is a resolution, so a stale case here is always an already resolved one.
+The version 1.0 contract has no severity field, so the console shows "Not set". After opening, a case can be resolved, taken over or have evidence attached. The timeline names each one, and an attached record shows its ID and any note. This page has no control for attaching. In the offline demo the only change is a resolution, so a stale case there is always an already resolved one.

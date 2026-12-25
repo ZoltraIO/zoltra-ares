@@ -1,9 +1,9 @@
 import Fastify, { type InjectOptions } from 'fastify';
 import { Type } from '@sinclair/typebox';
-import { Id, OpenCase, ResolveCase, EvidenceQuery, EvidencePage, Observation, CaseDecisionConflict,
+import { Id, OpenCase, ResolveCase, AttachEvidence, EvidenceQuery, EvidencePage, Observation, CaseDecisionConflict,
   CaseOpenConflict, ManualProfile, CaseRead, CaseSnapshot,
   type CaseExistsConflict, type CaseRevisionConflict, type OpenCase as Open, type ResolveCase as Resolve,
-  type EvidenceQuery as Query } from '../../packages/contracts/v1.js';
+  type AttachEvidence as Attach, type EvidenceQuery as Query } from '../../packages/contracts/v1.js';
 import { ExistingCase, Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
 import {
   CaseLinkClaim, CaseLinkClaimInput, CaseLinksRead, DefenderSourceBatchView, DefenderStatus,
@@ -45,6 +45,7 @@ import type { Intervene } from '../../packages/p10/intervene.js';
 import type { Inquiries } from '../../packages/p06/inquiries.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
+const CaseChange = Type.Union([ResolveCase, AttachEvidence]);
 
 // Identity is selected by the local process owner, not a request header or payload.
 // Only in-process injection is exposed; this is not a hosted authentication adapter.
@@ -206,8 +207,8 @@ export function manualApi(
   app.post<{ Body: Open }>('/api/v1/cases',
     { schema: { body: OpenCase, response: { 201: CaseSnapshot, 409: CaseOpenConflict } } },
     async (req, reply) => reply.code(201).send(await store.changeCase(identity, req.body)));
-  app.post<{ Params: { id: string }; Body: Resolve }>('/api/v1/cases/:id/changes',
-    { schema: { params, body: ResolveCase, response: { 200: CaseSnapshot, 409: CaseDecisionConflict } } },
+  app.post<{ Params: { id: string }; Body: Resolve | Attach }>('/api/v1/cases/:id/changes',
+    { schema: { params, body: CaseChange, response: { 200: CaseSnapshot, 409: CaseDecisionConflict } } },
     (req) => store.changeCase(identity, req.body, req.params.id));
   app.get('/api/v1/defender/status', { schema: { response: { 200: DefenderStatus } } }, async () => {
     if (defenderTurns) return defenderTurns.status(identity);

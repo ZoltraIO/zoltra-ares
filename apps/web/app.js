@@ -41,6 +41,9 @@ let observation;
 let record;
 let subject;
 
+// Records added to the case later, by ref. Stored records never change. A missing one shows by its ID.
+const addedRecords = new Map();
+
 function setObservation(value) {
   observation = value;
   ({ record } = value);
@@ -459,6 +462,11 @@ async function fetchWorkspace(signal, evidence) {
   }
   const read = await manual.readCase(caseId, signal);
   if (!read.ok) return { ...read, what: 'this case' };
+  // The case still loads if one of these can't be read.
+  await Promise.all(read.value.case.evidence_refs.slice(1).filter((ref) => !addedRecords.has(ref)).map(async (ref) => {
+    const extra = await manual.readRecord(ref, signal);
+    if (extra.ok) addedRecords.set(ref, extra.value);
+  }));
   const known = Math.max(view?.case.case_id === caseId ? view.case.revision : 0, outstanding?.snapshot?.revision ?? 0);
   if (read.value.case.revision < known) return { ok: false, kind: 'older', what: 'this case' };
   if (!first && !evidence) return { ok: true, read: read.value };
@@ -794,6 +802,23 @@ function findingSummary() {
   return '<p>None recorded.</p>';
 }
 
+// An opening has no kind. Anything this page doesn't know is never called an opening.
+function changeTitle(input) {
+  if (!Object.hasOwn(input, 'kind')) return 'Case opened';
+  return { resolve: 'Case resolved', takeover: 'Case taken over', attach: 'Evidence attached' }[input.kind] ?? 'Case changed';
+}
+
+// The exact record that was added, and the note left with it.
+function attachedRecord({ evidence_ref: ref, note }) {
+  const item = addedRecords.get(ref);
+  return `${item ? `<p>Record ${mono(item.native_id)} · invoice ${mono(item.subject.native_invoice_id)} · ${mono(item.subject.org_id)} · ${mono(item.subject.source)}</p>
+      <p class="quiet">${esc(item.operation)}, ${stamp(item.occurred_at)}</p>` : ''}
+    <p class="quiet">Evidence ID <span class="mono breakable">${esc(ref)}</span></p>
+    ${note ? `<blockquote>${esc(note)}</blockquote>` : ''}`;
+}
+
+const attachments = () => view.changes.filter((item) => item.change.input.kind === 'attach');
+
 // Case changes and the source event, newest first by when each happened. A tie keeps the case's own
 // order, and a case change at the same instant as the source event is shown above it.
 function timelinePanel() {
@@ -803,11 +828,13 @@ function timelinePanel() {
     at: when, rank: revision + 1, html: `<li data-at="${esc(when)}">
         <div class="timeline-mark mono">r${revision}</div>
         <div>
-          <p class="timeline-title"><strong>${input.kind === 'resolve' ? 'Case resolved' : input.kind === 'takeover' ? 'Case taken over' : 'Case opened'}</strong>${simulated}</p>
+          <p class="timeline-title"><strong>${changeTitle(input)}</strong>${simulated}</p>
           <p class="quiet">${mono(by)} · ${stamp(when)}</p>
           ${input.kind === 'resolve' ? `<p>Routine dispute</p><blockquote>${esc(input.reason)}</blockquote>`
     : input.kind === 'takeover' ? `<p>Taken over by ${mono(by)}</p><blockquote>${esc(input.reason)}</blockquote>`
-      : `<p>${words.opened}</p>`}
+      : input.kind === 'attach' ? attachedRecord(input)
+        : Object.hasOwn(input, 'kind') ? '' : `<p>${words.opened}</p>
+          <p class="quiet">Record ${mono(record.native_id)}</p>`}
           ${manual ? `<p class="quiet">Request ${mono(input.request_id)}</p>` : ''}
         </div></li>`,
   }));
@@ -854,6 +881,7 @@ function evidencePanel(found) {
   if (!found) return `<h2 tabindex="-1" data-start>Evidence</h2>
     <p>Couldn't load this record. The case is unchanged.</p>
     <a class="button" href="${links.evidence}" data-replace data-key="linked-evidence">Show linked evidence</a>`;
+  const added = attachments();
   return `<section>
     <div class="title-line"><h2 tabindex="-1" data-start>Invoice dispute recorded</h2>${chip(words.source)}</div>
     ${facts([
@@ -878,7 +906,12 @@ function evidencePanel(found) {
         <span class="quiet">Read only</span>
       </div>
       <pre id="original" tabindex="0" role="region" aria-label="Original record" ${inspectorOpen ? '' : 'hidden'}>${esc(JSON.stringify(record, null, 2))}</pre>
-    </section></section>`;
+    </section>
+    ${added.length ? `<section class="block" data-key="evidence-added"><h3>Added to this case later</h3>
+      <p class="quiet">The case was opened from the record above. These were added after that.</p>
+      ${added.map((item) => `<div class="added-record">${attachedRecord(item.change.input)}
+        <p class="quiet">Added by ${mono(item.principal_id)} · ${stamp(item.recorded_at)}</p></div>`).join('')}</section>` : ''}
+  </section>`;
 }
 
 const savedDraft = (text) => `<label for="saved-draft">Your draft</label>
@@ -1815,11 +1848,13 @@ function fixtureCase({ case: kase, changes }) {
   ])}
     <ol class="timeline">${[...changes].reverse().map(({ revision, principal_id: by, change: { input }, recorded_at: when }) => `<li>
       <div class="timeline-mark mono">r${revision}</div><div>
-        <p class="timeline-title"><strong>${input.kind === 'resolve' ? 'Case resolved' : input.kind === 'takeover' ? 'Case taken over' : 'Case opened'}</strong></p>
+        <p class="timeline-title"><strong>${changeTitle(input)}</strong></p>
         <p class="quiet">${mono(by)} · ${stamp(when)}</p>
         ${input.kind === 'resolve' ? `<blockquote>${esc(input.reason)}</blockquote>`
     : input.kind === 'takeover' ? `<p>Taken over by ${mono(by)}</p><blockquote>${esc(input.reason)}</blockquote>`
-      : '<p>Opened from one evidence record.</p>'}
+      : input.kind === 'attach' ? attachedRecord(input)
+        : Object.hasOwn(input, 'kind') ? '' : `<p>Opened from one evidence record.</p>
+          <p class="quiet">Evidence ID <span class="mono breakable">${esc(input.evidence_ref)}</span></p>`}
         <p class="quiet">Request ${mono(input.request_id)}</p></div></li>`).join('')}</ol>
     <p class="quiet">Read only</p>
   </article>`;

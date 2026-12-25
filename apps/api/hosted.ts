@@ -995,6 +995,45 @@ function searchWhere(
   return where;
 }
 
+// One row per matching case for search lists, totals, bounds and buckets.
+// A case's evidence is its immutable original evidence_ref plus every exact
+// record attached to it in this lab's case_changes audit trail. Filters,
+// time window and pinned/newer scope apply to one observation row at a time.
+// For pinned case queries, attached evidence is eligible only when the attach
+// audit row was recorded at or before pinnedAt, matching the observation
+// boundary so a later attachment cannot change pinned case results, totals or
+// bars. Newer case counts omit that attachment cutoff to keep the established
+// arrival-based newer-observation contract. The representative matching
+// observation is the latest chosen time (tie: ref DESC), so a case matching
+// several evidence records still counts once.
+function searchCaseFromSql(
+  timeSql: string, where: string[], params: SqlParams, attachmentBefore?: string,
+): string {
+  const attachBound = attachmentBefore === undefined
+    ? ''
+    : ` AND h.recorded_at <= ${params.add(attachmentBefore)}::timestamptz`;
+  return `FROM cases c
+    JOIN LATERAL (
+      SELECT o.ref, o.received_at, o.record
+      FROM (
+        SELECT c.evidence_ref AS ref
+        UNION
+        SELECT CASE
+                 WHEN h.change->'input'->>'evidence_ref'
+                      ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                 THEN (h.change->'input'->>'evidence_ref')::uuid
+               END AS ref
+        FROM case_changes h
+        WHERE h.lab_id = c.lab_id AND h.case_id = c.case_id
+          AND h.change->'input'->>'kind' = 'attach'${attachBound}
+      ) evidence
+      JOIN observations o ON o.lab_id = c.lab_id AND o.ref = evidence.ref
+      WHERE ${where.join(' AND ')}
+      ORDER BY ${timeSql} DESC NULLS LAST, o.ref::text DESC
+      LIMIT 1
+    ) o ON true`;
+}
+
 function searchCursorWhere(alias: string, by: SearchBy, cursor: SearchCursor, params: SqlParams): string {
   const time = searchTimeSql(alias, by);
   if (cursor.t === null) return `(${time} IS NULL AND ${alias}.ref::text < ${params.add(cursor.ref)})`;
@@ -1035,9 +1074,10 @@ async function resolveSearchRollingWindow(
 }
 
 async function cappedCount(pool: Pool, fromSql: string, where: string[], params: SqlParams): Promise<SearchTotal> {
+  const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const { rows: [row] } = await pool.query<{ n: string }>(`
     SELECT count(*)::text AS n FROM (
-      SELECT 1 ${fromSql} WHERE ${where.join(' AND ')} LIMIT ${SEARCH_COUNT_CAP + 1}
+      SELECT 1 ${fromSql} ${filter} LIMIT ${SEARCH_COUNT_CAP + 1}
     ) counted`, params.values);
   const count = Number(row?.n ?? 0);
   if (!Number.isFinite(count)) throw new Error('search_count_failed');
@@ -1047,10 +1087,11 @@ async function cappedCount(pool: Pool, fromSql: string, where: string[], params:
 async function searchBounds(
   pool: Pool, fromSql: string, timeSql: string, where: string[], params: SqlParams,
 ): Promise<{ low: number | null; high: number | null }> {
+  const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const { rows: [row] } = await pool.query<{ low: string | null; high: string | null }>(`
     SELECT floor(extract(epoch from min(${timeSql})) * 1000)::bigint::text AS low,
            floor(extract(epoch from max(${timeSql})) * 1000)::bigint::text AS high
-    ${fromSql} WHERE ${where.join(' AND ')}`, params.values);
+    ${fromSql} ${filter}`, params.values);
   return {
     low: row?.low === null || row?.low === undefined ? null : Number(row.low),
     high: row?.high === null || row?.high === undefined ? null : Number(row.high),
@@ -1061,11 +1102,12 @@ async function searchBucketCounts(
   pool: Pool, fromSql: string, timeSql: string, where: string[], params: SqlParams, stepMs: number,
 ): Promise<Array<{ index: number; count: number }>> {
   const step = params.add(stepMs);
+  const filters = [...where, `${timeSql} IS NOT NULL`].join(' AND ');
   const { rows } = await pool.query<{ idx: string; n: string }>(`
     SELECT floor(extract(epoch from ${timeSql}) * 1000 / ${step}::numeric)::bigint::text AS idx,
            count(*)::text AS n
     ${fromSql}
-    WHERE ${where.join(' AND ')} AND ${timeSql} IS NOT NULL
+    WHERE ${filters}
     GROUP BY 1`, params.values);
   return rows.map((row) => ({ index: Number(row.idx), count: Number(row.n) }));
 }
@@ -1869,12 +1911,17 @@ export async function createHostedApp(options: HostedAppOptions) {
   type CaseRow = {
     case_id: string; revision: number; owner: string; status: 'open' | 'resolved';
     org_id: string; source: string; native_invoice_id: string; evidence_ref: string; opened_at: Date;
+    attached_refs?: string[] | null;
   };
 
   async function caseRows(lab: string, where = '', params: unknown[] = []): Promise<CaseRow[]> {
     const { rows } = await options.pool.query<CaseRow>(`
       SELECT c.case_id::text AS case_id, c.revision, c.owner, c.status, c.org_id, c.source,
              c.native_invoice_id, c.evidence_ref::text AS evidence_ref,
+             COALESCE((SELECT array_agg(h.change->'input'->>'evidence_ref' ORDER BY h.revision)
+                       FROM case_changes h
+                       WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id
+                         AND h.change->'input'->>'kind'='attach'), '{}') AS attached_refs,
              COALESCE((SELECT min(h.recorded_at) FROM case_changes h
                        WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id), clock_timestamp()) AS opened_at
       FROM cases c WHERE c.lab_id=$1 ${where}
@@ -1886,7 +1933,8 @@ export async function createHostedApp(options: HostedAppOptions) {
     return {
       case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
       scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
-      evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
+      evidence_refs: [...new Set([row.evidence_ref, ...(row.attached_refs ?? [])])],
+      outstanding_action_ids: [],
       opened_at: row.opened_at.toISOString(),
     };
   }
@@ -2246,6 +2294,10 @@ export async function createHostedApp(options: HostedAppOptions) {
       FROM observations o
       WHERE o.lab_id=$1 AND NOT EXISTS (
         SELECT 1 FROM cases c WHERE c.lab_id=o.lab_id AND c.evidence_ref=o.ref
+      ) AND NOT EXISTS (
+        SELECT 1 FROM case_changes h
+        WHERE h.lab_id=o.lab_id AND h.change->'input'->>'kind'='attach'
+          AND h.change->'input'->>'evidence_ref'=o.ref::text
       )
       ORDER BY o.received_at DESC, o.ref LIMIT 20`, [actor.labId]);
     const { rows: changeRows } = await options.pool.query<{
@@ -2511,7 +2563,6 @@ export async function createHostedApp(options: HostedAppOptions) {
         ? { fromAt, toAt }
         : await resolveSearchRollingWindow(options.pool, scope.last, scope.by);
       const timeSql = searchTimeSql('o', scope.by);
-      const caseFromSql = 'FROM cases c JOIN observations o ON o.lab_id=c.lab_id AND o.ref=c.evidence_ref';
 
       const listParams = new SqlParams();
       const listWhere = searchWhere('o', actor.labId, scope, listParams, { pinnedAt, fromAt, toAt });
@@ -2548,27 +2599,33 @@ export async function createHostedApp(options: HostedAppOptions) {
       const caseListWhere = searchWhere('o', actor.labId, scope, caseListParams, {
         pinnedAt, fromAt, toAt, caseAlias: 'c',
       });
+      const caseListFrom = searchCaseFromSql(timeSql, caseListWhere, caseListParams, pinnedAt);
       const { rows: caseListRows } = await options.pool.query<CaseRow>(`
         SELECT c.case_id::text AS case_id, c.revision, c.owner, c.status, c.org_id, c.source,
                c.native_invoice_id, c.evidence_ref::text AS evidence_ref,
+               COALESCE((SELECT array_agg(h.change->'input'->>'evidence_ref' ORDER BY h.revision)
+                         FROM case_changes h
+                         WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id
+                           AND h.change->'input'->>'kind'='attach'), '{}') AS attached_refs,
                COALESCE((SELECT min(h.recorded_at) FROM case_changes h
                          WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id), clock_timestamp()) AS opened_at
-        ${caseFromSql}
-        WHERE ${caseListWhere.join(' AND ')}
-        ORDER BY ${timeSql} DESC NULLS LAST, c.evidence_ref::text DESC, c.case_id::text DESC
+        ${caseListFrom}
+        ORDER BY ${timeSql} DESC NULLS LAST, o.ref::text DESC, c.case_id::text DESC
         LIMIT ${SEARCH_PAGE_SIZE}`, caseListParams.values);
 
       const caseTotalParams = new SqlParams();
       const caseTotalWhere = searchWhere('o', actor.labId, scope, caseTotalParams, {
         pinnedAt, fromAt, toAt, caseAlias: 'c',
       });
-      const totalsCases = await cappedCount(options.pool, caseFromSql, caseTotalWhere, caseTotalParams);
+      const caseTotalFrom = searchCaseFromSql(timeSql, caseTotalWhere, caseTotalParams, pinnedAt);
+      const totalsCases = await cappedCount(options.pool, caseTotalFrom, [], caseTotalParams);
 
       const caseNewerParams = new SqlParams();
       const caseNewerWhere = searchWhere('o', actor.labId, scope, caseNewerParams, {
         newerThan: pinnedAt, fromAt: newerWindow.fromAt, toAt: newerWindow.toAt, caseAlias: 'c',
       });
-      const newerCases = await cappedCount(options.pool, caseFromSql, caseNewerWhere, caseNewerParams);
+      const caseNewerFrom = searchCaseFromSql(timeSql, caseNewerWhere, caseNewerParams);
+      const newerCases = await cappedCount(options.pool, caseNewerFrom, [], caseNewerParams);
 
       let buckets: SearchBuckets | null = null;
       if (totalsObservations.count > 0 || totalsCases.count > 0) {
@@ -2583,7 +2640,8 @@ export async function createHostedApp(options: HostedAppOptions) {
           const boundsWhere = searchWhere('o', actor.labId, scope, boundsParams, {
             pinnedAt, fromAt, toAt, caseAlias: 'c',
           });
-          spans.push(await searchBounds(options.pool, caseFromSql, timeSql, boundsWhere, boundsParams));
+          const boundsFrom = searchCaseFromSql(timeSql, boundsWhere, boundsParams, pinnedAt);
+          spans.push(await searchBounds(options.pool, boundsFrom, timeSql, [], boundsParams));
         }
         let dataLow: number | null = null;
         let dataHigh: number | null = null;
@@ -2625,8 +2683,9 @@ export async function createHostedApp(options: HostedAppOptions) {
               const bucketWhere = searchWhere('o', actor.labId, scope, bucketParams, {
                 pinnedAt, fromAt, toAt, caseAlias: 'c',
               });
+              const bucketFrom = searchCaseFromSql(timeSql, bucketWhere, bucketParams, pinnedAt);
               const rows = await searchBucketCounts(
-                options.pool, caseFromSql, timeSql, bucketWhere, bucketParams, stepMs);
+                options.pool, bucketFrom, timeSql, [], bucketParams, stepMs);
               fillBuckets(caseBuckets, firstIndex, rows);
             }
             buckets = {

@@ -710,6 +710,167 @@ test('P11 hosted recheck: due scheduled recheck advances the deadline, a later l
   });
 });
 
+test('P16C T1 check history: each scheduled hold check returns its recorded time and outcome, and unrecorded results stay unknown', async () => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    let clock = Date.parse('2026-12-22T10:06:30.000Z');
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET, redirectUri: REDIRECT_URI,
+      labId: HOSTED_LAB, connectorToken: CONNECTOR_TOKEN, p03Config: config,
+      nowMs: () => clock,
+    });
+    try {
+      const { connectorHeaders, requester, caseId, actionId, holdWork } = await setupApprovedHold(hosted, provider);
+      const held = await hosted.inject({
+        method: 'PUT', url: `/api/v1/lab/work/${holdWork.work_id}/receipt`, headers: connectorHeaders,
+        payload: holdReceiptFor(holdWork),
+      });
+      assert.equal(held.statusCode, 200, held.body);
+
+      const claim = async () => hosted.inject({
+        method: 'POST', url: '/api/v1/lab/work/claim', headers: connectorHeaders, payload: { v: '1.0' },
+      });
+      const begin = async (work: { work_id: string; attempt_id: string }) => hosted.inject({
+        method: 'POST', url: `/api/v1/lab/work/${work.work_id}/begin`, headers: connectorHeaders,
+        payload: { v: '1.0', attempt_id: work.attempt_id },
+      });
+      const submit = async (work: { work_id: string }, receipt: Record<string, unknown>) => hosted.inject({
+        method: 'PUT', url: `/api/v1/lab/work/${work.work_id}/receipt`, headers: connectorHeaders,
+        payload: receipt,
+      });
+
+      // The initial independent confirmation happens before the stored recheck
+      // deadline, so it records no scheduled run. Complete the reply it queues
+      // so the next claim is a due scheduled check.
+      const initial = (await claim()).json<{ work: { work_id: string; attempt_id: string; kind: string } }>().work;
+      assert.equal(initial.kind, 'invoice.recheck');
+      assert.equal((await begin(initial)).json<{ authorized: boolean }>().authorized, true);
+      assert.equal((await submit(initial, recheckReceiptFor(initial))).statusCode, 200);
+      const reply = (await claim()).json<{ work: { work_id: string; attempt_id: string; kind: string } }>().work;
+      assert.equal(reply.kind, 'ticket.reply');
+      assert.equal((await begin(reply)).json<{ authorized: boolean }>().authorized, true);
+      assert.equal((await submit(reply, replyReceiptFor(reply))).statusCode, 200);
+      assert.deepEqual((await claim()).json(), { v: '1.0', work: null });
+      const initialRuns = await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM p08_recheck_runs WHERE lab_id=$1 AND action_id=$2',
+        [HOSTED_LAB, actionId]);
+      assert.equal(initialRuns.rows[0]?.n, 0);
+
+      // First scheduled check at 11:00:10 confirms the hold is still in place.
+      clock = Date.parse('2026-12-22T11:00:05.000Z');
+      const firstDue = (await claim()).json<{ work: { work_id: string; attempt_id: string; kind: string } }>().work;
+      assert.equal(firstDue.kind, 'invoice.recheck');
+      assert.match(firstDue.work_id, /^work-recheck-[0-9a-f]{24}$/);
+      assert.equal((await begin(firstDue)).json<{ authorized: boolean }>().authorized, true);
+      clock = Date.parse('2026-12-22T11:00:10.000Z');
+      const firstSaved = await submit(firstDue, recheckReceiptFor(firstDue, {
+        finished_at: '2026-12-22T11:00:10.000Z',
+      }));
+      assert.equal(firstSaved.statusCode, 200, firstSaved.body);
+      assert.deepEqual((await claim()).json(), { v: '1.0', work: null });
+
+      // Second scheduled check at 11:30:20 finds Finance released the invoice at
+      // 11:25; protection stopped being confirmed at that check.
+      clock = Date.parse('2026-12-22T11:30:15.000Z');
+      const secondDue = (await claim()).json<{ work: { work_id: string; attempt_id: string; kind: string } }>().work;
+      assert.equal(secondDue.kind, 'invoice.recheck');
+      assert.notEqual(secondDue.work_id, firstDue.work_id);
+      assert.equal((await begin(secondDue)).json<{ authorized: boolean }>().authorized, true);
+      clock = Date.parse('2026-12-22T11:30:20.000Z');
+      const released = releasedObservation(INVOICE, {
+        modified_local: '2026-12-22 11:25:00.000000',
+        modified_at: '2026-12-22T11:25:00.000000Z',
+        observed_at: '2026-12-22T11:25:00.000000Z',
+      });
+      const secondSaved = await submit(secondDue, recheckReceiptFor(secondDue, {
+        invoice: released, finished_at: '2026-12-22T11:30:20.000Z',
+      }));
+      assert.equal(secondSaved.statusCode, 200, secondSaved.body);
+
+      const storedRuns = await pool.query<{
+        run_id: string; action_id: string; trigger: string; notification_id: string | null;
+        recorded_at: Date; result: { recheck: { last_result: string; last_checked_at: string } };
+      }>(`
+        SELECT run_id, action_id, trigger, notification_id::text AS notification_id, recorded_at, result
+        FROM p08_recheck_runs WHERE lab_id=$1 AND action_id=$2 ORDER BY recorded_at, run_id`,
+      [HOSTED_LAB, actionId]);
+      assert.equal(storedRuns.rowCount, 2);
+      assert.equal(storedRuns.rows[0]?.result.recheck.last_result, 'held');
+      assert.equal(storedRuns.rows[1]?.result.recheck.last_result, 'conflict');
+
+      type CheckRun = {
+        run_id: string; action_id: string; trigger: string; notification_id: string | null;
+        recorded_at: string; checked_at: string | null; outcome: string | null;
+      };
+      const getObligation = async () => {
+        const response = await hosted.inject({
+          method: 'GET', url: `/api/v1/obligations?case_id=${encodeURIComponent(caseId)}`,
+          headers: { cookie: requester },
+        });
+        assert.equal(response.statusCode, 200, response.body);
+        return response.json<{ obligations: Array<Record<string, any>> }>().obligations[0]!;
+      };
+
+      const obligation = await getObligation();
+      assert.equal(obligation.case_id, caseId);
+      assert.equal(obligation.primary_action_id, actionId);
+      assert.equal(obligation.recheck.recorded.last_result, 'conflict');
+      assert.equal(obligation.recheck.recorded.conflict.observed_at, '2026-12-22T11:30:20.000Z');
+      const expectedRuns: CheckRun[] = [
+        {
+          run_id: storedRuns.rows[0]!.run_id, action_id: actionId, trigger: 'due', notification_id: null,
+          recorded_at: '2026-12-22T11:00:10.000Z',
+          checked_at: '2026-12-22T11:00:10.000Z', outcome: 'held',
+        },
+        {
+          run_id: storedRuns.rows[1]!.run_id, action_id: actionId, trigger: 'due',
+          notification_id: storedRuns.rows[1]!.notification_id,
+          recorded_at: '2026-12-22T11:30:20.000Z',
+          checked_at: '2026-12-22T11:30:20.000Z', outcome: 'conflict',
+        },
+      ];
+      assert.deepEqual(obligation.recheck.runs, expectedRuns);
+      assert.equal(JSON.stringify(obligation.recheck.runs).includes('"result"'), false);
+
+      const shift = await hosted.inject({ method: 'GET', url: '/api/v1/shift', headers: { cookie: requester } });
+      assert.equal(shift.statusCode, 200, shift.body);
+      const shiftObligation = shift.json<{ obligations: Array<Record<string, any>> }>()
+        .obligations.find((item) => item.case_id === caseId)!;
+      assert.deepEqual(shiftObligation.recheck.runs, expectedRuns);
+
+      // A stored run with no recorded outcome/time, and a stored view that is
+      // bound to a different case, both keep those facts null rather than
+      // guessing. Raw stored result JSON stays out of the read.
+      const genuine = storedRuns.rows[0]!.result as Record<string, unknown>;
+      await pool.query(`
+        INSERT INTO p08_recheck_runs(lab_id, run_id, action_id, trigger, result, notification_id, recorded_at)
+        VALUES ($1, 'run-unrecorded-check', $2, 'grant_expired', $3::jsonb, NULL, '2026-12-22T11:45:00.000Z'),
+               ($1, 'run-foreign-case-result', $2, 'due', $4::jsonb, NULL, '2026-12-22T11:50:00.000Z')`, [
+        HOSTED_LAB, actionId,
+        JSON.stringify({ v: '1.0', lab_id: HOSTED_LAB, case_id: caseId, action_id: actionId }),
+        JSON.stringify({ ...genuine, case_id: randomUUID() }),
+      ]);
+      const withUnknown = await getObligation();
+      assert.equal(withUnknown.recheck.runs.length, 4);
+      assert.deepEqual(withUnknown.recheck.runs.slice(0, 2), expectedRuns);
+      assert.deepEqual(withUnknown.recheck.runs.slice(2), [
+        {
+          run_id: 'run-unrecorded-check', action_id: actionId, trigger: 'grant_expired',
+          notification_id: null, recorded_at: '2026-12-22T11:45:00.000Z',
+          checked_at: null, outcome: null,
+        },
+        {
+          run_id: 'run-foreign-case-result', action_id: actionId, trigger: 'due',
+          notification_id: null, recorded_at: '2026-12-22T11:50:00.000Z',
+          checked_at: null, outcome: null,
+        },
+      ]);
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
 test('P11 hosted recheck: an unavailable independent reader stays unknown and never confirms or invents a lapse', async () => {
   await disposableLab(async (_store, pool) => {
     const provider = new FixtureAuthKitProvider();

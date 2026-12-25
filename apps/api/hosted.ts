@@ -16,7 +16,7 @@ import type { InquiryTask } from '../../packages/contracts/p06.js';
 import { Inquiries, type InquiryChildAdapter } from '../../packages/p06/inquiries.js';
 import { LabFrameworkCoverage, LabFrameworkMappings } from '../../packages/p07/lab-coverage.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
-import { ApprovalEvidence } from '../../packages/contracts/p08.js';
+import { ActionView, ApprovalEvidence } from '../../packages/contracts/p08.js';
 import {
   ChatMessageView, FindingView, FindingsRead, HandoffAckInput, HandoffView, HandoffsRead,
 } from '../../packages/contracts/p10.js';
@@ -1132,6 +1132,22 @@ function fillBuckets(
   }
 }
 
+// One scheduled recheck run stores the full action view it produced. The case
+// obligation read exposes only that run's recorded time and outcome, and only
+// when the stored view belongs to the exact lab, case and hold action. Missing,
+// malformed or mismatched stored results stay null instead of being guessed.
+function recordedRecheckRun(
+  labId: string, caseId: string, run: { action_id: string; result: unknown },
+): { checked_at: string | null; outcome: string | null } {
+  const unknown = { checked_at: null, outcome: null };
+  if (!Value.Check(ActionView, run.result)) return unknown;
+  const view = run.result;
+  if (view.lab_id !== labId || view.case_id !== caseId || view.action_id !== run.action_id) {
+    return unknown;
+  }
+  return { checked_at: view.recheck.last_checked_at, outcome: view.recheck.last_result };
+}
+
 export async function createHostedApp(options: HostedAppOptions) {
   const labId = options.labId ?? HOSTED_LAB;
   const nowMs = options.nowMs ?? (() => Date.now());
@@ -2089,10 +2105,10 @@ export async function createHostedApp(options: HostedAppOptions) {
         : { rows: [] };
       const { rows: recheckRunRows } = actionIds.length
         ? await options.pool.query<{
-            run_id: string; action_id: string; trigger: string; notification_id: string | null;
-            recorded_at: Date;
+            run_id: string; action_id: string; trigger: string; result: unknown;
+            notification_id: string | null; recorded_at: Date;
           }>(`
-            SELECT run_id, action_id, trigger, notification_id::text AS notification_id, recorded_at
+            SELECT run_id, action_id, trigger, result, notification_id::text AS notification_id, recorded_at
             FROM p08_recheck_runs
             WHERE lab_id=$1 AND action_id = ANY($2::text[])
             ORDER BY recorded_at, run_id`, [lab, actionIds])
@@ -2226,6 +2242,7 @@ export async function createHostedApp(options: HostedAppOptions) {
           runs: recheckRunRows.map((item) => ({
             run_id: item.run_id, action_id: item.action_id, trigger: item.trigger,
             notification_id: item.notification_id, recorded_at: item.recorded_at.toISOString(),
+            ...recordedRecheckRun(lab, caseRow.case_id, item),
           })),
           independent: recheckReceipt ? {
             work_id: recheckWork?.work_id ?? null,

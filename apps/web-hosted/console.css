@@ -568,6 +568,25 @@ h1:focus, h2:focus { outline: none; }
 .kept-draft { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; }
 .kept-draft textarea { width: 100%; max-width: 560px; min-height: 84px; padding: 9px 10px; border: 1px solid var(--rule); border-radius: 7px; background: var(--recess); }
 .conv-compose .button { white-space: nowrap; }
+.finding-forms { display: contents; }
+.finding-form { max-width: 680px; }
+.finding-form .check { align-items: flex-start; color: var(--text); font-size: 13px; font-weight: 400; line-height: 18px; text-transform: none; letter-spacing: 0; overflow-wrap: anywhere; }
+.finding-form .check input { flex: none; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--accent); }
+.finding-form fieldset { min-width: 0; margin: 0; gap: 8px; }
+.finding-form textarea { min-height: 64px; }
+.finding-form [aria-invalid="true"] { border-color: var(--danger); }
+.finding-form .link { align-self: flex-start; text-align: left; }
+.finding-entry { display: flex; flex-direction: column; gap: 6px; }
+.finding-entry + .finding-entry { padding-top: 12px; border-top: 1px solid var(--rule); }
+.finding-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.finding-more { border: 1px solid var(--rule); border-radius: 8px; padding: 0 12px; }
+.finding-more-body { display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; }
+.field-wrong { color: var(--danger); font-size: 12px; }
+.finding-said:empty { display: none; }
+.finding-said { padding: 10px 12px; border-left: 2px solid var(--danger); background: var(--recess); font-size: 13px; line-height: 18px; }
+.finding-said.warn { border-left-color: var(--caution); }
+.finding-said ul { margin: 6px 0 0; padding-left: 18px; }
+.finding-part + .finding-part { margin-top: 8px; }
 
 @media (max-width: 1100px) {
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
@@ -612,7 +631,7 @@ h1:focus, h2:focus { outline: none; }
   .h-more[aria-expanded="true"]::after { content: ' −'; }
   .h-filters:not(.open) { display: none; }
   .f-acts .link { min-width: 32px; min-height: 44px; margin-left: 6px; }
-  .timeline-notes .link, .event .link, .event .state-link, .event summary, .section #ask-defender { min-height: 44px; }
+  .timeline-notes .link, .event .link, .event .state-link, .event summary, .section #ask-defender, .section #record-finding, .finding-form .button, .finding-form .link, .finding-form .check, .finding-form summary { min-height: 44px; }
   .timeline-notes .link, .event .link, .event .state-link { display: inline-flex; align-items: center; }
   .event summary { padding: 13px 0; }
 }
@@ -641,6 +660,7 @@ h1:focus, h2:focus { outline: none; }
   .h-list .q-row > :nth-child(4) { grid-area: 1 / 2; }
   .facts { grid-template-columns: 108px minmax(0, 1fr); }
   .event { grid-template-columns: minmax(0, 1fr); }
+  .finding-pair { grid-template-columns: minmax(0, 1fr); }
   .fields th { width: 96px; }
 }
 @media (max-width: 959px) {

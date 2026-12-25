@@ -17,7 +17,8 @@ const state = {
   shownDrafts: null,
   lastMe: null,
   allObligations: null,
-  searchQuery: '',
+  hunt: null,
+  lastSearch: null,
   caseEvidence: null,
   caseDrafts: [],
   resolving: false,
@@ -154,6 +155,7 @@ function formatTime(iso) {
   if (Number.isNaN(date.getTime())) return iso;
   return `${date.toLocaleString('en-US', {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC',
+    year: date.getUTCFullYear() === new Date(serverNow()).getUTCFullYear() ? undefined : 'numeric',
   })} UTC`;
 }
 
@@ -172,6 +174,11 @@ function ageText(iso) {
   return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`;
 }
 
+// Most currencies have two decimal places, but yen has none and some have three.
+function minorDigits(currency) {
+  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency }).resolvedOptions().maximumFractionDigits; } catch { return 2; }
+}
+
 function formatAmount(record) {
   const facts = record && typeof record === 'object' ? record.facts : null;
   if (!facts || typeof facts !== 'object') return '';
@@ -180,7 +187,7 @@ function formatAmount(record) {
   if (minor === null || !Number.isSafeInteger(minor) || minor < 0) return '';
   const currency = typeof facts.currency === 'string' ? facts.currency : 'USD';
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(minor / 100);
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(minor / 10 ** minorDigits(currency));
   } catch {
     return `${(minor / 100).toFixed(2)} ${currency}`;
   }
@@ -474,7 +481,7 @@ function watchPlace() {
     clearTimeout(timer);
     timer = null;
     if (window.location.hash !== state.lastHash || document.getElementById('view').getAttribute('aria-busy') === 'true') return;
-    const list = document.getElementById('queue-rows');
+    const list = document.querySelector('#view .q-rows');
     const here = place() || {};
     const { key, caret } = typingPlace(document.getElementById('view'));
     savePlace({ y: window.scrollY, listY: list ? list.scrollTop : 0, focus: key || here.focus || null, caret: key ? caret : here.caret || null });
@@ -723,6 +730,120 @@ function sourceFreshness(caseState) {
   return caseState.stale ? `Out of date. Last read ${formatTime(caseState.source_read_at)}.` : `Current. Last read ${formatTime(caseState.source_read_at)}.`;
 }
 
+// Defender text can misstate an amount. The stored record is what counts.
+const TEXT_CURRENCIES = 'USD|EUR|GBP|CAD|AUD|NZD|CHF|JPY|CNY|INR|SEK|NOK|DKK|MXN|BRL|SGD|HKD|ZAR';
+const SYMBOL_CURRENCIES = { $: ['USD', 'CAD', 'AUD', 'NZD', 'MXN', 'SGD', 'HKD'], '€': ['EUR'], '£': ['GBP'], '¥': ['JPY', 'CNY'] };
+
+function amountNote(text, record) {
+  const amount = formatAmount(record);
+  if (!amount || typeof text !== 'string') return null;
+  const { currency = 'USD', amount_minor: raw } = record.facts;
+  const number = '\\d[\\d,]*(?:\\.\\d+)?';
+  const found = text.matchAll(new RegExp(`([$€£¥])\\s?(${number})|\\b(${TEXT_CURRENCIES})\\s?(${number})|(${number})\\s?(minor units|cents|dollars|${TEXT_CURRENCIES})\\b`, 'g'));
+  const agrees = (match) => {
+    const value = Number((match[2] || match[4] || match[5]).replace(/,/g, ''));
+    const unit = match[6];
+    if (unit === 'minor units' || unit === 'cents') return value === Number(raw);
+    const named = match[1] ? SYMBOL_CURRENCIES[match[1]] : unit === 'dollars' ? SYMBOL_CURRENCIES.$ : [match[3] || unit];
+    return named.includes(currency) && Math.round(value * 10 ** minorDigits(currency)) === Number(raw);
+  };
+  if ([...found].every(agrees)) return null;
+  return el('p', { class: 'fact-note', text: `Amounts in this text aren't checked. The source record says ${amount}.` });
+}
+
+function afterRef(ref) {
+  const text = typeof ref === 'string' ? ref : '';
+  return text.includes(':ap:') ? text.slice(text.indexOf(':ap:') + 4) : text;
+}
+
+// What this case's own records tie together. Each line comes from a recorded
+// reference. A missing link is named, never filled in from a matching number.
+function joinedFacts(item, obligation, all, labels = {}) {
+  if (!obligation) return el('p', { class: 'empty', text: "These records couldn't be loaded. Refresh to try again." });
+  const invoice = item.scope.native_invoice_id;
+  const observation = obligation.observation;
+  const record = observation ? observation.record : null;
+  const protection = protectionOf(obligation, all);
+  const holds = (obligation.actions || []).filter(isHold).sort((a, b) => requestedAt(a) - requestedAt(b));
+  const action = protection.action || holds.at(-1) || null;
+  const person = (id) => labels[id] || (id === obligation.owner ? obligation.owner_display_name : null)
+    || (id === state.me.principal_id ? state.me.display_name : null) || 'another lab member';
+  const line = (label, text, ...more) => [el('dt', { text: label }), el('dd', {}, el('p', { text }), more)];
+  const quiet = (text) => (text ? el('p', { class: 'row-sub', text }) : null);
+  const facts = [];
+  facts.push(...(observation
+    ? line('Source record', `${observation.native_id}${formatAmount(record) ? `, ${formatAmount(record)}` : ''}`,
+      quiet(`${obligation.org_id} / ${obligation.source}. Received ${formatTime(observation.received_at)}.`),
+      el('a', { class: 'state-link', href: searchHash({ q: invoice, record: observation.ref }), text: 'Open this record in Search' }))
+    : line('Source record', "Unknown. The record this case was opened from couldn't be loaded.")));
+  if (!action) {
+    facts.push(...line('ERP invoice', 'Not linked. No hold request on this case names an ERP invoice.'),
+      ...line('Hold', 'None requested.'));
+  } else {
+    const request = action.request;
+    const target = (action.targets || []).find((entry) => entry.invoice_name === invoice) || null;
+    const names = holdNames(action).length ? holdNames(action) : [afterRef(request.target_ref)];
+    const revision = target ? target.expected_revision : null;
+    const took = tookEffect(action, invoice);
+    const asked = action.requested || {};
+    const decided = action.decision || {};
+    facts.push(...line('ERP invoice', names.join(', '),
+      quiet(`Named in the hold request${revision ? `, at the revision saved ${formatTime(revision)}` : ''}.${target && target.approval_ref ? ` Compared with approval ${target.approval_ref}.` : ''}`)));
+    facts.push(...line('Hold requested', `${formatTime(asked.at) || 'Time not recorded'}${asked.by ? ` by ${asked.kind === 'agent' ? `agent ${asked.by}` : person(asked.by)}` : ''}`,
+      quiet(decided.recorded_at ? `${capitalize(plainText(decided.state)) || 'Decided'} ${formatTime(decided.recorded_at)}${decided.principal_id ? ` by ${person(decided.principal_id)}` : ''}.` : null)));
+    const by = target && target.after ? target.after.modified_by : null;
+    facts.push(...line('Hold carried out', took ? `Yes, ${formatTime(target && target.completed_at) || 'time not recorded'}`
+      : resultUnknown(action, invoice) ? "Unknown. The result isn't recorded."
+        : action.status === 'awaiting_decision' ? 'No. It is waiting for a decision.'
+          : `No. ${capitalize(plainText(action.status))}${action.reason && action.reason !== 'operator_declined' ? ` (${plainText(action.reason)})` : ''}.`,
+    quiet(took && by ? `ERP account ${by}.` : null)));
+    if (took) {
+      const recheck = action.recheck || {};
+      const checks = (obligation.work_items || []).filter((work) => work.kind === 'invoice.recheck'
+        && work.action_id === action.action_id && work.status === 'completed');
+      // The account that placed the hold also reads it back. That is not an
+      // independent check, so only a later confirmation counts here.
+      const ownRead = action.impact && action.impact.recorded_at;
+      const confirmed = checks.length && (recheck.last_result === 'held' || Date.parse(recheck.last_confirmed_at) > Date.parse(ownRead));
+      facts.push(...line('Independent check', confirmed ? `Found the hold in place ${formatTime(recheck.last_confirmed_at)}` : 'None has found the hold in place.'));
+      const { conflict } = recheck;
+      const aboutPeer = conflictIsAboutPeer(obligation, conflict, action.action_id);
+      const read = conflict && conflict.current_readback;
+      const gone = conflict && (conflict.kind === 'released_by_finance' || (read && read.name === invoice && read.on_hold === false));
+      facts.push(...line('Latest check', !checks.length ? 'None recorded'
+        : recheck.last_result === 'held' ? `Hold in place, ${formatTime(recheck.last_checked_at)}`
+          : conflict ? `${aboutPeer ? 'Hold in place, but the peer invoice changed' : gone ? 'Hold not in place' : 'The invoice changed, so the hold is no longer confirmed'}, ${formatTime(conflict.observed_at)}`
+            : `${recheck.last_result === 'not_held' ? 'Hold not found' : "Couldn't tell"}, ${formatTime(recheck.last_checked_at) || 'time not recorded'}`,
+      quiet(conflict && !aboutPeer ? `${capitalize(plainText(conflict.kind))}${conflict.appeared_at ? `, ${formatTime(conflict.appeared_at)}` : ''}.` : null)));
+    }
+    const peer = afterRef(request.peer_ref);
+    const impact = action.impact || {};
+    facts.push(...line('Peer invoice', peer || 'Not linked. The request names no peer invoice.',
+      quiet(!peer ? null : took && conflictIsAboutPeer(obligation, (action.recheck || {}).conflict, action.action_id) ? 'It has changed since the hold.'
+        : impact.peer_state === 'unpaid_and_payable' ? `Unpaid and payable when the hold was made, ${formatTime(impact.recorded_at)}.` : "Its state when the hold was made isn't confirmed.")));
+  }
+  // The server sends the details of the first reply only. If this hold has its
+  // own later reply, say so instead of passing off the earlier one.
+  const reply = obligation.response || {};
+  const replies = (obligation.work_items || []).filter((work) => work.kind === 'ticket.reply');
+  const first = replies.find((work) => work.work_id === reply.work_id);
+  const mine = action ? replies.filter((work) => work.action_id === action.action_id).at(-1) : null;
+  const earlier = Boolean(action && first && first.action_id && first.action_id !== action.action_id);
+  const sent = reply.reply_article;
+  const ticket = reply.ticket_id ? `ticket ${reply.ticket_id}` : 'the ticket';
+  const replyText = sent ? `Ticket ${reply.ticket_id}, reply ${sent.id}${sent.created_at ? `, ${formatTime(sent.created_at)}` : ''}`
+    : !reply.work_id ? 'None recorded'
+      : reply.outcome === 'refused' ? `Not sent. Refused${reply.detail ? ` (${plainText(reply.detail)})` : ''}.`
+        : reply.outcome || !['queued', 'claimed', 'begun'].includes(reply.status) ? `Unknown. It may have been sent, so check ${ticket} before you reply.`
+          : `No result yet. The reply is ${reply.status === 'queued' ? 'waiting to be sent' : 'in progress'}.`;
+  facts.push(...line('Customer reply', replyText,
+    quiet(sent ? (reply.verified ? 'Matches the ticket this case came from.' : "ARES couldn't match it to this case's ticket and support account.") : null),
+    quiet(earlier ? `That was for an earlier request. ${mine ? `This hold has its own reply (${plainText(mine.status)}), but its details aren't available here.` : 'None is recorded for this hold.'}` : null)));
+  facts.push(...line('Payment', obligation.source === 'settlement' ? 'This case was opened from a payment record.'
+    : 'Not linked. ARES has no recorded link from this case to a payment.'));
+  return el('dl', { class: 'facts joined' }, facts);
+}
+
 function currentStateBlock(item, obligation, all, caseState) {
   const protection = protectionOf(obligation, all);
   const amount = obligation && obligation.observation ? formatAmount(obligation.observation.record) : '';
@@ -757,7 +878,11 @@ function parseHash(hash = window.location.hash) {
     return { name: 'conversation', id: decodeURIComponent(parts[1]) };
   }
   if (parts[0] === 'cases' && parts[1]) return { name: 'case', id: decodeURIComponent(parts.slice(1).join('/')) };
-  if (parts[0] === 'search') return { name: 'search' };
+  if (parts[0] === 'search') {
+    const query = new URLSearchParams(queryPart);
+    const view = query.get('view');
+    return { name: 'search', q: (query.get('q') || '').trim(), view: HUNT_VIEWS.some(([id]) => id === view) ? view : 'records', record: query.get('record') || null };
+  }
   if (parts[0] === 'coverage') return { name: 'coverage' };
   if (parts[0] === 'authority') return { name: 'authority' };
   if (parts[0] === 'handoffs') return { name: 'handoffs' };
@@ -956,7 +1081,8 @@ function obligationDetail(obligation, all) {
     || (conflict && conflict.current_readback) || null;
   const detail = el('dl', { class: 'kv' },
     el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
-    el('dt', { text: 'Defender finding' }), el('dd', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
+    el('dt', { text: 'Defender finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
+      amountNote(`${finding.observed_behavior || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record)),
     el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
     el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effect.reason ? `, ${plainText(effect.reason)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
     el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
@@ -1103,13 +1229,13 @@ function shiftContent(data, pauses) {
       if (state.me.can_write) {
         actions.push(el('button', {
           class: 'button', type: 'button', text: 'Claim case',
-          onclick: () => { void claimObservation(obs.ref); },
+          onclick: (event) => { void claimRecord({ ...obs.record, ref: obs.ref }, event.currentTarget); },
         }));
       } else {
         actions.push(el('span', { class: 'pill', text: 'Read only' }));
       }
       return row([
-        el('p', { class: 'row-title', text: obs.native_invoice_id }),
+        el('a', { id: `record-${obs.ref}`, class: 'row-title', href: searchHash({ q: obs.native_invoice_id, record: obs.ref }), text: obs.native_invoice_id }),
         el('p', { class: 'row-sub', text: observationSummary(obs) }),
       ], actions);
     })
@@ -1356,12 +1482,14 @@ function queuePreview(entry, all, caseState) {
       el('a', { class: 'button', href, text: 'Open case' })),
     unsent ? el('p', { class: 'row-note', text: `You have unsent text on this case. Open the case to finish it.` }) : null,
     el('section', { 'aria-label': 'Current state' }, currentStateBlock(item, obligation, all, caseState)),
+    el('section', { class: 'p-part' }, el('h3', { text: 'What the records show' }), joinedFacts(item, obligation, all)),
     entry.note ? el('section', { class: 'p-part' }, el('h3', { text: state.queue && state.queue.view === 'zoltra' ? 'What Zoltra is doing' : 'Review' }), el('p', { text: entry.note.detail })) : null,
     el('section', { class: 'p-part' }, el('h3', { text: 'What opened this case' }), sourceRecord(obligation && obligation.observation)),
     el('section', { class: 'p-part' }, el('h3', { text: 'Defender analysis' }),
       finding
         ? el('div', {},
           el('p', { text: finding.observed_behavior || finding.why || 'No text recorded.' }),
+          amountNote(`${finding.observed_behavior || finding.why || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record),
           finding.uncertainty ? el('p', { class: 'row-sub', text: `Unsure about: ${finding.uncertainty}` }) : null,
           el('p', { class: 'row-sub', text: `${findings[0].defender_label || 'Lab defender'}, ${formatTime(findings[0].recorded_at)}` }))
         : el('p', { class: 'row-sub', text: 'None in the latest results. Open the case for its full history.' })),
@@ -1479,7 +1607,7 @@ function openPreview(caseId) {
   } else void selectCase(caseId, { focus: 'row' });
 }
 
-function queueKeys(event) {
+function listKeys(event, pick, open) {
   if (event.altKey || event.ctrlKey || event.metaKey || !(event.target instanceof Element)) return;
   const node = event.target.closest('.q-row');
   if (!node) return;
@@ -1488,11 +1616,16 @@ function queueKeys(event) {
   const next = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: nodes.length - 1, PageDown: Math.min(index + 10, nodes.length - 1), PageUp: Math.max(index - 10, 0) }[event.key];
   if (next !== undefined) {
     event.preventDefault();
-    if (nodes[next]) void selectCase(nodes[next].dataset.caseId, { focus: 'row' });
+    if (nodes[next]) pick(nodes[next]);
   } else if (event.key === 'Enter') {
     event.preventDefault();
-    window.location.hash = `#/cases/${encodeURIComponent(node.dataset.caseId)}`;
+    open(node);
   }
+}
+
+function queueKeys(event) {
+  listKeys(event, (node) => { void selectCase(node.dataset.caseId, { focus: 'row' }); },
+    (node) => { window.location.hash = `#/cases/${encodeURIComponent(node.dataset.caseId)}`; });
 }
 
 function setListWidth(width) {
@@ -2805,6 +2938,7 @@ function renderCase(data, ctx) {
       return row([
         el('p', { class: 'row-title', text: `${turn.defender_label || 'Lab defender'} - ${plainText(turn.status) || 'requested'}` }),
         el('p', { class: 'row-sub', text: `${first.observed_behavior || 'Analysis pending'} - ${formatTime(turn.created_at)} - defender ${plainText(turn.connection) || 'unknown'}` }),
+        amountNote(`${first.observed_behavior || ''} ${first.why || ''} ${first.uncertainty || ''}`, obligation && obligation.observation && obligation.observation.record),
         first.why ? el('p', { class: 'row-sub', text: `Why: ${first.why}` }) : null,
         first.uncertainty ? el('p', { class: 'row-sub', text: `Uncertainty: ${first.uncertainty}` }) : null,
       ]);
@@ -2849,6 +2983,7 @@ function renderCase(data, ctx) {
       ),
     ),
     section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState)),
+    section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),
     keptDraftsSection(item.case_id, ctx.formsLoaded),
     section('Summary', `Revision ${item.revision}`, summary),
     stateSection,
@@ -3404,52 +3539,382 @@ async function renderConversationView(token) {
   );
 }
 
-function renderSearch(data) {
-  const observations = Array.isArray(data.observations) ? data.observations : [];
-  const cases = Array.isArray(data.cases) ? data.cases : [];
-  const obsBody = observations.length
-    ? observations.map((obs) => row([
-      el('p', { class: 'row-title', text: `${obs.native_invoice_id} · ${obs.org_id}` }),
-      el('p', { class: 'row-sub', text: `${obs.native_id} · ${obs.operation || 'observation'} · ${formatTime(obs.received_at)}` }),
-    ]))
-    : el('p', { class: 'empty', text: 'No matching evidence.' });
-  const caseBody = cases.length
-    ? cases.map((item) => row([
-      el('a', { class: 'row-title', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.scope.native_invoice_id }),
-      el('p', { class: 'row-sub', text: `${item.scope.org_id} · owner ${item.owner_display_name}` }),
-    ]))
-    : el('p', { class: 'empty', text: 'No matching cases.' });
-  return el('div', { class: 'stack' },
-    el('div', { class: 'heading' },
-      el('p', { class: 'eyebrow', text: 'Search' }),
-      el('h1', { text: 'Find evidence and cases' }),
-      el('p', { text: 'Search by invoice, record or organization.' }),
-    ),
-    el('form', {
-      class: 'inline-form',
-      onsubmit: (event) => {
-        event.preventDefault();
-        state.searchQuery = event.currentTarget.elements.q.value.trim();
-        void rerender();
-      },
+// ---------- Search ----------
+// Finds stored records whether or not anyone has opened a case, and opens the
+// exact record that was picked.
+function searchHash({ q = '', view = 'records', record = null, selected = null } = {}) {
+  const query = new URLSearchParams();
+  if (q) query.set('q', q);
+  if (view !== 'records') query.set('view', view);
+  if (record || selected) query.set('record', record || selected);
+  const text = query.toString();
+  return `#/search${text ? `?${text}` : ''}`;
+}
+
+function sameItem(a, b) {
+  return a.org_id === b.org_id && a.source === b.source && a.native_invoice_id === b.native_invoice_id;
+}
+
+// Cases opened from this exact record, then other cases on the same item in
+// the same organization and source. Nothing is matched on a number alone.
+function casesForRecord(record, cases) {
+  const own = cases.filter((item) => (item.evidence_refs || []).includes(record.ref));
+  return { own, related: cases.filter((item) => !own.includes(item) && sameItem(item.scope, record.subject)) };
+}
+
+function caseLabel(record, cases) {
+  if (!cases) return { label: 'Unknown', tone: 'warn', under: "Case list didn't load" };
+  const { own, related } = casesForRecord(record, cases);
+  if (own.length) {
+    const open = own.some((item) => item.status === 'open');
+    return { label: open ? 'Open case' : 'Resolved', tone: '', under: own.length > 1 ? `${own.length} cases` : own[0].owner_display_name };
+  }
+  return { label: 'No case', tone: '', under: related.length ? `${related.length} on this item` : '' };
+}
+
+function shortTime(iso) {
+  return formatTime(iso).replace(/ UTC$/, '');
+}
+
+function recordAction(record) {
+  const amount = formatAmount(record);
+  return `${record.operation || 'Not recorded'}${amount ? `, ${amount}` : ''}`;
+}
+
+function recordRow(record, cases, selected) {
+  const found = caseLabel(record, cases);
+  const happened = shortTime(record.occurred_at) || 'Not recorded';
+  const received = shortTime(record.received_at);
+  const name = record.subject.native_invoice_id;
+  const from = `${record.subject.org_id} / ${record.subject.source}`;
+  const amount = formatAmount(record);
+  return el('div', {
+    class: `q-row${selected ? ' selected' : ''}`, role: 'option', id: `hit-${record.ref}`,
+    'aria-selected': selected ? 'true' : 'false', tabindex: selected ? '0' : '-1',
+    'aria-label': `${name}, record ${record.native_id}, ${from}. ${recordAction(record)}. Happened ${happened}, received ${received}. ${found.label}${found.under ? `, ${found.under}` : ''}.`,
+    dataset: { ref: record.ref },
+  },
+  el('span', { class: 'q-cell' },
+    el('span', { class: 'mono', text: happened, title: `Happened ${happened} UTC` }),
+    received !== happened ? el('span', { class: 'q-sub', text: `Got ${received.slice(0, -5) === happened.slice(0, -5) ? received.slice(-5) : received}`, title: `Received ${received} UTC` }) : null),
+  el('span', { class: 'q-cell' },
+    el('span', { class: 'q-main', text: name, title: name }),
+    el('span', { class: 'q-sub mono', text: record.native_id, title: record.native_id })),
+  el('span', { class: 'q-cell' },
+    el('span', { text: record.operation || 'Not recorded', title: record.operation || '' }),
+    el('span', { class: 'q-sub', text: `${amount ? `${amount} · ` : ''}${from}`, title: from })),
+  el('span', { class: 'q-cell' },
+    el('span', { class: `q-state ${found.tone}`, text: found.label }),
+    found.under ? el('span', { class: 'q-sub', text: found.under, title: found.under }) : null));
+}
+
+function caseResult(item) {
+  return el('a', { id: `found-${item.case_id}`, class: 'q-row', href: `#/cases/${encodeURIComponent(item.case_id)}` },
+    el('span', { class: 'q-cell' }, el('span', { class: 'mono', text: shortTime(item.opened_at) })),
+    el('span', { class: 'q-cell' },
+      el('span', { class: 'q-main', text: item.scope.native_invoice_id }),
+      el('span', { class: 'q-sub mono', text: item.case_id.slice(0, 8) })),
+    el('span', { class: 'q-cell' },
+      el('span', { text: `Owner ${item.owner_display_name}` }),
+      el('span', { class: 'q-sub', text: `${item.scope.org_id} / ${item.scope.source}` })),
+    el('span', { class: 'q-cell' }, el('span', { class: 'q-state', text: item.status === 'open' ? 'Open' : 'Resolved' })));
+}
+
+const HUNT_VIEWS = [['records', 'Records'], ['nocase', 'No case'], ['cases', 'Cases']];
+const SEARCH_LIMIT = 50;
+
+// Reads the record and everything filed under the same item. The record comes
+// from its own address, so a link still opens it after the results change.
+async function readRecord(ref, listed) {
+  try {
+    let record = listed || null;
+    if (!record) {
+      const result = await api(`/api/v1/observations/${encodeURIComponent(ref)}`);
+      if (!result.ok) return { failed: result.status === 404 ? 'missing' : 'record' };
+      record = result.data;
+    }
+    const { org_id: org, source, native_invoice_id: name } = record.subject;
+    const entity = await api(`/api/v1/entities/${encodeURIComponent(`${org}:${source}:${name}`)}`).catch(() => ({ ok: false }));
+    return { record, entity: entity.ok ? entity.data : null };
+  } catch { return { failed: 'record' }; }
+}
+
+function caseLine(item) {
+  return el('li', {},
+    el('a', { id: `linked-${item.case_id}`, class: 'link mono', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.case_id.slice(0, 8), 'aria-label': `Open case ${item.case_id.slice(0, 8)}` }),
+    ` ${item.status === 'open' ? 'open' : 'resolved'}, owner ${item.owner_display_name}, opened ${formatTime(item.opened_at)}`);
+}
+
+function recordPreview(detail) {
+  const back = el('button', { id: 'record-back', class: 'button secondary p-back', type: 'button', text: 'Back to list', onclick: () => { closeRecord(); } });
+  if (detail.failed) {
+    return [el('div', { class: 'p-head' }, back, el('div', { class: 'p-title' }, el('h2', { id: 'record-title', tabindex: '-1', text: 'Record not shown' }))),
+      el('p', { class: 'empty', text: detail.failed === 'missing' ? "That record isn't in this lab. Nothing else is shown in its place." : "That record couldn't be loaded. Refresh to try again." })];
+  }
+  const { record, entity } = detail;
+  const { org_id: org, source, native_invoice_id: name } = record.subject;
+  const { own, related } = entity ? casesForRecord(record, entity.cases) : { own: [], related: [] };
+  const others = entity ? entity.observations.filter((other) => other.ref !== record.ref) : [];
+  const claim = entity && !own.length && state.me.can_write
+    ? el('button', {
+      id: 'record-claim', class: `button${related.length ? ' secondary' : ''}`, type: 'button', text: related.length ? 'Open a separate case' : 'Claim case',
+      onclick: (event) => { void claimRecord(record, event.currentTarget); },
+    }) : null;
+  return [
+    el('div', { class: 'p-head' }, back,
+      el('div', { class: 'p-title' },
+        el('h2', { id: 'record-title', tabindex: '-1', text: name }),
+        el('p', { class: 'row-sub', text: `Record ${record.native_id} · ${org} / ${source}` })),
+      own.length === 1 ? el('a', { class: 'button', href: `#/cases/${encodeURIComponent(own[0].case_id)}`, text: 'Open case' }) : null),
+    el('section', { class: `state-block${entity ? '' : ' warn'}`, 'aria-label': 'Case' },
+      el('p', { class: 'state-text', text: !entity ? "Unknown. ARES couldn't check for cases."
+        : own.length ? (own.length === 1 ? 'A case was opened from this record.' : `${own.length} cases were opened from this record.`)
+          : 'No case has been opened from this record.' }),
+      own.length ? el('ul', { class: 'p-list' }, own.map(caseLine)) : null,
+      related.length ? el('p', { class: 'p-note', text: `${related.length === 1 ? 'A case' : `${related.length} cases`} opened from other records about the same item:` }) : null,
+      related.length ? el('ul', { class: 'p-list' }, related.map(caseLine)) : null,
+      claim ? el('div', { class: 'p-actions' }, claim, el('span', { class: 'hint', text: 'You become the owner.' }))
+        : !entity ? el('p', { class: 'p-note', text: 'Refresh before opening a case, so you don\'t open a second one.' })
+          : !own.length ? el('p', { class: 'p-note', text: 'Your role is read only, so you can\'t open a case.' }) : null),
+    el('section', { class: 'p-part' }, el('h3', { text: 'Source record' }), sourceRecord({ native_id: record.native_id, received_at: record.received_at, record })),
+    el('section', { class: 'p-part' }, el('h3', { text: 'Other records about this item' }),
+      !entity ? el('p', { class: 'row-sub', text: "Unknown. These couldn't be loaded." })
+        : others.length ? el('ul', { class: 'p-list' }, others.slice(-10).reverse().map((other) => el('li', {},
+          el('button', { id: `other-${other.ref}`, class: 'link mono', type: 'button', text: other.native_id, onclick: () => { void selectRecord(other.ref, { focus: 'preview' }); } }),
+          ` ${recordAction(other)}, ${formatTime(other.occurred_at) || 'time not recorded'}`)))
+          : el('p', { class: 'row-sub', text: 'None.' }),
+      others.length > 10 ? el('p', { class: 'p-note', text: `Showing the newest 10 of ${others.length}.` }) : null,
+      el('p', { class: 'p-note', text: `Only records with this exact ID from ${org} / ${source}. A matching number in another system isn't proof that it's the same item.` })),
+  ];
+}
+
+// A case may have been opened since this page loaded.
+async function claimRecord(record, button) {
+  button.disabled = true;
+  setNotice(null);
+  try {
+    const { entity } = await readRecord(record.ref, record);
+    if (!entity) setNotice("ARES couldn't check for existing cases, so no case was opened. Try again.", 'error');
+    else if (casesForRecord(record, entity.cases).own.length) {
+      await rerender();
+      setNotice('A case was already opened from this record, so no new one was opened.', 'info');
+    } else await claimObservation(record.ref);
+  } catch {
+    setNotice("The connection dropped, so ARES can't tell whether the case was opened. Refresh before you try again.", 'error');
+  } finally { button.disabled = false; }
+}
+
+function closeRecord() {
+  document.getElementById('hunt').classList.remove('previewing');
+  savePlace({ previewing: false });
+  const row = document.querySelector('#hunt-rows .q-row.selected') || document.querySelector('#hunt-rows .q-row');
+  if (row) row.focus(); else document.getElementById('search-q').focus();
+}
+
+function paintRecord(detail) {
+  const pane = document.getElementById('hunt-preview');
+  pane.replaceChildren(...recordPreview(detail).filter(Boolean));
+}
+
+function markAway(hunt) {
+  const away = document.getElementById('hunt-away');
+  away.hidden = !hunt.selected || hunt.rows.some((record) => record.ref === hunt.selected);
+}
+
+// Selecting never redraws the list, so rows, scroll and focus stay put.
+async function selectRecord(ref, { focus = null } = {}) {
+  const { hunt } = state;
+  if (!hunt) return;
+  hunt.selected = ref;
+  const load = ++hunt.load;
+  const rows = document.getElementById('hunt-rows');
+  for (const node of rows.querySelectorAll('.q-row')) {
+    const on = node.dataset.ref === ref;
+    node.classList.toggle('selected', on);
+    node.setAttribute('aria-selected', String(on));
+    node.tabIndex = on ? 0 : -1;
+    if (on) node.scrollIntoView({ block: 'nearest' });
+    if (on && focus === 'row') node.focus({ preventScroll: true });
+  }
+  if (!rows.querySelector('.q-row.selected') && rows.querySelector('.q-row')) rows.querySelector('.q-row').tabIndex = 0;
+  // Only the record changes here. A search that is loading or failed keeps its
+  // place in the address, so it can still land or be tried again.
+  const { q, view } = parseHash();
+  state.lastSearch = searchHash({ q, view, record: ref });
+  savePlace({}, state.lastSearch);
+  markAway(hunt);
+  let detail = hunt.details.get(ref);
+  if (!detail) {
+    const pane = document.getElementById('hunt-preview');
+    pane.scrollTop = 0;
+    pane.replaceChildren(el('p', { class: 'empty', role: 'status', text: 'Loading record...' }));
+    // Holding an arrow key should not send one request per row passed.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (hunt !== state.hunt || load !== hunt.load) return;
+    detail = await readRecord(ref, hunt.found.find((record) => record.ref === ref));
+    if (hunt !== state.hunt || load !== hunt.load || !pane.isConnected) return;
+    if (!detail.failed && detail.entity) hunt.details.set(ref, detail);
+  }
+  paintRecord(detail);
+  document.getElementById('hunt-preview').scrollTop = 0;
+  if (focus === 'preview') document.getElementById('record-title').focus({ preventScroll: true });
+}
+
+function openRecord(ref) {
+  if (onePane()) {
+    document.getElementById('hunt').classList.add('previewing');
+    savePlace({ previewing: true });
+    void selectRecord(ref, { focus: 'preview' });
+  } else void selectRecord(ref, { focus: 'row' });
+}
+
+function startSearch(q) {
+  const { hunt } = state;
+  const hash = searchHash({ q, view: hunt ? hunt.view : 'records' });
+  if (hunt && parseHash().q === q) { void rerender(); return; }
+  if (!q) state.lastSearch = null;
+  // Each search is its own step, so Back returns to the one before.
+  history.pushState({ ares: true, from: (place() || {}).from || '#/shift', listY: 0, focus: '#search-q' }, '', hash);
+  state.lastHash = window.location.hash;
+  state.renderToken += 1;
+  setNotice(null);
+  void rerender();
+}
+
+// The box can hold newer text than the list, so the list names its own search.
+function searchAbout(hunt) {
+  return `${hunt.q ? `Results for "${hunt.q}".` : 'All stored records.'} ${searchScope(hunt)}`;
+}
+
+function searchScope(hunt) {
+  const { view, found, cases, rows } = hunt;
+  if (view === 'cases') {
+    return `${hunt.casesCapped ? "Some matching cases may not be shown. Narrow the search to see them." : 'Cases match on invoice, full case ID, or a record found by this search.'}${hunt.cases ? '' : " The full case list couldn't be loaded, so some may be missing."}${found.length >= SEARCH_LIMIT && hunt.q ? " Cases from older matching records weren't checked." : ''}`;
+  }
+  const capped = found.length >= SEARCH_LIMIT;
+  if (view === 'nocase') {
+    return !cases ? "The case list couldn't be loaded, so ARES can't tell which records have no case."
+      : `${rows.length} of the ${capped ? `newest ${SEARCH_LIMIT}` : found.length} matching records ${rows.length === 1 ? 'has' : 'have'} no case.${capped ? ' Older matches were not checked.' : ''}`;
+  }
+  return capped ? `The newest ${SEARCH_LIMIT} matches. Older ones aren't shown. Narrow the search to see them.`
+    : 'Newest received first.';
+}
+
+function searchEmpty(hunt) {
+  if (hunt.view === 'cases') return hunt.casesPartial ? 'No matching cases found so far.' : 'No matching cases.';
+  if (hunt.view === 'nocase' && !hunt.cases) return 'Refresh to try again.';
+  if (hunt.view === 'nocase' && hunt.found.length) return 'Every matching record here has a case.';
+  return "No stored record matches. ARES can only search records it has received, so this doesn't show that nothing happened.";
+}
+
+function renderSearch(hunt, typed) {
+  const counts = { records: hunt.found.length, nocase: hunt.cases ? hunt.withoutCase.length : '?', cases: hunt.foundCases.length };
+  const capped = { records: counts.records >= SEARCH_LIMIT, nocase: counts.records >= SEARCH_LIMIT, cases: hunt.casesPartial };
+  const inCases = hunt.view === 'cases';
+  const tabs = el('nav', { class: 'q-tabs', 'aria-label': 'Search results' }, HUNT_VIEWS.map(([id, label]) => el('a', {
+    id: `hunt-${id}`, class: `q-tab${hunt.view === id ? ' active' : ''}`, href: searchHash({ ...hunt, view: id }),
+    'aria-current': hunt.view === id ? 'true' : undefined,
+    onclick: (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+      event.preventDefault();
+      if (parseHash().view === id && state.hunt.view === id) return;
+      savePlace({ listY: 0 }, searchHash({ q: parseHash().q, view: id, record: state.hunt.selected }));
+      void rerender();
     },
-    el('input', { type: 'search', name: 'q', placeholder: 'Invoice, record, organization', value: state.searchQuery, 'aria-label': 'Search evidence and cases' }),
-    el('button', { class: 'button', type: 'submit', text: 'Search' }),
+  }, label, el('span', { class: 'q-count', text: `${counts[id]}${capped[id] ? '+' : ''}` }))));
+  const list = inCases ? hunt.foundCases.map(caseResult) : hunt.rows.map((record) => recordRow(record, hunt.cases, record.ref === hunt.selected));
+  return el('div', { id: 'hunt', class: `queue${inCases ? ' list-only' : ''}` },
+    el('section', { class: 'q-list h-list', 'aria-labelledby': 'hunt-title' },
+      el('div', { class: 'q-tools' },
+        el('h1', { id: 'hunt-title', tabindex: '-1', text: 'Search' }),
+        el('form', {
+          class: 'h-form', role: 'search',
+          onsubmit: (event) => { event.preventDefault(); startSearch(event.currentTarget.elements.q.value.trim()); },
+        },
+        el('input', { id: 'search-q', type: 'search', name: 'q', placeholder: 'Invoice, record, organization', value: typed, 'aria-label': 'Search evidence and cases' }),
+        el('button', { class: 'button', type: 'submit', text: 'Search' })),
+        tabs),
+      hunt.cases || hunt.view !== 'records' ? null : el('p', { class: 'q-warn', role: 'status', text: "The case list couldn't be loaded. These records may have cases." }),
+      el('p', { id: 'hunt-about', class: 'q-about', text: searchAbout(hunt) }),
+      el('p', { id: 'hunt-away', class: 'q-warn', hidden: 'hidden', text: "The record you're reading isn't in this list. It stays open until you pick another." }),
+      el('div', { class: 'q-head', 'aria-hidden': 'true' }, (inCases ? ['Opened (UTC)', 'Case', 'Owner', 'Status'] : ['Happened (UTC)', 'Record', 'What', 'Case']).map((text) => el('span', { text }))),
+      el('div', {
+        id: 'hunt-rows', class: 'q-rows', role: list.length && !inCases ? 'listbox' : undefined, 'aria-label': inCases ? undefined : 'Records',
+        onkeydown: (event) => {
+          if (!inCases) listKeys(event, (node) => { void selectRecord(node.dataset.ref, { focus: 'row' }); }, (node) => { if (onePane()) openRecord(node.dataset.ref); else void selectRecord(node.dataset.ref, { focus: 'preview' }); });
+        },
+        onclick: (event) => {
+          const node = event.target.closest('.q-row');
+          if (node && node.dataset.ref) openRecord(node.dataset.ref);
+        },
+      }, list.length ? list : el('p', { class: 'empty', text: searchEmpty(hunt) })),
     ),
-    section('Evidence', `${observations.length} results`, obsBody),
-    section('Cases', `${cases.length} results`, caseBody),
+    el('section', {
+      id: 'hunt-preview', class: 'q-preview', 'aria-label': 'Record preview',
+      onkeydown: (event) => {
+        if (event.key !== 'Escape' || state.overlay) return;
+        event.preventDefault();
+        closeRecord();
+      },
+    }, el('p', { class: 'empty', text: list.length ? 'Select a record to read it.' : 'Nothing to preview.' })),
   );
 }
 
 async function renderSearchView(token) {
-  let data = { observations: [], cases: [] };
-  if (state.searchQuery) {
-    const result = await api(`/api/v1/search?q=${encodeURIComponent(state.searchQuery)}`);
-    if (token !== state.renderToken) return null;
-    if (!result.ok) throw new Error(errorMessage(result, 'Search could not be completed.'));
-    data = result.data;
-  }
-  return renderSearch(data);
+  const route = parseHash();
+  const read = (path) => api(path).catch(() => ({ ok: false }));
+  const [result, open, closed] = await Promise.all([
+    api(`/api/v1/search?q=${encodeURIComponent(route.q)}`), read('/api/v1/queue?view=open'), read('/api/v1/queue?view=resolved')]);
+  if (token !== state.renderToken) return null;
+  if (!result.ok) throw new Error(errorMessage(result, 'Search could not be completed.'));
+  const found = Array.isArray(result.data.observations) ? result.data.observations : [];
+  const cases = open.ok && closed.ok ? [...open.data.items, ...closed.data.items] : null;
+  const withoutCase = cases ? found.filter((record) => !casesForRecord(record, cases).own.length) : [];
+  // The server matches cases on invoice or case ID. A case opened from a record
+  // that was found belongs here too, for example when searching a ticket number.
+  const matched = Array.isArray(result.data.cases) ? result.data.cases : [];
+  const listed = new Set(matched.map((item) => item.case_id));
+  const refs = new Set(found.map((record) => record.ref));
+  const foundCases = route.q ? [...matched, ...(cases || []).filter((item) => !listed.has(item.case_id) && (item.evidence_refs || []).some((ref) => refs.has(ref)))] : matched;
+  const rows = route.view === 'nocase' ? withoutCase : found;
+  // The selection is read again here because it can change while loading.
+  const picked = parseHash().record;
+  const selected = route.view === 'cases' ? picked : picked || (rows.length && !onePane() ? rows[0].ref : null);
+  const detail = selected && route.view !== 'cases' ? await readRecord(selected, found.find((record) => record.ref === selected)) : null;
+  if (token !== state.renderToken) return null;
+  const hunt = { q: route.q, view: route.view, rows, found, foundCases, casesCapped: matched.length >= SEARCH_LIMIT, casesPartial: matched.length >= SEARCH_LIMIT || Boolean(route.q && (!cases || found.length >= SEARCH_LIMIT)), cases, withoutCase, selected, load: 0, details: new Map() };
+  if (detail && detail.entity) hunt.details.set(selected, detail);
+  // Text typed after the search began is not thrown away by the redraw.
+  const box = document.getElementById('search-q');
+  const typed = box && state.hunt && ![route.q, state.hunt.q].includes(box.value.trim()) ? box.value : route.q;
+  // A refresh keeps your place in the record you are reading.
+  const pane = document.getElementById('hunt-preview');
+  const reading = pane && state.hunt && state.hunt.selected === selected
+    ? { top: pane.scrollTop, stored: pane.querySelector('details') && pane.querySelector('details').open ? pane.querySelector('pre').scrollTop : null } : null;
+  const node = renderSearch(hunt, typed);
+  return { node, after: () => {
+    const old = state.hunt;
+    // A row picked during the load wins over the one this load began with.
+    const now = parseHash().record;
+    state.hunt = hunt;
+    const here = place();
+    if (onePane() && selected && route.view !== 'cases' && here && (here.previewing || (!old && here.previewing === undefined && picked))) {
+      node.classList.add('previewing');
+      savePlace({ previewing: true });
+    }
+    if (route.view === 'cases') { state.lastSearch = searchHash(hunt); return; }
+    if (now && now !== selected) { void selectRecord(now); return; }
+    markAway(hunt);
+    if (detail) paintRecord(detail);
+    const fresh = document.getElementById('hunt-preview');
+    if (reading && reading.stored !== null && fresh.querySelector('details')) {
+      fresh.querySelector('details').open = true;
+      fresh.querySelector('pre').scrollTop = reading.stored;
+    }
+    if (reading) fresh.scrollTop = reading.top;
+    state.lastSearch = searchHash(hunt);
+    savePlace({}, state.lastSearch);
+  } };
 }
 
 async function renderHandoffsView(token) {
@@ -4339,6 +4804,18 @@ function restoreFocus(view, { key, caret }) {
   return true;
 }
 
+// A slow list keeps the old rows on screen, so mark them as the old ones.
+function showSwitching(route) {
+  const view = document.getElementById('view');
+  const shown = state.queue || state.hunt;
+  const moving = Boolean(route && shown && (route.view !== shown.view || (state.hunt && route.q !== shown.q)));
+  const tab = moving ? document.getElementById(`${state.hunt ? 'hunt' : 'filter'}-${route.view}`) : null;
+  view.classList.toggle('switching', moving);
+  for (const node of view.querySelectorAll('.q-tab.pending')) node.classList.remove('pending');
+  if (tab) tab.classList.add('pending');
+  if (moving) document.getElementById('loaded').textContent = state.hunt && route.q !== shown.q ? 'Searching...' : `Loading ${tab ? tab.firstChild.textContent : 'list'}...`;
+}
+
 // Redrawing the page you are on keeps its content on screen until the new
 // content is ready, then puts scroll, focus and caret back.
 async function rerender() {
@@ -4358,15 +4835,18 @@ async function rerender() {
   const opened = route.name === 'case' && (place() || {}).y === undefined;
   setActiveNav(route.name === 'case' || route.name === 'conversation' ? 'queue' : route.name);
   view.setAttribute('aria-busy', 'true');
-  main.classList.toggle('full', route.name === 'queue');
+  main.classList.toggle('full', ['queue', 'search'].includes(route.name));
   if (!same) {
     state.queue = null;
+    state.hunt = null;
     state.loadedAt = null;
     delete view.dataset.failed;
     view.dataset.page = page;
     view.replaceChildren(el('p', { class: 'empty', text: 'Loading...' }));
     document.getElementById('loaded').textContent = 'Loading';
   }
+  const newSearch = same && state.hunt && state.hunt.q !== route.q;
+  showSwitching(same ? route : null);
   try {
     let node = null;
     if (route.name === 'shift') node = await renderShiftView(token);
@@ -4381,13 +4861,15 @@ async function rerender() {
     else if (route.name === 'profile') node = renderProfile();
     if (!node || token !== state.renderToken) return;
     const here = place() || {};
-    const list = document.getElementById('queue-rows');
+    const list = view.querySelector('.q-rows');
     const typing = same ? typingPlace(view) : { key: here.focus || null, caret: here.caret || null };
-    const y = same ? window.scrollY : here.y || 0;
-    const listY = same && list && here.listY !== 0 ? list.scrollTop : here.listY || 0;
+    const y = same && !newSearch ? window.scrollY : here.y || 0;
+    const listY = same && !newSearch && list && here.listY !== 0 ? list.scrollTop : here.listY || 0;
     view.replaceChildren(node.node || node);
+    showSwitching(null);
+    if (newSearch) setNotice(null);
     showedNews(route, opened);
-    if (document.getElementById('queue-rows')) document.getElementById('queue-rows').scrollTop = listY;
+    if (view.querySelector('.q-rows')) view.querySelector('.q-rows').scrollTop = listY;
     if (node.after) node.after();
     const focused = restoreFocus(view, typing);
     // The preview loads after the list, so its link may not be back yet.
@@ -4403,8 +4885,14 @@ async function rerender() {
     if (token !== state.renderToken) return;
     markLoaded(true);
     if (same) {
+      showSwitching(null);
       // Keep the address in step with the list that is still on screen.
       if (state.queue) savePlace({}, queueHash(state.queue.view, state.queue.selected));
+      if (state.hunt) {
+        // A failed search keeps its address, so Refresh tries it again.
+        if (newSearch) setNotice(`That search didn't load. You're still looking at ${state.hunt.q ? `results for "${state.hunt.q}"` : 'the newest records'}. Refresh to try again.`, 'error');
+        else savePlace({}, searchHash(state.hunt));
+      }
       return;
     }
     view.dataset.failed = 'true';
@@ -4454,6 +4942,12 @@ async function boot() {
   document.getElementById('refresh').addEventListener('click', () => { void rerender(); });
   document.getElementById('sign-out').addEventListener('click', confirmSignOut);
   watchArrivals();
+  // Coming back to Search from another page returns to the last search.
+  document.querySelector('.rail a[data-nav="search"]').addEventListener('click', (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.button || !state.lastSearch || parseHash().name === 'search') return;
+    event.preventDefault();
+    window.location.hash = state.lastSearch;
+  });
   const toggle = document.getElementById('conversation-toggle');
   if (toggle) {
     toggle.addEventListener('click', (event) => {

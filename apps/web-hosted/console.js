@@ -19,6 +19,11 @@ const state = {
   allObligations: null,
   hunt: null,
   lastSearch: null,
+  huntSources: new Set(),
+  huntTimes: null,
+  huntSaving: null,
+  huntMore: false,
+  huntPages: null,
   caseEvidence: null,
   caseDrafts: [],
   resolving: false,
@@ -481,6 +486,8 @@ function watchPlace() {
     clearTimeout(timer);
     timer = null;
     if (window.location.hash !== state.lastHash || document.getElementById('view').getAttribute('aria-busy') === 'true') return;
+    // A search that failed, or is only partly back, must not replace the place to return to.
+    if (state.hunt && (state.hunt.problem || state.hunt.resuming || scopeKey(state.hunt) !== scopeKey(parseHash()))) return;
     const list = document.querySelector('#view .q-rows');
     const here = place() || {};
     const { key, caret } = typingPlace(document.getElementById('view'));
@@ -881,7 +888,10 @@ function parseHash(hash = window.location.hash) {
   if (parts[0] === 'search') {
     const query = new URLSearchParams(queryPart);
     const view = query.get('view');
-    return { name: 'search', q: (query.get('q') || '').trim(), view: HUNT_VIEWS.some(([id]) => id === view) ? view : 'records', record: query.get('record') || null };
+    const when = (key) => { const at = Date.parse(query.get(key) || ''); return at >= 0 && at < Date.UTC(10000, 0) ? new Date(at).toISOString() : ''; };
+    const filters = (key) => [...new Set(query.getAll(key).filter((text) => /^[\w.-]+:/.test(text)))];
+    return { name: 'search', org: query.get('org') || '', source: query.get('source') || '', item: query.get('item') || '', only: filters('only'), not: filters('not'),
+      last: ['1', '24', '168'].includes(query.get('last')) ? query.get('last') : '', from: when('from'), to: when('to'), by: query.get('by') === 'occurred' ? 'occurred' : 'received', q: (query.get('q') || '').trim(), view: HUNT_VIEWS.some(([id]) => id === view) ? view : 'records', record: query.get('record') || null };
   }
   if (parts[0] === 'coverage') return { name: 'coverage' };
   if (parts[0] === 'authority') return { name: 'authority' };
@@ -959,6 +969,11 @@ async function claimObservation(ref) {
     method: 'POST',
     body: { v: '1.0', request_id: requestId(), evidence_ref: ref },
   });
+  if (result.status === 409 && result.data && result.data.error === 'case_exists_for_evidence') {
+    await rerender();
+    setNotice('A case was already opened from this record, so no new one was opened.', 'info');
+    return;
+  }
   if (!result.ok) {
     setNotice(errorMessage(result, 'The case could not be opened.'), 'error');
     return;
@@ -1458,10 +1473,14 @@ function sourceRecord(observation) {
       el('dt', { text: 'Received' }), el('dd', { text: formatTime(observation.received_at) || 'Not recorded' }),
       el('dt', { text: 'Record' }), el('dd', { class: 'mono', text: `${record.subject ? `${record.subject.org_id} / ${record.subject.source} / ` : ''}${observation.native_id}` }),
     ),
-    el('details', { class: 'original' },
-      el('summary', { id: 'stored-summary', text: 'Show stored record' }),
-      el('pre', { id: 'stored-record', class: 'record', tabindex: '0', text: JSON.stringify(record, null, 2) })),
+    storedRecord(record),
   );
+}
+
+function storedRecord(record) {
+  return el('details', { class: 'original' },
+    el('summary', { id: 'stored-summary', text: 'Show stored record' }),
+    el('pre', { id: 'stored-record', class: 'record', tabindex: '0', text: JSON.stringify(record, null, 2) }));
 }
 
 function queuePreview(entry, all, caseState) {
@@ -2396,12 +2415,13 @@ function watchArrivals() {
     noteOverlayCaret();
     if (state.arrivals.open && !panel.contains(event.target) && !button.contains(event.target)) closeArrivals(false);
   });
-  setInterval(() => { if (document.visibilityState === 'visible') void checkArrivals(); }, ARRIVALS_EVERY_MS);
+  setInterval(() => { if (document.visibilityState === 'visible') { void checkArrivals(); void checkNewer(); } }, ARRIVALS_EVERY_MS);
   // A hidden tab stops asking, then catches up when it is shown again.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') { noteActive(); return; }
     if (state.me && state.arrivals.opening) showedNews(parseHash(), false);
     void checkArrivals();
+    void checkNewer();
   });
   window.addEventListener('pagehide', () => { if (document.visibilityState === 'visible') noteActive(); });
   window.addEventListener('storage', (event) => { if (state.me && [PERSON_KEY, `${VISITS_KEY}|${seenOwner()}`].includes(event.key)) syncVisits(); });
@@ -3539,12 +3559,323 @@ async function renderConversationView(token) {
   );
 }
 
+// ---------- Search filters ----------
+// These live in the address. The server applies them to every stored record.
+const FIELD_NAMES = {
+  org: 'Organization', source: 'Source', item: 'Item', native_id: 'Record', operation: 'What', actor: 'Who',
+  actor_kind: 'Actor type', result: 'Outcome', acting_as: 'Acting as', delegated_by: 'On behalf of',
+};
+const MINUTE = 60 * 1000;
+const TIME_PRESETS = [['', 'Any time'], ['1', 'Last hour'], ['24', 'Last 24 hours'], ['168', 'Last 7 days'], ['custom', 'Set times']];
+
+function scopeOf({ q = '', org = '', source = '', item = '', only = [], not = [], last = '', from = '', to = '', by = 'received' } = {}) {
+  return { q, org, source, item, only, not, last, from, to, by };
+}
+
+function scopeKey(scope) {
+  return JSON.stringify(scopeOf(scope));
+}
+
+function hasFilter(scope) {
+  return filterCount(scope) > 0;
+}
+
+function filterCount(scope) {
+  return ['org', 'source', 'item'].filter((field) => scope[field]).length + scope.only.length + scope.not.length + (scope.last || scope.from || scope.to ? 1 : 0);
+}
+
+function fieldName(field) {
+  return FIELD_NAMES[field] || capitalize(plainText(field.replace(/^fact\./, '')));
+}
+
+function fieldValue(record, field) {
+  const value = field === 'org' ? record.subject.org_id : field === 'source' ? record.subject.source
+    : field === 'item' ? record.subject.native_invoice_id
+      : field.startsWith('fact.') ? (record.facts || {})[field.slice(5)] : record[field];
+  return value === undefined || value === null ? '' : String(value);
+}
+
+function splitFilter(text) {
+  const at = text.indexOf(':');
+  return [text.slice(0, at), text.slice(at + 1)];
+}
+
+function goHunt(change, { keep = true, focus = null } = {}) {
+  const now = parseHash();
+  const next = { ...scopeOf(now), view: now.view, ...('from' in change ? { last: '' } : {}), ...change };
+  if ('from' in change) state.huntTimes = null;
+  if (scopeKey(next) === scopeKey(now)) { void searchAgain(); return; }
+  const here = place() || {};
+  // Each change is its own step, so Back or Undo returns to the one before.
+  // On a small screen it also shows the list, because that is what changed.
+  history.pushState({ ares: true, from: here.from || '#/shift', listY: 0, focus, step: true, previewing: false }, '',
+    searchHash({ ...next, record: keep && state.hunt ? state.hunt.selected : null }));
+  state.lastHash = window.location.hash;
+  state.renderToken += 1;
+  setNotice(null);
+  void rerender();
+}
+
+function filterBy(field, value, wanted) {
+  const now = scopeOf(parseHash());
+  const text = `${field}:${value}`;
+  const only = now.only.filter((entry) => entry !== text);
+  const not = now.not.filter((entry) => entry !== text);
+  if (wanted && value && ['org', 'source', 'item'].includes(field)) goHunt({ only, not, [field]: value });
+  else if (wanted) goHunt({ only: [...only, text], not });
+  else goHunt({ only, not: [...not, text], ...(now[field] === value ? { [field]: '' } : {}) });
+}
+
+function filterChips(hunt) {
+  const chip = (label, change) => el('button', {
+    class: 'chip', type: 'button', 'aria-label': `Remove filter: ${label}`, title: label,
+    // Read the filters now, in case another one was just added.
+    onclick: () => { goHunt(typeof change === 'function' ? change(parseHash()) : change); },
+  }, el('span', { text: label }), el('span', { class: 'chip-x', 'aria-hidden': 'true', text: '×' }));
+  const named = (entry) => { const [field, value] = splitFilter(entry); return `${fieldName(field)}: ${value || 'not recorded'}`; };
+  const chips = [
+    ...['org', 'source', 'item'].filter((field) => hunt[field]).map((field) => chip(`${fieldName(field)}: ${hunt[field]}`, { [field]: '' })),
+    ...hunt.only.map((entry) => chip(named(entry), (now) => ({ only: now.only.filter((other) => other !== entry) }))),
+    ...hunt.not.map((entry) => chip(`Hiding ${splitFilter(entry)[1] || 'not recorded'} (${fieldName(splitFilter(entry)[0])})`, (now) => ({ not: now.not.filter((other) => other !== entry) }))),
+    hunt.last ? chip(`${hunt.by === 'occurred' ? 'Happened' : 'Received'} in the ${TIME_PRESETS.find(([value]) => value === hunt.last)[1].toLowerCase()}`, { last: '' }) : null,
+    !hunt.last && (hunt.from || hunt.to) ? chip(`${hunt.by === 'occurred' ? 'Happened' : 'Received'} ${hunt.from && hunt.to ? `${formatTime(hunt.from).replace(/ UTC$/, '')} to ${formatTime(hunt.to)}` : hunt.from ? `from ${formatTime(hunt.from)}` : `before ${formatTime(hunt.to)}`}`, { from: '', to: '' }) : null,
+  ].filter(Boolean);
+  const undo = (place() || {}).step;
+  return el('div', { class: 'h-chips', role: 'group', 'aria-label': 'Filters and saved searches' }, savedPicker(hunt), chips,
+    chips.length ? el('button', { id: 'hunt-clear', class: 'link', type: 'button', text: 'Clear filters', onclick: () => { goHunt({ ...scopeOf(), q: parseHash().q, by: hunt.by }); } }) : null,
+    undo ? el('button', { id: 'hunt-undo', class: 'link', type: 'button', text: 'Undo', title: 'Go back to the search before this change', onclick: () => { if ((place() || {}).step) history.back(); } }) : null);
+}
+
+function bucketText(bucket) {
+  return `${formatTime(new Date(bucket.from).toISOString()).replace(/ UTC$/, '')} to ${formatTime(new Date(bucket.to).toISOString())}`;
+}
+
+// One bar per slice of time. Click one, or drag across several, to keep only that time.
+function timeBars(hunt) {
+  const buckets = ((hunt.buckets && hunt.buckets.observations) || []).map(({ from, to, count }) => ({ from: Date.parse(from), to: Date.parse(to), count }));
+  if (buckets.length < 2) return null;
+  const most = Math.max(1, ...buckets.map((bucket) => bucket.count));
+  const what = hunt.by === 'occurred' ? 'happened' : 'received';
+  const count = (first, last) => {
+    const total = buckets.slice(first, last + 1).reduce((sum, bucket) => sum + bucket.count, 0);
+    return `${total} ${total === 1 ? 'record' : 'records'}`;
+  };
+  const span = (first, last) => bucketText({ from: buckets[first].from, to: buckets[last].to });
+  const rest = `All matches, ${span(0, buckets.length - 1)}, by time ${what}`;
+  const readout = el('p', { id: 'hunt-bars-text', class: 'h-bars-text', text: rest });
+  const say = (a, b = a) => {
+    const [first, last] = a < b ? [a, b] : [b, a];
+    readout.replaceChildren(el('strong', { text: count(first, last) }), `, ${what} ${span(first, last)}`);
+  };
+  const pick = (a, b) => {
+    const [first, last] = a < b ? [a, b] : [b, a];
+    // Never reach past the times already chosen.
+    const from = Math.max(buckets[first].from, hunt.window.from);
+    const to = Math.min(buckets[last].to, hunt.window.to);
+    goHunt({ from: new Date(from).toISOString(), to: new Date(to).toISOString() });
+  };
+  // A drag follows the pointer anywhere on the page, by mouse or touch.
+  const drag = (start, pointer) => {
+    let end = start;
+    const nodes = [...bars.children];
+    const move = (event) => {
+      if (event.pointerId !== pointer) return;
+      if (!event.buttons) { stop(event); return; }
+      const { left, width } = bars.getBoundingClientRect();
+      end = Math.min(nodes.length - 1, Math.max(0, Math.floor(((event.clientX - left) / width) * nodes.length)));
+      nodes.forEach((node, index) => node.classList.toggle('picked', end !== start && index >= Math.min(start, end) && index <= Math.max(start, end)));
+      say(start, end);
+    };
+    const stop = (event) => {
+      if (event.pointerId !== pointer) return;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+      for (const node of nodes) node.classList.remove('picked');
+      if (event.type === 'pointerup' && end !== start && bars.isConnected) pick(start, end);
+      else readout.textContent = rest;
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+  };
+  const bars = el('div', {
+    id: 'hunt-bars', class: 'h-bars', role: 'group', 'aria-label': `Records over time. ${rest}. Arrow keys move between times.`,
+    onpointerleave: () => { readout.textContent = rest; },
+    onkeydown: (event) => {
+      const nodes = [...event.currentTarget.children];
+      const index = nodes.indexOf(event.target);
+      const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: nodes.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      if (!nodes[next]) return;
+      nodes[index].tabIndex = -1;
+      nodes[next].tabIndex = 0;
+      nodes[next].focus();
+    },
+  }, buckets.map((bucket, index) => el('button', {
+    id: `bar-${bucket.from}`, class: 'h-bar', type: 'button', tabindex: index === buckets.length - 1 ? '0' : '-1',
+    'aria-label': `${span(index, index)}, ${count(index, index)}`,
+    onpointerdown: (event) => { if (event.button === 0) drag(index, event.pointerId); },
+    onpointerenter: (event) => { if (!event.buttons) say(index); },
+    onfocus: () => { say(index); },
+    onblur: () => { readout.textContent = rest; },
+    onclick: () => { pick(index, index); },
+  }, el('span', { class: 'h-bar-fill' }))));
+  buckets.forEach((bucket, index) => { const { style } = bars.children[index].firstChild; style.height = `${(bucket.count / most) * 100}%`; if (bucket.count) style.minHeight = '3px'; });
+  return el('div', { class: 'h-time' }, bars, readout);
+}
+
+function utcInput(iso) {
+  return iso ? new Date(iso).toISOString().slice(0, 16) : '';
+}
+
+function savedMatch(hunt) {
+  return (hunt.saved || []).find((view) => scopeKey(savedScope(view)) === scopeKey(hunt)) || null;
+}
+
+function savedPicker(hunt) {
+  const { saved } = hunt;
+  const match = savedMatch(hunt);
+  return [
+    el('label', {}, el('span', { text: 'Saved' }), el('select', {
+      id: 'hunt-saved', disabled: saved ? undefined : 'disabled',
+      onchange: (event) => { const view = saved.find((entry) => entry.view_id === event.currentTarget.value); if (view) goHunt(savedScope(view), { keep: false }); },
+    },
+    el('option', { value: '', text: !saved ? "Couldn't load" : saved.length ? 'Choose a search' : 'None yet' }),
+    (saved || []).map((view) => el('option', { value: view.view_id, text: view.name, selected: view === match })))),
+    match ? el('button', { id: 'hunt-forget', class: 'link', type: 'button', text: 'Delete saved', 'aria-label': `Delete saved search ${match.name}`, onclick: (event) => { void forgetSearch(match, event.currentTarget); } })
+      : saved && (hunt.q || hasFilter(hunt)) ? el('button', { id: 'hunt-save', class: 'link', type: 'button', text: 'Save search', 'aria-expanded': state.huntSaving === null ? 'false' : 'true', onclick: () => { state.huntSaving = state.huntSaving === null ? '' : null; void rerender().then(() => { const box = document.getElementById('hunt-save-name'); if (box) box.focus(); }); } }) : null,
+  ];
+}
+
+function huntControls(hunt) {
+  // Half-typed times survive a refresh.
+  const typed = state.huntTimes;
+  const custom = Boolean(typed || (!hunt.last && (hunt.from || hunt.to)));
+  const sources = [...state.huntSources].sort();
+  const current = hunt.org && hunt.source ? `${hunt.org} / ${hunt.source}` : '';
+  const pickSource = (text) => { const [org = '', source = ''] = text ? text.split(' / ') : []; goHunt({ org, source }); };
+  return [
+    el('div', { class: 'h-controls' },
+      el('label', {}, el('span', { text: 'Time' }), el('select', {
+        id: 'hunt-time',
+        onchange: (event) => {
+          const { value } = event.currentTarget;
+          state.huntTimes = value === 'custom' ? { from: '', to: '' } : null;
+          if (value === 'custom') void rerender();
+          else goHunt({ from: '', to: '', last: value });
+        },
+      }, TIME_PRESETS.map(([value, label]) => el('option', { value, text: label, selected: value === (custom ? 'custom' : hunt.last) })))),
+      el('label', {}, el('span', { text: 'Order by' }), el('select', { id: 'hunt-by', onchange: (event) => { goHunt({ by: event.currentTarget.value }); } },
+        [['received', 'Received'], ['occurred', 'Happened']].map(([value, label]) => el('option', { value, text: label, selected: value === hunt.by })))),
+      el('label', {}, el('span', { text: 'Source' }), el('select', { id: 'hunt-source', onchange: (event) => { pickSource(event.currentTarget.value); } },
+        el('option', { value: '', text: hunt.org || hunt.source ? (current ? 'Any source' : 'Set by filter') : 'Any source' }),
+        sources.map((name) => el('option', { value: name, text: name, selected: name === current })),
+        el('option', { disabled: 'disabled', value: '-', text: 'Only sources seen so far are listed' })))),
+    custom ? el('form', {
+      id: 'hunt-times', class: 'h-sub', onsubmit: (event) => {
+        event.preventDefault();
+        const box = event.currentTarget.elements;
+        const iso = (key) => (box[key].value === utcInput(hunt[key]) ? hunt[key] : new Date(`${box[key].value}Z`).toISOString());
+        const from = box.from.value && iso('from');
+        const to = box.to.value && iso('to');
+        if (from && to && from >= to) { setNotice('The start time must be before the end time.', 'error'); return; }
+        state.huntTimes = null;
+        goHunt({ from, to });
+      },
+      oninput: (event) => { const box = event.currentTarget.elements; state.huntTimes = { from: box.from.value, to: box.to.value }; },
+    },
+    el('label', {}, el('span', { text: 'From (UTC)' }), el('input', { id: 'hunt-from', name: 'from', type: 'datetime-local', min: '1970-01-01T00:00', max: '9999-12-31T23:59', value: typed ? typed.from : utcInput(hunt.from) })),
+    el('label', {}, el('span', { text: 'Before (UTC)' }), el('input', { id: 'hunt-to', name: 'to', type: 'datetime-local', min: '1970-01-01T00:00', max: '9999-12-31T23:59', value: typed ? typed.to : utcInput(hunt.to) })),
+    el('button', { class: 'button secondary', type: 'submit', text: 'Apply' })) : null,
+    state.huntSaving !== null && !savedMatch(hunt) ? el('form', { class: 'h-sub', onsubmit: (event) => { event.preventDefault(); void saveSearch(hunt, event.submitter); } },
+      el('label', { class: 'grow' }, el('span', { text: 'Name' }), el('input', { id: 'hunt-save-name', maxlength: '80', required: 'required', value: state.huntSaving, oninput: (event) => { state.huntSaving = event.currentTarget.value; } })),
+      el('button', { class: 'button secondary', type: 'submit', text: 'Save' }),
+      el('span', { class: 'hint', text: 'Only you can see it.' })) : null,
+  ];
+}
+
+// Saved searches use the personal views the server already keeps.
+function savedScope(view) {
+  const filters = view.filters || {};
+  const text = (key) => (typeof filters[key] === 'string' ? filters[key] : undefined);
+  const list = (key) => (Array.isArray(filters[key]) ? filters[key].filter((entry) => typeof entry === 'string') : undefined);
+  return scopeOf({ q: text('q'), org: text('org'), source: text('source'), item: text('item'), last: text('last'), from: text('from'), to: text('to'), by: text('by'), only: list('only'), not: list('not') });
+}
+
+function focusSaved() {
+  const box = document.getElementById('hunt-saved');
+  if (box) box.focus();
+}
+
+async function saveSearch(hunt, button) {
+  const name = state.huntSaving.trim();
+  if (!name) { setNotice('Enter a name for this search.', 'error'); return; }
+  const filters = { kind: 'hunt', ...Object.fromEntries(Object.entries(scopeOf(hunt)).filter(([, value]) => value.length)) };
+  if ([hunt.q, ...hunt.only, ...hunt.not].some((text) => [...text].length > 120) || hunt.only.length > 20 || hunt.not.length > 20) {
+    setNotice('This search is too long to save. Shorten the text or remove a filter.', 'error');
+    return;
+  }
+  button.disabled = true;
+  const result = await api('/api/v1/views', { method: 'POST', body: { name, filters } }).catch(() => null);
+  if (button.isConnected) button.disabled = false;
+  if (!result) setNotice("The connection dropped, so ARES can't tell whether this was saved. Refresh to check.", 'error');
+  else if (!result.ok) setNotice(errorMessage(result, "The search couldn't be saved."), 'error');
+  else { state.huntSaving = null; await rerender(); focusSaved(); setNotice(`Saved "${name}".`, 'ok'); }
+}
+
+async function forgetSearch(view, button) {
+  button.disabled = true;
+  const result = await api(`/api/v1/views/${encodeURIComponent(view.view_id)}`, { method: 'DELETE' }).catch(() => null);
+  if (button.isConnected) button.disabled = false;
+  if (result && (result.ok || result.status === 404)) { await rerender(); focusSaved(); setNotice(`Deleted the saved search "${view.name}".`, 'ok'); } else setNotice("The saved search couldn't be deleted. Refresh and try again.", 'error');
+}
+
+// Every stored field, with a way to keep it, hide it or look for it elsewhere.
+function fieldInspector(record) {
+  const amount = formatAmount(record);
+  const line = (field) => {
+    const value = fieldValue(record, field);
+    const name = fieldName(field);
+    const say = value || 'not recorded';
+    // The server searches the stored text, where quotes, slashes and line breaks are written differently.
+    const plain = value.length > 2 && !/["\\\u0000-\u001f]/.test(value);
+    const act = (id, label, title, run) => el('button', { id: `${id}-${field}`, class: 'link', type: 'button', text: label, 'aria-label': `${label} ${name} ${say}`, title, onclick: run });
+    return el('tr', {}, el('th', { scope: 'row', text: name }), el('td', { class: value ? 'mono' : 'row-sub', text: value || 'Not recorded' }),
+      value.length > 200 ? el('td', { class: 'f-acts row-sub', text: 'Too long to filter' }) : el('td', { class: 'f-acts' }, act('only', 'Only', 'Show only this value', () => { filterBy(field, value, true); }),
+        act('not', 'Hide', 'Hide this value', () => { filterBy(field, value, false); }),
+        plain ? act('find', 'Find', 'Search all records for this value', () => { goHunt({ ...scopeOf(), q: value }, { keep: false }); }) : null));
+  };
+  const time = (name, iso, by) => el('tr', {}, el('th', { scope: 'row', text: name }), el('td', { class: 'mono', text: formatTime(iso) || 'Not recorded' }),
+    el('td', { class: 'f-acts' }, Number.isFinite(Date.parse(iso)) ? el('button', {
+      id: `near-${by}`, class: 'link', type: 'button', text: '±30 min', 'aria-label': `±30 min around when this ${by === 'occurred' ? 'happened' : 'was received'}`,
+      onclick: () => { const at = Date.parse(iso); goHunt({ by, from: new Date(at - 30 * MINUTE).toISOString(), to: new Date(at + 30 * MINUTE).toISOString() }); },
+    }) : null));
+  const facts = Object.keys(record.facts || {}).sort();
+  const optional = ['acting_as', 'delegated_by'].filter((field) => field in record);
+  return el('div', {},
+    el('table', { class: 'fields' }, el('tbody', {},
+      ['actor', 'actor_kind', ...optional, 'operation', 'result'].map(line),
+      amount ? el('tr', {}, el('th', { scope: 'row', text: 'Amount' }), el('td', { class: 'mono', text: amount }), el('td', {})) : null,
+      time('Happened', record.occurred_at, 'occurred'), time('Received', record.received_at, 'received'),
+      ['org', 'source', 'item', 'native_id'].map(line))),
+    facts.length ? el('h4', { class: 'f-head', text: 'Details from the source' }) : null,
+    facts.length ? el('table', { class: 'fields' }, el('tbody', {}, facts.map((key) => line(`fact.${key}`)))) : null,
+    el('p', { class: 'p-note', text: "This is the cleaned-up copy ARES stores. The source's original isn't kept here." }),
+    storedRecord(record));
+}
+
 // ---------- Search ----------
 // Finds stored records whether or not anyone has opened a case, and opens the
 // exact record that was picked.
-function searchHash({ q = '', view = 'records', record = null, selected = null } = {}) {
+function searchHash({ view = 'records', record = null, selected = null, ...rest } = {}) {
+  const { q, org, source, item, only, not, last, from, to, by } = scopeOf(rest);
   const query = new URLSearchParams();
-  if (q) query.set('q', q);
+  for (const [key, value] of Object.entries({ q, org, source, item, last, from, to })) if (value) query.set(key, value);
+  for (const text of only) query.append('only', text);
+  for (const text of not) query.append('not', text);
+  if (by !== 'received') query.set('by', by);
   if (view !== 'records') query.set('view', view);
   if (record || selected) query.set('record', record || selected);
   const text = query.toString();
@@ -3676,7 +4007,7 @@ function recordPreview(detail) {
       claim ? el('div', { class: 'p-actions' }, claim, el('span', { class: 'hint', text: 'You become the owner.' }))
         : !entity ? el('p', { class: 'p-note', text: 'Refresh before opening a case, so you don\'t open a second one.' })
           : !own.length ? el('p', { class: 'p-note', text: 'Your role is read only, so you can\'t open a case.' }) : null),
-    el('section', { class: 'p-part' }, el('h3', { text: 'Source record' }), sourceRecord({ native_id: record.native_id, received_at: record.received_at, record })),
+    el('section', { class: 'p-part' }, el('h3', { text: 'Source record' }), fieldInspector(record)),
     el('section', { class: 'p-part' }, el('h3', { text: 'Other records about this item' }),
       !entity ? el('p', { class: 'row-sub', text: "Unknown. These couldn't be loaded." })
         : others.length ? el('ul', { class: 'p-list' }, others.slice(-10).reverse().map((other) => el('li', {},
@@ -3716,8 +4047,7 @@ function paintRecord(detail) {
   pane.replaceChildren(...recordPreview(detail).filter(Boolean));
 }
 
-function markAway(hunt) {
-  const away = document.getElementById('hunt-away');
+function markAway(hunt, away = document.getElementById('hunt-away')) {
   away.hidden = !hunt.selected || hunt.rows.some((record) => record.ref === hunt.selected);
 }
 
@@ -3737,10 +4067,14 @@ async function selectRecord(ref, { focus = null } = {}) {
     if (on && focus === 'row') node.focus({ preventScroll: true });
   }
   if (!rows.querySelector('.q-row.selected') && rows.querySelector('.q-row')) rows.querySelector('.q-row').tabIndex = 0;
+  if (hunt.resuming) {
+    // Picking a record makes this the place to come back to.
+    hunt.resuming = false;
+    savePlace({ y: window.scrollY, listY: rows.scrollTop, focus: `#${CSS.escape(`hit-${ref}`)}`, caret: null });
+  }
   // Only the record changes here. A search that is loading or failed keeps its
   // place in the address, so it can still land or be tried again.
-  const { q, view } = parseHash();
-  state.lastSearch = searchHash({ q, view, record: ref });
+  state.lastSearch = searchHash({ ...parseHash(), record: ref });
   savePlace({}, state.lastSearch);
   markAway(hunt);
   let detail = hunt.details.get(ref);
@@ -3769,47 +4103,314 @@ function openRecord(ref) {
 }
 
 function startSearch(q) {
-  const { hunt } = state;
-  const hash = searchHash({ q, view: hunt ? hunt.view : 'records' });
-  if (hunt && parseHash().q === q) { void rerender(); return; }
-  if (!q) state.lastSearch = null;
-  // Each search is its own step, so Back returns to the one before.
-  history.pushState({ ares: true, from: (place() || {}).from || '#/shift', listY: 0, focus: '#search-q' }, '', hash);
-  state.lastHash = window.location.hash;
-  state.renderToken += 1;
-  setNotice(null);
-  void rerender();
+  goHunt({ q }, { keep: false, focus: '#search-q' });
 }
 
 // The box can hold newer text than the list, so the list names its own search.
 function searchAbout(hunt) {
-  return `${hunt.q ? `Results for "${hunt.q}".` : 'All stored records.'} ${searchScope(hunt)}`;
+  if (hunt.problem) return 'Nothing is shown for this search.';
+  return `${hunt.q ? `Results for "${hunt.q}".` : hasFilter(hunt) ? 'No search text.' : 'All stored records.'} ${searchScope(hunt)}`;
+}
+
+// Asks for one page of a search. The server does all the filtering, counting and
+// sorting. A pin keeps the list as it was when the search was first run.
+function searchPage(scope, place = {}, options = {}) {
+  const query = new URLSearchParams();
+  // "Last" is kept in hours here and sent in minutes. It replaces set times.
+  const sent = scope.last ? { last: String(Number(scope.last) * 60) } : { from: scope.from, to: scope.to };
+  for (const [key, value] of Object.entries({ q: scope.q, org: scope.org, source: scope.source, item: scope.item, ...sent, by: scope.by, ...place })) if (value) query.set(key, value);
+  for (const text of scope.only) query.append('only', text);
+  for (const text of scope.not) query.append('not', text);
+  return api(`/api/v1/search?${query}`, options);
+}
+
+// A place that no longer works, a filter the server can't use, or a failed read.
+function searchProblem(result) {
+  const field = result && result.data && result.data.field;
+  if (result && (result.status === 400 || (result.status === 422 && field === 'pin'))) return 'expired';
+  return result && result.status === 422 ? 'filter' : 'failed';
+}
+
+function searchedAt(hunt) {
+  const at = new Date(hunt.pin).toISOString();
+  return at.slice(0, 10) === new Date(serverNow()).toISOString().slice(0, 10) ? `${at.slice(11, 16)} UTC` : formatTime(at);
+}
+
+function howMany({ count, exact }) {
+  return exact ? String(count) : `at least ${count}`;
+}
+
+function things(total, word) {
+  return `${howMany(total)} ${word}${total.count === 1 && total.exact ? '' : 's'}`;
 }
 
 function searchScope(hunt) {
-  const { view, found, cases, rows } = hunt;
+  const { view, found, cases, rows, next, total, caseTotal, foundCases } = hunt;
+  const at = `Searched at ${searchedAt(hunt)}.`;
+  if (!(view === 'cases' ? foundCases : found).length) return `No matching ${view === 'cases' ? 'cases' : 'records'}. ${at}`;
   if (view === 'cases') {
-    return `${hunt.casesCapped ? "Some matching cases may not be shown. Narrow the search to see them." : 'Cases match on invoice, full case ID, or a record found by this search.'}${hunt.cases ? '' : " The full case list couldn't be loaded, so some may be missing."}${found.length >= SEARCH_LIMIT && hunt.q ? " Cases from older matching records weren't checked." : ''}`;
+    const more = !caseTotal.exact || caseTotal.count > foundCases.length;
+    return `${more ? `The first ${foundCases.length} of ${things(caseTotal, 'matching case')}. Narrow the search to see the rest.` : `${things(caseTotal, 'matching case')}.`} A case matches on its ID or the record it was opened from. ${at}`;
   }
-  const capped = found.length >= SEARCH_LIMIT;
   if (view === 'nocase') {
     return !cases ? "The case list couldn't be loaded, so ARES can't tell which records have no case."
-      : `${rows.length} of the ${capped ? `newest ${SEARCH_LIMIT}` : found.length} matching records ${rows.length === 1 ? 'has' : 'have'} no case.${capped ? ' Older matches were not checked.' : ''}`;
+      : `${rows.length} of the ${found.length} records loaded ${rows.length === 1 ? 'has' : 'have'} no case.${next ? ` ${capitalize(things(total, 'record'))} match, so load older ones to check more.` : ' Every match was checked.'} ${at}`;
   }
-  return capped ? `The newest ${SEARCH_LIMIT} matches. Older ones aren't shown. Narrow the search to see them.`
-    : 'Newest received first.';
+  const kind = hunt.q || hasFilter(hunt) ? 'matching record' : 'stored record';
+  const order = hunt.by === 'occurred' ? 'latest event first' : 'newest received first';
+  // Counting stops at the server's limit, but loading can go past it.
+  const beyond = !total.exact && found.length >= total.count;
+  if (next) return `Showing ${found.length} of ${beyond ? `more than ${found.length} ${kind}s` : things(total, kind)}, ${order}. ${at}`;
+  return `${found.length === 1 ? `1 ${kind}` : `All ${found.length} ${kind}s, ${order}`}. ${at}`;
+}
+
+const SEARCH_PARTS = { q: 'the search text', org: 'the organization', source: 'the source', item: 'the item', only: 'a value you chose to keep', not: 'a value you chose to hide', by: 'the order', from: 'the start time', to: 'the end time', last: 'the time range' };
+
+function searchTrouble(hunt) {
+  if (hunt.problem === 'filter') return `ARES can't search with ${SEARCH_PARTS[hunt.badField] || 'one of these filters'}. It may be too long or not a field ARES stores. Change or remove it to search again.`;
+  if (hunt.problem === 'expired') return 'Your place in this search no longer works. Your filters are kept.';
+  return "This search didn't load, so ARES can't tell whether anything matches. Your filters are kept.";
+}
+
+// The sources this search looks at, with the server's own check of each.
+function searchSources(hunt) {
+  const all = (hunt.sources && hunt.sources.sources) || [];
+  const values = (list) => list.map(splitFilter).filter(([field, value]) => field === 'source' && value).map(([, value]) => value);
+  const named = hunt.source ? [hunt.source] : values(hunt.only);
+  const hidden = values(hunt.not);
+  return all.filter(({ source }) => !hidden.includes(source) && (!named.length || named.includes(source)));
+}
+
+function sourceRead({ state: read, source_read_at: at }) {
+  if (read === 'fresh') return `read ${formatTime(at)}`;
+  if (read === 'stale') return `last read ${formatTime(at)}, out of date`;
+  return read === 'unavailable' ? 'not collected by ARES' : 'no confirmed read';
+}
+
+function sourceSummary(hunt) {
+  const list = searchSources(hunt);
+  if (!list.length) return '';
+  if (list.length === 1) return `Source ${list[0].source}: ${sourceRead(list[0])}.`;
+  const count = (read) => list.filter((entry) => entry.state === read).length;
+  const minutes = Math.round(hunt.sources.stale_after_seconds / 60);
+  const parts = [[count('stale'), 'out of date'], [count('unknown'), 'with no confirmed read'], [count('unavailable'), 'not collected']].filter(([number]) => number);
+  return `Sources: ${count('fresh')} of ${list.length} read in the last ${minutes} minutes${parts.length ? `, ${parts.map(([number, text]) => `${number} ${text}`).join(', ')}` : ''}.`;
+}
+
+// Redrawn by the background check, so the read times stay current.
+function paintSources(hunt, box = document.getElementById('hunt-sources')) {
+  if (!box) return;
+  const list = searchSources(hunt);
+  const text = hunt.problem ? '' : sourceSummary(hunt);
+  box.hidden = !text;
+  if (!text) { box.replaceChildren(); return; }
+  if (list.length === 1) { box.replaceChildren(el('p', { text })); return; }
+  const shown = document.querySelector('#hunt-sources details');
+  const open = Boolean(shown && shown.open);
+  const focused = box.contains(document.activeElement);
+  const details = el('details', {}, el('summary', { id: 'hunt-sources-more', text }),
+    el('ul', {}, list.map((entry) => el('li', {}, el('strong', { text: entry.source }), ` ${sourceRead(entry)}`))));
+  details.open = open;
+  box.replaceChildren(details);
+  if (focused) details.querySelector('summary').focus({ preventScroll: true });
+}
+
+// What an empty result can and can't mean.
+function emptyMeans(hunt) {
+  const list = searchSources(hunt);
+  const unsure = "so this doesn't show that nothing happened.";
+  if (!list.length) return `ARES can't tell when its sources were last read, ${unsure}`;
+  if (list.length === 1) {
+    const [{ source, state: read, source_read_at: at }] = list;
+    if (read === 'unavailable') return `ARES doesn't collect ${source}, ${unsure}`;
+    if (read === 'unknown') return `ARES has no confirmed read of ${source}, ${unsure}`;
+    return `ARES last read ${source} at ${formatTime(at)}${read === 'stale' ? ', which is out of date' : ''}. Anything after that isn't here yet.`;
+  }
+  return list.every((entry) => entry.state === 'fresh') ? "Every source searched was read recently. Anything after its last read isn't here yet."
+    : `Some sources are out of date, not collected or have no confirmed read, ${unsure}`;
 }
 
 function searchEmpty(hunt) {
-  if (hunt.view === 'cases') return hunt.casesPartial ? 'No matching cases found so far.' : 'No matching cases.';
-  if (hunt.view === 'nocase' && !hunt.cases) return 'Refresh to try again.';
-  if (hunt.view === 'nocase' && hunt.found.length) return 'Every matching record here has a case.';
-  return "No stored record matches. ARES can only search records it has received, so this doesn't show that nothing happened.";
+  if (hunt.problem) {
+    return [el('p', { role: 'status', text: searchTrouble(hunt) }),
+      hunt.problem === 'filter' ? null : el('button', { id: 'hunt-again', class: 'button secondary', type: 'button', text: hunt.problem === 'expired' ? 'Start this search again' : 'Try again', onclick: () => { void (hunt.problem === 'expired' ? searchAgain() : rerender()); } })];
+  }
+  if (hunt.view === 'nocase' && !hunt.cases) return ['Refresh to try again.'];
+  if (hunt.view === 'nocase' && hunt.found.length) return [hunt.next ? `Each of the ${hunt.found.length} records loaded so far has a case.` : 'Every matching record has a case.'];
+  const what = hunt.view === 'cases' ? 'case' : 'record';
+  const where = hunt.source ? ` from ${hunt.source}` : '';
+  if (hasFilter(hunt)) return [`No stored ${what}${where} matches this search and its filters. Remove a filter to see more. ${emptyMeans(hunt)}`];
+  return [`No stored ${what} matches. ${emptyMeans(hunt)}`];
+}
+
+// Runs the search on screen from the start, so newer records can come in.
+async function searchAgain() {
+  state.huntPages = null;
+  savePlace({ pin: null, loaded: 0, listY: 0, y: 0 });
+  setNotice(null);
+  const before = state.hunt;
+  if (before) before.resuming = false;
+  const run = rerender();
+  const token = state.renderToken;
+  await run;
+  // A later click or Refresh speaks for itself.
+  if (token !== state.renderToken) return;
+  if (state.hunt && state.hunt === before) {
+    setNotice("The search didn't run again. You're still looking at the same list.", 'error');
+    return;
+  }
+  // On a small screen the page scrolls, not the list.
+  window.scrollTo(0, 0);
+  const about = document.getElementById('hunt-about');
+  if (about) about.focus({ preventScroll: true });
+}
+
+// Newer matches are offered. They never move the list being read.
+function paintNewer(hunt, box = document.getElementById('hunt-newer')) {
+  if (!box) return;
+  const { count, exact } = hunt.view === 'cases' ? hunt.newerCases : hunt.newer;
+  // This range ends when the search ran, so later events are not counted.
+  const ends = hunt.by === 'occurred' && hunt.last;
+  const text = hunt.problem ? '' : ends ? `This search stops at ${searchedAt(hunt)}.`
+    : count ? `${exact ? count : `At least ${count}`} new ${hunt.view === 'cases' ? 'matching case' : 'matching record'}${count === 1 ? '' : 's'} since ${searchedAt(hunt)}.` : '';
+  if (box.dataset.text === text) return;
+  const had = box.contains(document.activeElement);
+  box.dataset.text = text;
+  box.replaceChildren(...(text ? [el('span', { text }), el('button', { id: 'hunt-newer-show', class: 'link', type: 'button', text: ends ? 'Search again' : 'Show new', onclick: () => { void searchAgain(); } })] : []));
+  if (had && text) box.querySelector('button').focus({ preventScroll: true });
+}
+
+async function checkNewer() {
+  const { hunt } = state;
+  if (!hunt || hunt.problem || hunt.checking || scopeKey(parseHash()) !== scopeKey(hunt)) return;
+  hunt.checking = true;
+  const result = await searchPage(hunt, { pin: hunt.pin }, { quiet: true }).catch(() => null);
+  hunt.checking = false;
+  if (hunt !== state.hunt || !result || !result.ok) return;
+  Object.assign(hunt, { newer: result.data.totals.newer, newerCases: result.data.totals.newer_cases, sources: result.data.source_freshness || null });
+  paintNewer(hunt);
+  paintSources(hunt);
+  // What an empty result can mean changes when a source is read.
+  if (!hunt.found.length && !(hunt.view === 'cases' && hunt.foundCases.length)) document.getElementById('hunt-list').replaceChildren(emptyNote(hunt));
+}
+
+function searchFoot(hunt) {
+  if (hunt.problem || hunt.view === 'cases') return [];
+  if (hunt.stopped === 'expired') {
+    return [el('p', { role: 'status', text: "ARES can't load older records from this place any more. The records above and your filters are kept." }),
+      el('button', { id: 'hunt-again', class: 'button secondary', type: 'button', text: 'Start this search again', onclick: () => { void searchAgain(); } })];
+  }
+  const left = hunt.total.exact ? Math.min(SEARCH_LIMIT, hunt.total.count - hunt.found.length) : SEARCH_LIMIT;
+  if (hunt.next) {
+    return [hunt.stopped ? el('p', { role: 'status', text: "Older records didn't load. The records above are kept." }) : null,
+      el('button', { id: 'hunt-older', class: 'button secondary', type: 'button', 'aria-disabled': hunt.busy ? 'true' : undefined, text: hunt.busy ? 'Loading older records...' : hunt.stopped ? 'Try again' : `Load ${left} older`, onclick: () => { void loadOlder(); } })];
+  }
+  return hunt.found.length > SEARCH_LIMIT ? [el('p', { text: `That's every match ARES had received by ${searchedAt(hunt)}.` })] : [];
+}
+
+function paintFoot(hunt) {
+  const foot = document.getElementById('hunt-foot');
+  const parts = searchFoot(hunt).filter(Boolean);
+  foot.replaceChildren(...parts);
+  foot.hidden = !parts.length;
+}
+
+function rowsFor(hunt) {
+  return hunt.view === 'nocase' ? hunt.withoutCase : hunt.found;
+}
+
+function withoutCases(records, cases) {
+  return cases ? records.filter((record) => !casesForRecord(record, cases).own.length) : [];
+}
+
+function searchCounts(hunt) {
+  const total = (value) => `${value.count}${value.exact ? '' : '+'}`;
+  if (hunt.problem) return { records: '?', nocase: '?', cases: '?' };
+  return {
+    records: hunt.next ? total({ ...hunt.total, count: Math.max(hunt.total.count, hunt.found.length) }) : String(hunt.found.length),
+    nocase: hunt.cases ? `${hunt.withoutCase.length}${hunt.next ? '+' : ''}` : '?',
+    cases: total(hunt.caseTotal),
+  };
+}
+
+// The loaded pages are kept in the history entry, so Back and reload return to them.
+function keepPages(hunt) {
+  if (hunt.problem || scopeKey(parseHash()) !== scopeKey(hunt)) return;
+  state.huntPages = { key: scopeKey(hunt), pin: hunt.pin, found: hunt.found, next: hunt.next };
+  // A page that failed to load again is still wanted next time.
+  savePlace({ pin: hunt.pin, loaded: hunt.next ? Math.max(hunt.found.length, hunt.wanted) : hunt.found.length });
+}
+
+// Adds a page under the rows on screen, which stay where they are.
+async function loadOlder() {
+  const { hunt } = state;
+  if (!hunt || !hunt.next || hunt.busy) return;
+  const mine = () => document.activeElement && document.activeElement.id === 'hunt-older';
+  const had = mine();
+  hunt.busy = true;
+  paintFoot(hunt);
+  if (had) document.getElementById('hunt-older').focus({ preventScroll: true });
+  let result = await searchPage(hunt, { cursor: hunt.next }).catch(() => null);
+  let stopped = null;
+  const older = result && result.ok ? [...result.data.observations] : [];
+  // After a partly failed reload, carry on to where the list was before.
+  while (result && result.ok && result.data.next_cursor && hunt === state.hunt && hunt.found.length + older.length < hunt.wanted) {
+    const more = await searchPage(hunt, { cursor: result.data.next_cursor }).catch(() => null);
+    if (!more || !more.ok) { stopped = searchProblem(more); break; }
+    result = more;
+    older.push(...more.data.observations);
+  }
+  hunt.busy = false;
+  // A redraw during the load has its own button and its own pages.
+  if (hunt !== state.hunt) return;
+  const onButton = mine();
+  let first = null;
+  if (result && result.ok) {
+    Object.assign(hunt, { found: [...hunt.found, ...older], next: result.data.next_cursor, stopped, newer: result.data.totals.newer, newerCases: result.data.totals.newer_cases, sources: result.data.source_freshness || null });
+    noteSources(older);
+    hunt.withoutCase = withoutCases(hunt.found, hunt.cases);
+    const added = rowsFor(hunt).slice(hunt.rows.length).map((record) => recordRow(record, hunt.cases, record.ref === hunt.selected));
+    const list = document.getElementById('hunt-list');
+    if (!hunt.rows.length && added.length) { list.replaceChildren(); list.setAttribute('role', 'listbox'); list.setAttribute('aria-label', 'Records'); }
+    hunt.rows = rowsFor(hunt);
+    if (!hunt.rows.length) list.replaceChildren(emptyNote(hunt));
+    list.append(...added);
+    [first = null] = added;
+    const stops = [...list.querySelectorAll('.q-row[tabindex="0"]')];
+    if (first && !stops.length) first.tabIndex = 0;
+    if (stops.length > 1) for (const node of stops) node.tabIndex = node.classList.contains('selected') ? 0 : -1;
+    document.getElementById('hunt-about').textContent = searchAbout(hunt);
+    const counts = searchCounts(hunt);
+    for (const [id] of HUNT_VIEWS) document.querySelector(`#hunt-${id} .q-count`).textContent = counts[id];
+    markAway(hunt);
+    paintNewer(hunt);
+    paintSources(hunt);
+    keepPages(hunt);
+  } else hunt.stopped = result ? searchProblem(result) : 'failed';
+  paintFoot(hunt);
+  if (hunt.resuming && !hunt.stopped) {
+    // Everything that was on screen before is back, so return to the same spot.
+    hunt.resuming = false;
+    const here = place() || {};
+    document.getElementById('hunt-rows').scrollTop = here.listY || 0;
+    window.scrollTo(0, here.y || 0);
+    if (onButton && !restoreFocus(document.getElementById('view'), { key: here.focus, caret: null })) document.getElementById('hunt-about').focus({ preventScroll: true });
+    return;
+  }
+  // Carry on reading at the first new record.
+  if (onButton) (first || document.querySelector('#hunt-foot button') || document.getElementById('hunt-about')).focus({ preventScroll: true });
+}
+
+function noteSources(records) {
+  for (const { org_id: org, source } of records.map((record) => record.subject || record.scope)) state.huntSources.add(`${org} / ${source}`);
+}
+
+function emptyNote(hunt) {
+  return el('div', { class: 'empty' }, searchEmpty(hunt));
 }
 
 function renderSearch(hunt, typed) {
-  const counts = { records: hunt.found.length, nocase: hunt.cases ? hunt.withoutCase.length : '?', cases: hunt.foundCases.length };
-  const capped = { records: counts.records >= SEARCH_LIMIT, nocase: counts.records >= SEARCH_LIMIT, cases: hunt.casesPartial };
+  const counts = searchCounts(hunt);
   const inCases = hunt.view === 'cases';
   const tabs = el('nav', { class: 'q-tabs', 'aria-label': 'Search results' }, HUNT_VIEWS.map(([id, label]) => el('a', {
     id: `hunt-${id}`, class: `q-tab${hunt.view === id ? ' active' : ''}`, href: searchHash({ ...hunt, view: id }),
@@ -3818,11 +4419,12 @@ function renderSearch(hunt, typed) {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
       event.preventDefault();
       if (parseHash().view === id && state.hunt.view === id) return;
-      savePlace({ listY: 0 }, searchHash({ q: parseHash().q, view: id, record: state.hunt.selected }));
+      savePlace({ listY: 0 }, searchHash({ ...parseHash(), view: id, record: state.hunt.selected }));
       void rerender();
     },
-  }, label, el('span', { class: 'q-count', text: `${counts[id]}${capped[id] ? '+' : ''}` }))));
+  }, label, el('span', { class: 'q-count', text: counts[id] }))));
   const list = inCases ? hunt.foundCases.map(caseResult) : hunt.rows.map((record) => recordRow(record, hunt.cases, record.ref === hunt.selected));
+  if (!inCases && list.length && !list.some((node) => node.tabIndex === 0)) list[0].tabIndex = 0;
   return el('div', { id: 'hunt', class: `queue${inCases ? ' list-only' : ''}` },
     el('section', { class: 'q-list h-list', 'aria-labelledby': 'hunt-title' },
       el('div', { class: 'q-tools' },
@@ -3831,15 +4433,25 @@ function renderSearch(hunt, typed) {
           class: 'h-form', role: 'search',
           onsubmit: (event) => { event.preventDefault(); startSearch(event.currentTarget.elements.q.value.trim()); },
         },
-        el('input', { id: 'search-q', type: 'search', name: 'q', placeholder: 'Invoice, record, organization', value: typed, 'aria-label': 'Search evidence and cases' }),
+        el('input', { id: 'search-q', type: 'search', name: 'q', maxlength: '256', placeholder: 'Invoice, record, organization', value: typed, 'aria-label': 'Search evidence and cases' }),
         el('button', { class: 'button', type: 'submit', text: 'Search' })),
         tabs),
-      hunt.cases || hunt.view !== 'records' ? null : el('p', { class: 'q-warn', role: 'status', text: "The case list couldn't be loaded. These records may have cases." }),
-      el('p', { id: 'hunt-about', class: 'q-about', text: searchAbout(hunt) }),
+      hunt.cases || hunt.problem || hunt.view !== 'records' ? null : el('p', { class: 'q-warn', role: 'status', text: "The case list couldn't be loaded. These records may have cases." }),
+      el('button', {
+        id: 'hunt-more', class: 'h-more', type: 'button', 'aria-expanded': String(state.huntMore), 'aria-controls': 'hunt-filters', text: `Filters${filterCount(hunt) ? ` (${filterCount(hunt)})` : ''}`,
+        onclick: (event) => {
+          state.huntMore = !state.huntMore;
+          event.currentTarget.setAttribute('aria-expanded', String(state.huntMore));
+          document.getElementById('hunt-filters').classList.toggle('open', state.huntMore);
+        },
+      }),
+      el('div', { id: 'hunt-filters', class: `h-filters${state.huntMore ? ' open' : ''}` }, huntControls(hunt), filterChips(hunt)),
+      inCases ? null : timeBars(hunt),
+      el('p', { id: 'hunt-about', class: 'q-about', tabindex: '-1', text: searchAbout(hunt) }),
       el('p', { id: 'hunt-away', class: 'q-warn', hidden: 'hidden', text: "The record you're reading isn't in this list. It stays open until you pick another." }),
       el('div', { class: 'q-head', 'aria-hidden': 'true' }, (inCases ? ['Opened (UTC)', 'Case', 'Owner', 'Status'] : ['Happened (UTC)', 'Record', 'What', 'Case']).map((text) => el('span', { text }))),
       el('div', {
-        id: 'hunt-rows', class: 'q-rows', role: list.length && !inCases ? 'listbox' : undefined, 'aria-label': inCases ? undefined : 'Records',
+        id: 'hunt-rows', class: 'q-rows',
         onkeydown: (event) => {
           if (!inCases) listKeys(event, (node) => { void selectRecord(node.dataset.ref, { focus: 'row' }); }, (node) => { if (onePane()) openRecord(node.dataset.ref); else void selectRecord(node.dataset.ref, { focus: 'preview' }); });
         },
@@ -3847,7 +4459,11 @@ function renderSearch(hunt, typed) {
           const node = event.target.closest('.q-row');
           if (node && node.dataset.ref) openRecord(node.dataset.ref);
         },
-      }, list.length ? list : el('p', { class: 'empty', text: searchEmpty(hunt) })),
+      },
+      el('div', { id: 'hunt-list', role: list.length && !inCases ? 'listbox' : undefined, 'aria-label': list.length && !inCases ? 'Records' : undefined }, list.length ? list : emptyNote(hunt)),
+      el('div', { id: 'hunt-foot', class: 'h-foot', hidden: searchFoot(hunt).length ? undefined : 'hidden' }, searchFoot(hunt))),
+      el('div', { id: 'hunt-sources', class: 'h-sources', hidden: 'hidden' }),
+      el('p', { id: 'hunt-newer', class: 'h-newer', role: 'status' }),
     ),
     el('section', {
       id: 'hunt-preview', class: 'q-preview', 'aria-label': 'Record preview',
@@ -3863,26 +4479,57 @@ function renderSearch(hunt, typed) {
 async function renderSearchView(token) {
   const route = parseHash();
   const read = (path) => api(path).catch(() => ({ ok: false }));
-  const [result, open, closed] = await Promise.all([
-    api(`/api/v1/search?q=${encodeURIComponent(route.q)}`), read('/api/v1/queue?view=open'), read('/api/v1/queue?view=resolved')]);
+  const key = scopeKey(route);
+  const here = place() || {};
+  // The menu opens a new entry. It picks up the last list, unless this is a new search.
+  const last = !here.pin && !here.step && here.pin !== null && state.huntPages && state.huntPages.key === key ? state.huntPages : null;
+  const pin = here.pin || (last && last.pin) || null;
+  const wanted = last ? last.found.length : here.loaded || 0;
+  const [first, open, closed, views] = await Promise.all([
+    searchPage(route, { pin }).catch(() => null), read('/api/v1/queue?view=open'), read('/api/v1/queue?view=resolved'), read('/api/v1/views')]);
   if (token !== state.renderToken) return null;
-  if (!result.ok) throw new Error(errorMessage(result, 'Search could not be completed.'));
-  const found = Array.isArray(result.data.observations) ? result.data.observations : [];
+  const problem = first && first.ok ? null : searchProblem(first);
+  // A list already on screen stays there when a read fails.
+  if (problem === 'failed' && state.hunt && !state.hunt.problem) throw new Error('Search could not be completed.');
+  const data = problem ? { observations: [], cases: [], next_cursor: null, buckets: null } : first.data;
+  const none = { count: 0, exact: true };
+  const totals = data.totals || { observations: none, cases: none, newer: none, newer_cases: none };
+  let { observations: found, next_cursor: next } = data;
+  let stopped = null;
+  // The same pin gives the same pages, so pages already read are used again.
+  const reuse = () => {
+    const kept = state.huntPages;
+    if (!problem && kept && kept.key === key && kept.pin === data.pinned_at && kept.found.length > found.length) { ({ found, next } = kept); stopped = null; }
+  };
+  reuse();
+  while (next && found.length < wanted) {
+    const page = await searchPage(route, { cursor: next }).catch(() => null);
+    if (token !== state.renderToken) return null;
+    if (!page || !page.ok) { stopped = searchProblem(page); break; }
+    found = [...found, ...page.data.observations];
+    next = page.data.next_cursor;
+  }
   const cases = open.ok && closed.ok ? [...open.data.items, ...closed.data.items] : null;
-  const withoutCase = cases ? found.filter((record) => !casesForRecord(record, cases).own.length) : [];
-  // The server matches cases on invoice or case ID. A case opened from a record
-  // that was found belongs here too, for example when searching a ticket number.
-  const matched = Array.isArray(result.data.cases) ? result.data.cases : [];
-  const listed = new Set(matched.map((item) => item.case_id));
-  const refs = new Set(found.map((record) => record.ref));
-  const foundCases = route.q ? [...matched, ...(cases || []).filter((item) => !listed.has(item.case_id) && (item.evidence_refs || []).some((ref) => refs.has(ref)))] : matched;
-  const rows = route.view === 'nocase' ? withoutCase : found;
+  noteSources([...found, ...(cases || [])]);
+  if (route.org && route.source) state.huntSources.add(`${route.org} / ${route.source}`);
+  const saved = views.ok && Array.isArray(views.data.views) ? views.data.views.filter((view) => view.filters && view.filters.kind === 'hunt') : null;
   // The selection is read again here because it can change while loading.
   const picked = parseHash().record;
-  const selected = route.view === 'cases' ? picked : picked || (rows.length && !onePane() ? rows[0].ref : null);
+  const top = (route.view === 'nocase' ? withoutCases(found, cases) : found)[0];
+  const selected = route.view === 'cases' ? picked : picked || (top && !onePane() ? top.ref : null);
   const detail = selected && route.view !== 'cases' ? await readRecord(selected, found.find((record) => record.ref === selected)) : null;
   if (token !== state.renderToken) return null;
-  const hunt = { q: route.q, view: route.view, rows, found, foundCases, casesCapped: matched.length >= SEARCH_LIMIT, casesPartial: matched.length >= SEARCH_LIMIT || Boolean(route.q && (!cases || found.length >= SEARCH_LIMIT)), cases, withoutCase, selected, load: 0, details: new Map() };
+  // Older records may have been added while this was loading.
+  reuse();
+  const { from, to } = data.window || {};
+  const hunt = {
+    ...scopeOf(route), view: route.view, problem, wanted, resuming: Boolean(stopped === 'failed' && found.length < wanted), badField: problem === 'filter' ? first.data.field : null, stopped, busy: false,
+    pin: data.pinned_at, next, found, cases, withoutCase: withoutCases(found, cases), foundCases: data.cases,
+    total: totals.observations, caseTotal: totals.cases, newer: totals.newer, newerCases: totals.newer_cases, sources: data.source_freshness || null,
+    buckets: data.buckets, window: { from: from ? Date.parse(from) : -Infinity, to: to ? Date.parse(to) : Infinity },
+    saved, selected, load: 0, details: new Map(),
+  };
+  hunt.rows = rowsFor(hunt);
   if (detail && detail.entity) hunt.details.set(selected, detail);
   // Text typed after the search began is not thrown away by the redraw.
   const box = document.getElementById('search-q');
@@ -3892,11 +4539,16 @@ async function renderSearchView(token) {
   const reading = pane && state.hunt && state.hunt.selected === selected
     ? { top: pane.scrollTop, stored: pane.querySelector('details') && pane.querySelector('details').open ? pane.querySelector('pre').scrollTop : null } : null;
   const node = renderSearch(hunt, typed);
-  return { node, after: () => {
+  // These lines take up room, so they must be in place before the scroll is put back.
+  paintNewer(hunt, node.querySelector('#hunt-newer'));
+  paintSources(hunt, node.querySelector('#hunt-sources'));
+  if (route.view !== 'cases') markAway(hunt, node.querySelector('#hunt-away'));
+  return { node, failed: problem === 'failed', after: () => {
     const old = state.hunt;
     // A row picked during the load wins over the one this load began with.
     const now = parseHash().record;
     state.hunt = hunt;
+    keepPages(hunt);
     const here = place();
     if (onePane() && selected && route.view !== 'cases' && here && (here.previewing || (!old && here.previewing === undefined && picked))) {
       node.classList.add('previewing');
@@ -4800,6 +5452,7 @@ function restoreFocus(view, { key, caret }) {
   const node = key ? view.querySelector(key) : null;
   if (!node) return false;
   node.focus({ preventScroll: true });
+  if (document.activeElement !== node) return false;
   if (caret) try { node.setSelectionRange(...caret); } catch { /* Not a text control. */ }
   return true;
 }
@@ -4808,12 +5461,12 @@ function restoreFocus(view, { key, caret }) {
 function showSwitching(route) {
   const view = document.getElementById('view');
   const shown = state.queue || state.hunt;
-  const moving = Boolean(route && shown && (route.view !== shown.view || (state.hunt && route.q !== shown.q)));
+  const moving = Boolean(route && shown && (route.view !== shown.view || (state.hunt && scopeKey(route) !== scopeKey(shown))));
   const tab = moving ? document.getElementById(`${state.hunt ? 'hunt' : 'filter'}-${route.view}`) : null;
   view.classList.toggle('switching', moving);
   for (const node of view.querySelectorAll('.q-tab.pending')) node.classList.remove('pending');
   if (tab) tab.classList.add('pending');
-  if (moving) document.getElementById('loaded').textContent = state.hunt && route.q !== shown.q ? 'Searching...' : `Loading ${tab ? tab.firstChild.textContent : 'list'}...`;
+  if (moving) document.getElementById('loaded').textContent = state.hunt && scopeKey(route) !== scopeKey(shown) ? 'Searching...' : `Loading ${tab ? tab.firstChild.textContent : 'list'}...`;
 }
 
 // Redrawing the page you are on keeps its content on screen until the new
@@ -4845,7 +5498,10 @@ async function rerender() {
     view.replaceChildren(el('p', { class: 'empty', text: 'Loading...' }));
     document.getElementById('loaded').textContent = 'Loading';
   }
-  const newSearch = same && state.hunt && state.hunt.q !== route.q;
+  const newSearch = same && state.hunt && scopeKey(state.hunt) !== scopeKey(route);
+  if (newSearch && ['last', 'from', 'to'].some((key) => state.hunt[key] !== route[key])) state.huntTimes = null;
+  // A search run again starts at the top.
+  const again = (place() || {}).pin === null;
   showSwitching(same ? route : null);
   try {
     let node = null;
@@ -4862,16 +5518,18 @@ async function rerender() {
     if (!node || token !== state.renderToken) return;
     const here = place() || {};
     const list = view.querySelector('.q-rows');
+    // Read now, because a record can be picked while this loads.
+    const recovering = Boolean(same && !newSearch && state.hunt && (state.hunt.problem || state.hunt.resuming));
     const typing = same ? typingPlace(view) : { key: here.focus || null, caret: here.caret || null };
-    const y = same && !newSearch ? window.scrollY : here.y || 0;
-    const listY = same && !newSearch && list && here.listY !== 0 ? list.scrollTop : here.listY || 0;
+    const y = again ? 0 : same && !newSearch && !recovering ? window.scrollY : here.y || 0;
+    const listY = again ? 0 : same && !newSearch && !recovering && list && here.listY !== 0 ? list.scrollTop : here.listY || 0;
     view.replaceChildren(node.node || node);
     showSwitching(null);
     if (newSearch) setNotice(null);
     showedNews(route, opened);
     if (view.querySelector('.q-rows')) view.querySelector('.q-rows').scrollTop = listY;
     if (node.after) node.after();
-    const focused = restoreFocus(view, typing);
+    const focused = restoreFocus(view, typing) || Boolean((newSearch || recovering) && (restoreFocus(view, { key: here.focus, caret: null }) || restoreFocus(view, { key: '#hunt-about', caret: null })));
     // The preview loads after the list, so its link may not be back yet.
     const onRow = !same && !focused && typing.key && route.name === 'queue' && focusSelectedRow();
     if (!same && !focused && !onRow && state.arrived) {
@@ -4880,7 +5538,7 @@ async function rerender() {
     }
     state.arrived = true;
     window.scrollTo(0, y);
-    markLoaded(false);
+    markLoaded(Boolean(node.failed));
   } catch (error) {
     if (token !== state.renderToken) return;
     markLoaded(true);
@@ -4890,8 +5548,12 @@ async function rerender() {
       if (state.queue) savePlace({}, queueHash(state.queue.view, state.queue.selected));
       if (state.hunt) {
         // A failed search keeps its address, so Refresh tries it again.
-        if (newSearch) setNotice(`That search didn't load. You're still looking at ${state.hunt.q ? `results for "${state.hunt.q}"` : 'the newest records'}. Refresh to try again.`, 'error');
-        else savePlace({}, searchHash(state.hunt));
+        if (newSearch) setNotice(`That search didn't load. You're still looking at ${state.hunt.q === route.q ? 'the list from before that change' : state.hunt.q ? `results for "${state.hunt.q}"` : 'the newest records'}. Refresh to try again.`, 'error');
+        else {
+          const rows = view.querySelector('.q-rows');
+          savePlace(state.hunt.resuming ? {} : { y: window.scrollY, listY: rows ? rows.scrollTop : 0 }, searchHash(state.hunt));
+          keepPages(state.hunt);
+        }
       }
       return;
     }

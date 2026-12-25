@@ -515,6 +515,9 @@ h1:focus, h2:focus { outline: none; }
 .p-list { margin: 0; padding: 0; list-style: none; }
 .p-list li { padding: 6px 0; border-bottom: 1px solid var(--rule); font-size: 13px; line-height: 18px; }
 .joined dd .row-sub { margin-top: 1px; }
+.reply + .reply, .reply + .row-sub { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--rule); }
+.reply .pill { margin-right: 4px; }
+.reply blockquote { margin: 4px 0 0; padding-left: 10px; border-left: 2px solid var(--edge); white-space: pre-line; }
 .section-body > .joined { margin: 0; padding: 12px 16px; }
 
 /* The same current-state block sits on the preview and the case. */

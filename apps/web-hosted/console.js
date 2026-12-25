@@ -910,7 +910,13 @@ function joinedFacts(item, obligation, all, labels = {}) {
       const { recheck, checks, confirmed, aboutPeer, gone } = holdChecks(obligation, action);
       facts.push(...line('Independent check', confirmed && !checkedInstead(action, invoice) ? `Found the hold in place ${formatTime(recheck.last_confirmed_at)}` : 'None has found the hold in place.'));
       const { conflict } = recheck;
-      facts.push(...line('Latest check', !checks.length ? 'None recorded'
+      // The latest check may be a scheduled batch check that the timeline shows.
+      const batchRun = isBatch(action) && (scheduledRuns(obligation) || []).find((run) => run.action_id === action.action_id
+        && run.outcome && run.outcome === recheck.last_result && run.checked_at && run.checked_at === recheck.last_checked_at);
+      if (batchRun) {
+        const change = batchRun.outcome === 'conflict' ? namedChange(conflict, aboutPeer) : null;
+        facts.push(...line('Latest check', `Scheduled batch check result: ${plainText(batchRun.outcome)}, ${formatTime(batchRun.checked_at)}`, quiet(batchScope(false)), quiet(change)));
+      } else facts.push(...line('Latest check', !checks.length ? 'None recorded'
         : checkedInstead(action, invoice) && !conflict ? `It read ${checkedInstead(action, invoice)}, not this invoice, ${formatTime(recheck.last_checked_at)}`
         : recheck.last_result === 'held' ? `Hold in place, ${formatTime(recheck.last_checked_at)}`
           : conflict ? `${aboutPeer ? 'Hold in place, but the peer invoice changed' : gone ? 'Hold not in place' : 'The invoice changed, so the hold is no longer confirmed'}, ${formatTime(conflict.observed_at)}`
@@ -1256,6 +1262,7 @@ function obligationDetail(obligation, all) {
     ? `independent check ${independent.confirmed ? 'confirmed' : plainText(independent.outcome)}${independent.reader_user_id ? ` by ${independent.reader_user_id}` : ' (checker not recorded)'}`
     : 'no independent check recorded';
   const latestRun = runs.length ? runs[runs.length - 1] : null;
+  const latestFound = latestRun && runFound(latestRun, isBatch((obligation.actions || []).find((action) => action.action_id === latestRun.action_id)));
   const currentInvoice = (independent && independent.invoice)
     || (conflict && conflict.current_readback) || null;
   const detail = el('dl', { class: 'kv' },
@@ -1270,7 +1277,7 @@ function obligationDetail(obligation, all) {
     currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - outstanding ${money(currentInvoice.outstanding_amount)}` }) : null,
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
     el('dt', { text: 'Recheck' }), el('dd', { text: `${plainText(recorded.last_result) || 'not run'}${conflict ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
-    el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded - latest (${plainText(latestRun.trigger)}) at ${formatTime(latestRun.recorded_at)}` : 'None recorded yet' }),
+    el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}.` : 'None recorded yet' }),
     el('dt', { text: 'Customer replies' }), el('dd', { text: `${capitalize(replySummary(obligation))}. What the records show, above, lists each one.` }),
   );
   const lapseBox = lapse
@@ -3631,6 +3638,82 @@ function followsRelease(conflict, release, invoice) {
     && Date.parse(conflict.observed_at) >= Date.parse(target.completed_at);
 }
 
+// Every scheduled check the server saved for this case, or null if it sent none.
+function scheduledRuns(obligation) {
+  const runs = obligation && obligation.recheck && obligation.recheck.runs;
+  return Array.isArray(runs) ? runs : null;
+}
+
+const RUN_WHY = {
+  grant_expired: 'It ran because the standing grant had expired.',
+  due_and_grant_expired: 'It was due, and the standing grant had expired.',
+};
+const RUN_FOUND = {
+  held: 'hold in place', conflict: 'a change', not_held: 'hold not found', unknown: "couldn't tell",
+};
+
+// A batch hold's saved check has one result for the action. The request lists
+// invoices, but some may never have been held, so the list says nothing about
+// which ones were held or checked.
+function isBatch(action) {
+  return Boolean(action && action.request && action.request.capability === 'bill.batch_hold');
+}
+
+const batchScope = (many) => `${many ? 'Recorded results' : 'Recorded result'} for the batch hold. No result is listed for each invoice, so this doesn't show which requested invoices were held or checked.`;
+
+// Only a saved change names an invoice.
+function namedChange(conflict, peer) {
+  const name = conflict && conflict.current_readback && conflict.current_readback.name;
+  if (name && peer) return `The saved change names only the peer invoice, ${name}.`;
+  return name ? `The saved change names only ${name}. It doesn't say what was found on the rest of the batch.` : null;
+}
+
+function runFound(run, batch) {
+  if (batch) return run.outcome ? `batch result: ${plainText(run.outcome)}` : '';
+  return RUN_FOUND[run.outcome] || plainText(run.outcome);
+}
+
+// One scheduled check, as history. It says what the check found at that time and
+// never what is true now. Good checks in a row can be shown as one entry.
+function runEvent(run, context) {
+  const { batch, change, after, extra, many } = context;
+  const quiet = (text) => el('p', { class: 'row-sub', text });
+  const [title, tone, text] = batch && run.outcome ? [`Scheduled batch check result: ${plainText(run.outcome)}`, run.outcome === 'held' ? '' : 'warn', null] : {
+    held: ['Scheduled check found the hold in place', '', null],
+    conflict: ['Scheduled check found a change', 'warn', "What changed isn't recorded. Don't assume the hold was still in place."],
+    not_held: ['Scheduled check did not find the hold', 'warn', null],
+    unknown: ["Scheduled check couldn't confirm the hold", 'warn', "This doesn't show whether the hold was in place."],
+  }[run.outcome] || (run.outcome ? [`Scheduled check result: ${plainText(run.outcome)}`, 'warn', null]
+    : ['Scheduled check: result not recorded', 'warn', "Don't read this as a good check or a lapse."]);
+  return { id: `event-run-${run.run_id}`, at: run.checked_at, near: run.recorded_at, voice: 'check', tone, title, run,
+    batch, again: () => runEvent(run, { ...context, many: true }), fold: run.outcome === 'held' && run.checked_at ? run.action_id : null, body: [
+      text ? el('p', { text }) : null,
+      batch && run.outcome ? el('p', { text: batchScope(many) }) : null,
+      batch && change ? el('p', { text: change }) : null,
+      batch && run.outcome === 'conflict' && !change ? el('p', { text: "What changed isn't recorded. Don't assume any hold was still in place." }) : null,
+      run.outcome === 'held' ? after(run.checked_at, many) : null,
+      run.checked_at && run.outcome ? null : quiet(`ARES saved this entry ${formatTime(run.recorded_at) || 'at a time not recorded'}.`),
+      RUN_WHY[run.trigger] && !many ? quiet(RUN_WHY[run.trigger]) : null,
+      extra ? extra(many) : null] };
+}
+
+// Good checks of one hold with nothing else between them. Every time stays
+// listed, so a gap between checks can still be seen.
+function foldedRuns(events) {
+  const first = events[0];
+  // Built again, because the single entry keeps its own parts.
+  const last = events.at(-1).again();
+  const key = `checks-${first.run.run_id}`;
+  return { ...last, id: `event-${key}`, at: first.at, when: `${formatTime(first.at)} to ${formatTime(last.at)}`,
+    title: first.batch ? `${events.length} scheduled batch checks in a row, each with the result: ${plainText(first.run.outcome)}`
+      : last.title.replace('Scheduled check', `${events.length} scheduled checks in a row`), body: [
+      last.body,
+      el('details', { class: 'original', ontoggle: (event) => { state.openSources[event.currentTarget.open ? 'add' : 'delete'](key); }, open: state.openSources.has(key) ? 'open' : undefined },
+        el('summary', { id: `source-${key}`, text: 'Show each check' }),
+        el('ol', { class: 'run-list' }, events.map(({ run, batch }) => el('li', { text: `${formatTime(run.checked_at)}: ${runFound(run, batch)}${RUN_WHY[run.trigger] ? `. ${RUN_WHY[run.trigger]}` : ''}` })))),
+    ] };
+}
+
 // Requests, decisions, results and checks for each hold or release. A request
 // never reads as a result, and a result never reads as an independent check.
 function actionEvents({ obligation }, person) {
@@ -3640,7 +3723,7 @@ function actionEvents({ obligation }, person) {
   const quiet = (text) => el('p', { class: 'row-sub', text });
   const actions = (obligation.actions || []).filter((action) => action.request);
   const conflicts = (obligation.owner_notifications || []).filter((note) => note.kind === 'protection_lapsed' && note.payload && note.payload.conflict)
-    .map((note) => ({ actionId: note.action_id, conflict: note.payload.conflict }));
+    .map((note) => ({ actionId: note.action_id, noticeId: note.notification_id, conflict: note.payload.conflict }));
   for (const action of actions) {
     const { conflict } = action.recheck || {};
     if (conflict && !conflicts.some((entry) => entry.actionId === action.action_id && entry.conflict.appeared_at === conflict.appeared_at)) {
@@ -3684,18 +3767,53 @@ function actionEvents({ obligation }, person) {
       events.push({ id: `event-done-${id}`, at: (action.refused && action.refused.at) || action.updated_at, voice: 'ares', title: `${name} not carried out`, body: [
         quiet(why ? `Reason: ${plainText(why)}.` : 'The reason isn\'t recorded.')] });
     }
-    if (!held) continue;
     const { recheck, checks, confirmed } = holdChecks(obligation, action);
     const elsewhere = checkedInstead(action, invoice);
-    if (confirmed) {
+    const batch = isBatch(action);
+    const mineOnly = conflicts.filter((entry) => entry.actionId === id);
+    // A good check says what was true then. If the hold was lost or released
+    // after it, the entry says so too. For a batch it names the invoice the saved
+    // conflict names, which may not be this case's.
+    const afterCheck = (at, many) => {
+      const lost = mineOnly.find((entry) => !conflictIsAboutPeer(obligation, entry.conflict, id)
+        && (batch || (entry.conflict.current_readback || {}).name === invoice) && !followsRelease(entry.conflict, release, invoice)
+        && Date.parse(entry.conflict.observed_at) > Date.parse(at));
+      const freed = release && release.targets.find((entry) => entry.invoice_name === invoice);
+      return el('p', { class: lost ? 'fact-note' : 'row-sub', text: lost
+        ? `${batch ? 'That was the result then' : 'That was true then'}. The hold ${batch ? `on ${(lost.conflict.current_readback || {}).name || invoice} ` : ''}${holdGone(lost.conflict, (lost.conflict.current_readback || {}).name || invoice) ? 'was gone' : 'could no longer be confirmed'} by ${formatTime(lost.conflict.observed_at)}.`
+        : freed && Date.parse(freed.completed_at) > Date.parse(at) ? `That was ${batch ? 'the result' : 'true'} then. The hold ${batch ? `on ${invoice} ` : ''}was released later.`
+          : `This is what the ${many ? 'checks' : 'check'} found then. Current state, above, says what is known now.` });
+    };
+    const runs = (scheduledRuns(obligation) || []).filter((run) => run.action_id === id);
+    // A check that found a change already has its own entry below, so the saved
+    // run is noted there instead of being counted twice.
+    const foundBy = (conflict, noticeId) => runs.find((run) => (noticeId && run.notification_id === noticeId)
+      || (run.outcome === 'conflict' && run.checked_at === conflict.observed_at));
+    const changeOf = (run) => {
+      const { conflict } = mineOnly.find((entry) => foundBy(entry.conflict, entry.noticeId) === run) || {};
+      return namedChange(conflict, conflict && conflictIsAboutPeer(obligation, conflict, id));
+    };
+    const merged = held ? mineOnly.map((entry) => foundBy(entry.conflict, entry.noticeId)) : [];
+    const latestGood = confirmed ? runs.find((run) => run.outcome === 'held' && run.checked_at === recheck.last_confirmed_at) : null;
+    const others = checks.length - runs.length - (confirmed && !latestGood ? 1 : 0);
+    // A batch check doesn't say which account read it, and isn't counted as
+    // connector work, so neither is claimed.
+    const goodCheck = (many) => (batch && latestGood ? [quiet("Other checks of this hold may have finished. Any without a saved result isn't listed here.")] : [
+      quiet(`A different ERP account did ${many ? 'the latest one' : 'this check'}.`),
+      others > 0 ? quiet(`${others === 1 ? '1 other check' : `${others} other checks`} of this hold also finished. What ${others === 1 ? 'it' : 'they'} found isn't listed here.`) : null]);
+    for (const run of runs.filter((entry) => !merged.includes(entry))) {
+      events.push(runEvent(run, { batch, change: changeOf(run), after: afterCheck, extra: run === latestGood ? goodCheck : null }));
+    }
+    if (!held) continue;
+    if (confirmed && !latestGood) {
       events.push({ id: `event-checked-${id}`, at: recheck.last_confirmed_at, voice: 'check', title: `Independent check found the hold ${elsewhere ? `on ${elsewhere} ` : ''}in place`, body: [
         elsewhere ? el('p', { class: 'fact-note', text: 'This check was about that invoice, not the one in this case.' }) : null,
-        quiet(`A different ERP account did this check.${checks.length > 1 ? ` ${checks.length} checks have finished. Only the latest good one is dated here.` : ''}`)] });
+        afterCheck(recheck.last_confirmed_at), goodCheck()] });
     }
-    if (checks.length && !(Date.parse((recheck.conflict || {}).observed_at) >= Date.parse(recheck.last_checked_at)) && ['unknown', 'not_held'].includes(recheck.last_result)) {
+    if (checks.length && !runs.some((run) => run.checked_at === recheck.last_checked_at && run.outcome === recheck.last_result) && !(Date.parse((recheck.conflict || {}).observed_at) >= Date.parse(recheck.last_checked_at)) && ['unknown', 'not_held'].includes(recheck.last_result)) {
       events.push({ id: `event-unsure-${id}`, at: recheck.last_checked_at, voice: 'check', tone: 'warn', title: recheck.last_result === 'not_held' ? 'Check did not find the hold' : "Check couldn't confirm the hold", body: [] });
     }
-    for (const { conflict } of conflicts.filter((entry) => entry.actionId === id)) {
+    for (const { conflict, noticeId } of mineOnly) {
       const read = conflict.current_readback || {};
       const peer = conflictIsAboutPeer(obligation, conflict, id);
       const mine = !read.name || read.name === invoice;
@@ -3707,12 +3825,15 @@ function actionEvents({ obligation }, person) {
           el('p', { text: `${read.modified_by ? `Changed by ${read.modified_by}` : 'Who changed it isn\'t recorded'}. The reason isn't recorded.` }),
           readChanges(conflict.previous_readback, read).map(quiet)] });
       const late = spanText(conflict.appeared_at, conflict.observed_at);
+      const run = foundBy(conflict, noticeId);
       events.push({ id: `event-found-${id}-${conflict.appeared_at}`, at: conflict.observed_at, voice: 'check', tone: expected ? '' : peer ? 'warn' : 'danger',
         title: expected ? 'Check found no hold after the release' : peer ? 'Check found the peer invoice had changed' : 'Protection lapsed', body: [
           el('p', { text: peer ? 'The hold on this invoice was still in place.'
             : !mine ? `A check found the batch hold no longer covers ${read.name}.`
               : gone ? 'A check found the hold gone.' : "A check found the invoice no longer matches what was held, so the hold can't be relied on." }),
-          late ? quiet(`Found ${late} after the change.`) : null] });
+          late ? quiet(`Found ${late} after the change.`) : null,
+          run && batch && !peer && read.name ? quiet(namedChange(conflict)) : null,
+          run ? quiet(`This was a scheduled check.${RUN_WHY[run.trigger] ? ` ${RUN_WHY[run.trigger]}` : ''}${run.outcome ? '' : " The check's own result: not recorded."}`) : null] });
     }
   }
   for (const [index, reply] of (repliesOf(obligation) || []).entries()) {
@@ -3886,6 +4007,10 @@ function missingBlock(input, records, failed) {
       const last = action.recheck.last_checked_at;
       missing.push(Date.parse(last) > Date.parse(protection.at) ? `A later check, ${formatTime(last)}, didn't settle whether the hold is back.` : `ARES has no newer read of this invoice than ${formatTime(protection.at)}.`);
     }
+    const runs = scheduledRuns(obligation);
+    const blank = (runs || []).filter((run) => !run.outcome || !run.checked_at).length;
+    if (!runs) missing.push("Scheduled checks couldn't be read.");
+    if (blank) missing.push(`${blank === 1 ? '1 scheduled check is' : `${blank} scheduled checks are`} missing a time or a result.`);
     if (!repliesOf(obligation)) missing.push("Customer replies couldn't be read.");
     const payment = obligation.payment || {};
     if (payment.state === 'unlinked') missing.push('No payment is linked to this case.');
@@ -3963,7 +4088,7 @@ function timelineSection(input, control) {
         el('pre', { class: 'record', tabindex: '0', text: JSON.stringify(record, null, 2) }))] };
   };
   const draw = (event) => {
-    const time = event.at ? formatTime(event.at) : event.when || 'Time not recorded';
+    const time = event.when || formatTime(event.at) || 'Time not recorded';
     return el('li', { id: event.id, class: `event ${event.tone || ''}`, tabindex: '-1' },
       el('p', { class: 'event-when', text: time }),
       el('div', { class: 'event-main' },
@@ -3973,18 +4098,39 @@ function timelineSection(input, control) {
   const events = [...refs.map(recordEvent), ...changeEvents(input), ...actionEvents(input, person),
     ...findingEvents(input, person), ...zoltraEvents(input), ...inquiryEvents(input, person)];
   for (const event of events) event.node = draw(event);
+  // Three or more good checks with nothing between them share one entry.
+  const folds = new Map();
+  const fold = (sorted) => {
+    const rows = [];
+    for (const { event } of sorted) {
+      const row = rows.at(-1);
+      if (event.fold && row && row[0].fold === event.fold) row.push(event);
+      else rows.push([event]);
+    }
+    return rows.flatMap((row) => {
+      if (row.length < 3) return row.map((event) => event.node);
+      const key = `${row[0].id} ${row.length}`;
+      if (!folds.has(key)) folds.set(key, draw(foldedRuns(row)));
+      return [folds.get(key)];
+    });
+  };
   const arrange = () => {
     const at = (event) => { const time = Date.parse(event.at || event.near || ''); return Number.isFinite(time) ? time : Infinity; };
     const sorted = events.map((event, index) => ({ event, index }))
       .sort((a, b) => (at(a.event) === at(b.event) ? a.index - b.index : at(a.event) - at(b.event)));
     // Moves only what is out of place, so the rest keeps its position on screen.
-    sorted.forEach(({ event }, index) => { if (list.children[index] !== event.node) list.insertBefore(event.node, list.children[index] || null); });
+    const nodes = fold(sorted);
+    const focused = list.contains(document.activeElement) ? document.activeElement.id : '';
+    nodes.forEach((node, index) => { if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null); });
+    while (list.children.length > nodes.length) list.lastChild.remove();
+    // A record that lands between two checks splits their entry. Keep the keyboard there.
+    if (focused && document.activeElement.id !== focused && document.getElementById(focused)) document.getElementById(focused).focus({ preventScroll: true });
     const loaded = refs.map(known).filter(Boolean);
     above.replaceChildren(...[
       differencesBlock(loaded, events.filter((event) => event.contrary)),
       missingBlock(input, loaded, failed.size),
     ].filter(Boolean));
-    count.textContent = `${events.length} ${events.length === 1 ? 'entry' : 'entries'}, oldest first`;
+    count.textContent = `${nodes.length} ${nodes.length === 1 ? 'entry' : 'entries'}, oldest first`;
   };
   arrange();
   const late = refs.filter((entry) => !known(entry));

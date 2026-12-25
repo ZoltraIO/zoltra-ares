@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { FixtureAuthKitProvider, type VerifiedZoltraUser } from '../../apps/api/identity-route.js';
-import { createHostedApp, HOSTED_LAB } from '../../apps/api/hosted.js';
+import { createHostedApp, HOSTED_LAB, HOSTED_NATIVE_CONNECTOR_ID } from '../../apps/api/hosted.js';
 import { disposableLab } from '../../apps/api/synthetic.js';
 import { baseConfig, staffConfig, STAFF } from '../p03/fixture.js';
 
@@ -805,6 +806,350 @@ test('P11 hosted obligation: a hold receipt attributed to the wrong native actor
         method: 'POST', url: '/api/v1/lab/work/claim', headers: connectorHeaders, payload: { v: '1.0' },
       });
       assert.deepEqual(poll.json(), { v: '1.0', work: null });
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P11 hosted case facts: payment links come only from a recorded lab case link and unknown stays distinct', async () => {
+  await disposableLab(async (store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET, redirectUri: REDIRECT_URI,
+      labId: HOSTED_LAB, connectorToken: CONNECTOR_TOKEN, p03Config: config,
+    });
+    type PaymentInsert = {
+      org_id: string; kill_bill_invoice_id: string; case_id: string | null;
+      amount_minor: number; currency: string;
+      kill_bill_payment_status: string; formance_settlement_status: string; erpnext_mirror_status: string;
+      workflow_status: string; needs_reconciliation: boolean; reconciliation_reason: string | null;
+      settle_at: string; created_at: string; updated_at: string;
+    };
+    const paymentValues = (overrides: Partial<PaymentInsert> = {}): PaymentInsert => ({
+      org_id: 'org-a', kill_bill_invoice_id: '11111111-1111-4111-8111-111111111111',
+      case_id: null, amount_minor: 24000, currency: 'USD',
+      kill_bill_payment_status: 'NOT_STARTED', formance_settlement_status: 'NONE',
+      erpnext_mirror_status: 'NOT_MIRRORED', workflow_status: 'created',
+      needs_reconciliation: false, reconciliation_reason: null,
+      settle_at: '2026-12-23T10:00:00.000Z',
+      created_at: '2026-12-22T10:00:00.000Z', updated_at: '2026-12-22T10:00:00.000Z',
+      ...overrides,
+    });
+    const insertPayment = async (labId: string, ref: string, values: PaymentInsert) => {
+      const keys = Object.keys(values) as Array<keyof PaymentInsert>;
+      await pool.query(`
+        INSERT INTO p09_payments(lab_id, business_payment_ref, ${keys.join(', ')})
+        VALUES ($1, $2, ${keys.map((_, index) => `$${index + 3}`).join(', ')})`,
+      [labId, ref, ...keys.map((key) => values[key])]);
+    };
+    try {
+      const { requester, caseId } = await setupApprovedHold(hosted, provider);
+      const obligationFor = async (targetCaseId: string) => {
+        const response = await hosted.inject({
+          method: 'GET', url: `/api/v1/obligations?case_id=${encodeURIComponent(targetCaseId)}`,
+          headers: { cookie: requester },
+        });
+        assert.equal(response.statusCode, 200, response.body);
+        const obligations = response.json<{ obligations: Array<Record<string, any>> }>().obligations;
+        assert.equal(obligations.length, 1);
+        return obligations[0]!;
+      };
+
+      // No payment row is an explicit unlinked fact, and the placeholder reply
+      // stays separate from the reply list.
+      const initial = await obligationFor(caseId);
+      assert.deepEqual(initial.payment, { state: 'unlinked', reason: null, links: [] });
+      assert.deepEqual(initial.replies, []);
+      assert.deepEqual(initial.response, {
+        work_id: null, status: null, attempt_id: null, ticket_id: null, outcome: null,
+        detail: null, acted_by: null, reply_article: null, body: null, verified: false,
+        finished_at: null,
+      });
+
+      // A case opened from a settlement observation is not linked by its source.
+      const settlementRecord = {
+        v: '1.0' as const,
+        subject: { org_id: 'org-a', source: 'settlement', native_invoice_id: INVOICE },
+        native_id: 'settlement-obl-0001', source_revision: 1,
+        occurred_at: '2026-12-22T10:00:00.000Z',
+        actor: 'settlement-worker', actor_kind: 'service' as const,
+        record_kind: 'native_observation' as const,
+        operation: 'settlement.observed', result: 'recorded',
+        facts: { invoice_number: INVOICE },
+      };
+      const settlementObs = await store.ingest(
+        { labId: HOSTED_LAB, connectorId: HOSTED_NATIVE_CONNECTOR_ID }, settlementRecord);
+      const settlementOpen = await hosted.inject({
+        method: 'POST', url: '/api/v1/cases', headers: { cookie: requester },
+        payload: { v: '1.0', request_id: 'obligation-open-settlement', evidence_ref: settlementObs.ref },
+      });
+      assert.equal(settlementOpen.statusCode, 201, settlementOpen.body);
+      const settlementCaseId = settlementOpen.json<{ case_id: string }>().case_id;
+      assert.deepEqual((await obligationFor(settlementCaseId)).payment,
+        { state: 'unlinked', reason: null, links: [] });
+
+      // An unlinked payment row, and another lab's row for a case with the same
+      // UUID, never attach to either case.
+      await insertPayment(HOSTED_LAB, 'bpr-unlinked-0001', paymentValues({
+        kill_bill_invoice_id: '20000000-0000-4000-8000-000000000001',
+      }));
+      const otherRef = randomUUID();
+      await pool.query(`
+        INSERT INTO observations(lab_id, ref, org_id, source, native_id, native_invoice_id, record)
+        VALUES ('other-lab', $1::uuid, 'org-a', 'billing', 'other-lab-native-1', $2, $3::jsonb)`, [
+        otherRef, INVOICE, JSON.stringify(record('other-lab-native-1', INVOICE, 24000, REVISION)),
+      ]);
+      await pool.query(`
+        INSERT INTO cases(lab_id, case_id, org_id, source, native_invoice_id, evidence_ref, owner)
+        VALUES ('other-lab', $1::uuid, 'org-a', 'billing', $2, $3::uuid, 'outsider')`, [
+        settlementCaseId, INVOICE, otherRef,
+      ]);
+      await insertPayment('other-lab', 'bpr-otherlab-0001', paymentValues({
+        kill_bill_invoice_id: '20000000-0000-4000-8000-000000000002',
+        case_id: settlementCaseId, amount_minor: 9900,
+      }));
+      assert.deepEqual((await obligationFor(settlementCaseId)).payment,
+        { state: 'unlinked', reason: null, links: [] });
+      assert.deepEqual((await obligationFor(caseId)).payment,
+        { state: 'unlinked', reason: null, links: [] });
+
+      // Two recorded links for this case return in recording order, with the
+      // exact stored facts.
+      await insertPayment(HOSTED_LAB, 'bpr-link-b', paymentValues({
+        kill_bill_invoice_id: '30000000-0000-4000-8000-000000000002',
+        case_id: caseId, amount_minor: 24000,
+        kill_bill_payment_status: 'SUCCESS', formance_settlement_status: 'SETTLED',
+        erpnext_mirror_status: 'RECONCILED', workflow_status: 'settled',
+        needs_reconciliation: false, reconciliation_reason: null,
+        settle_at: '2026-12-23T10:00:00.000Z',
+        created_at: '2026-12-22T10:20:00.000Z', updated_at: '2026-12-22T10:21:00.000Z',
+      }));
+      await insertPayment(HOSTED_LAB, 'bpr-link-a', paymentValues({
+        kill_bill_invoice_id: '30000000-0000-4000-8000-000000000001',
+        case_id: caseId, amount_minor: 12000,
+        kill_bill_payment_status: 'PENDING', formance_settlement_status: 'PENDING_SETTLEMENT',
+        erpnext_mirror_status: 'OPEN', workflow_status: 'pending',
+        needs_reconciliation: true, reconciliation_reason: 'settlement_pending',
+        settle_at: '2026-12-23T09:00:00.000Z',
+        created_at: '2026-12-22T10:10:00.000Z', updated_at: '2026-12-22T10:11:00.000Z',
+      }));
+      const linked = await obligationFor(caseId);
+      assert.deepEqual(linked.payment, {
+        state: 'linked', reason: null,
+        links: [
+          {
+            business_payment_ref: 'bpr-link-a', org_id: 'org-a',
+            kill_bill_invoice_id: '30000000-0000-4000-8000-000000000001',
+            amount_minor: 12000, currency: 'USD',
+            kill_bill_payment_status: 'PENDING', formance_settlement_status: 'PENDING_SETTLEMENT',
+            erpnext_mirror_status: 'OPEN', workflow_status: 'pending',
+            needs_reconciliation: true, reconciliation_reason: 'settlement_pending',
+            settle_at: '2026-12-23T09:00:00.000Z',
+            created_at: '2026-12-22T10:10:00.000Z', updated_at: '2026-12-22T10:11:00.000Z',
+          },
+          {
+            business_payment_ref: 'bpr-link-b', org_id: 'org-a',
+            kill_bill_invoice_id: '30000000-0000-4000-8000-000000000002',
+            amount_minor: 24000, currency: 'USD',
+            kill_bill_payment_status: 'SUCCESS', formance_settlement_status: 'SETTLED',
+            erpnext_mirror_status: 'RECONCILED', workflow_status: 'settled',
+            needs_reconciliation: false, reconciliation_reason: null,
+            settle_at: '2026-12-23T10:00:00.000Z',
+            created_at: '2026-12-22T10:20:00.000Z', updated_at: '2026-12-22T10:21:00.000Z',
+          },
+        ],
+      });
+      const settlementUnlinked = await obligationFor(settlementCaseId);
+      assert.deepEqual(settlementUnlinked.payment, { state: 'unlinked', reason: null, links: [] });
+
+      const shift = await hosted.inject({ method: 'GET', url: '/api/v1/shift', headers: { cookie: requester } });
+      assert.equal(shift.statusCode, 200, shift.body);
+      const shiftObligations = shift.json<{ obligations: Array<Record<string, any>> }>().obligations;
+      assert.deepEqual(shiftObligations.find((item) => item.case_id === caseId)?.payment, linked.payment);
+      assert.deepEqual(shiftObligations.find((item) => item.case_id === settlementCaseId)?.payment,
+        settlementUnlinked.payment);
+
+      // An absent or unreadable payment store is unknown, never "not linked".
+      await pool.query('ALTER TABLE p09_payments RENAME TO p09_payments_hidden_item8');
+      try {
+        assert.deepEqual((await obligationFor(caseId)).payment,
+          { state: 'unknown', reason: 'payment_store_unavailable', links: [] });
+        assert.deepEqual((await obligationFor(settlementCaseId)).payment,
+          { state: 'unknown', reason: 'payment_store_unavailable', links: [] });
+      } finally {
+        await pool.query('ALTER TABLE p09_payments_hidden_item8 RENAME TO p09_payments');
+      }
+      assert.deepEqual((await obligationFor(caseId)).payment, linked.payment);
+      assert.deepEqual((await obligationFor(settlementCaseId)).payment,
+        { state: 'unlinked', reason: null, links: [] });
+
+      // Reading obligations does not change the recorded payments or work.
+      const counts = await pool.query<{ payments: string }>(
+        'SELECT count(*)::text AS payments FROM p09_payments WHERE lab_id=$1', [HOSTED_LAB]);
+      assert.equal(counts.rows[0]?.payments, '3');
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P11 hosted case facts: every ticket reply keeps its own body, receipt and verification', async () => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET, redirectUri: REDIRECT_URI,
+      labId: HOSTED_LAB, connectorToken: CONNECTOR_TOKEN, p03Config: config,
+    });
+    const secondBody = `The review is still open on invoice ${INVOICE}. No payment will be released while the review is open.`;
+    const queuedBody = `A further status update on invoice ${INVOICE} while the review continues.`;
+    const misboundQueuedBody = 'A queued update whose receipt names a different attempt.';
+    const misboundNativeBody = 'Native article text from another attempt that must stay hidden.';
+    const wrongTicketQueuedBody = 'A queued update whose receipt names a different ticket.';
+    const wrongTicketNativeBody = 'Native article text from another ticket that must stay hidden.';
+    try {
+      const { requester, caseId, actionId } = await setupApprovedHold(hosted, provider);
+      type ReplyWorkStatus = 'queued' | 'completed';
+      const insertReplyWork = async (
+        workId: string, attemptId: string, createdAt: string,
+        status: ReplyWorkStatus, body: string, receipt: Record<string, unknown> | null,
+      ) => {
+        await pool.query(`
+          INSERT INTO hosted_connector_work(
+            work_id, lab_id, kind, action_id, case_id, attempt_id, status, payload, receipt,
+            created_at, completed_at, updated_at)
+          VALUES ($1,$2,'ticket.reply',$3,$4::uuid,$5,$6,$7::jsonb,$8::jsonb,$9::timestamptz,$10::timestamptz,$11::timestamptz)`, [
+          workId, HOSTED_LAB, actionId, caseId, attemptId, status,
+          JSON.stringify({
+            v: '1.0', work_id: workId, attempt_id: attemptId, kind: 'ticket.reply',
+            action_id: actionId, case_id: caseId, org_id: 'org-a', ticket_id: 777, body,
+          }),
+          receipt === null ? null : JSON.stringify(receipt),
+          createdAt, status === 'completed' ? createdAt : null, createdAt,
+        ]);
+      };
+      const firstReceipt = replyReceiptFor({ work_id: 'work-reply-first', attempt_id: 'att-reply-first' });
+      const secondReceipt = replyReceiptFor(
+        { work_id: 'work-reply-second', attempt_id: 'att-reply-second' },
+        {
+          reply_article: {
+            id: 9002, internal: false, sender: 'Agent', author_id: SUPPORT_ID,
+            created_at: '2026-12-22T10:09:05.000Z', body: secondBody,
+          },
+          finished_at: '2026-12-22T10:09:05.000Z',
+        });
+      const misboundReceipt = replyReceiptFor(
+        { work_id: 'work-reply-misbound', attempt_id: 'att-reply-other' },
+        {
+          reply_article: {
+            id: 9003, internal: false, sender: 'Agent', author_id: SUPPORT_ID,
+            created_at: '2026-12-22T10:10:05.000Z', body: misboundNativeBody,
+          },
+          finished_at: '2026-12-22T10:10:05.000Z',
+        });
+      const mismatchReceipt = replyReceiptFor(
+        { work_id: 'work-reply-mismatch', attempt_id: 'att-reply-mismatch' },
+        {
+          ticket_id: 778,
+          reply_article: {
+            id: 9004, internal: false, sender: 'Agent', author_id: SUPPORT_ID,
+            created_at: '2026-12-22T10:12:05.000Z', body: wrongTicketNativeBody,
+          },
+          finished_at: '2026-12-22T10:12:05.000Z',
+        });
+      // Insert out of order; the projection lists replies by recording time.
+      await insertReplyWork('work-reply-mismatch', 'att-reply-mismatch', '2026-12-22T10:12:00.000Z',
+        'completed', wrongTicketQueuedBody, mismatchReceipt);
+      await insertReplyWork('work-reply-misbound', 'att-reply-misbound', '2026-12-22T10:11:00.000Z',
+        'completed', misboundQueuedBody, misboundReceipt);
+      await insertReplyWork('work-reply-first', 'att-reply-first', '2026-12-22T10:06:40.000Z',
+        'completed', REPLY_BODY, firstReceipt);
+      await insertReplyWork('work-reply-queued', 'att-reply-queued', '2026-12-22T10:10:00.000Z',
+        'queued', queuedBody, null);
+      await insertReplyWork('work-reply-second', 'att-reply-second', '2026-12-22T10:09:00.000Z',
+        'completed', secondBody, secondReceipt);
+
+      const response = await hosted.inject({
+        method: 'GET', url: `/api/v1/obligations?case_id=${encodeURIComponent(caseId)}`,
+        headers: { cookie: requester },
+      });
+      assert.equal(response.statusCode, 200, response.body);
+      const obligation = response.json<{ obligations: Array<Record<string, any>> }>().obligations[0]!;
+      assert.deepEqual(obligation.response, {
+        work_id: 'work-reply-first', status: 'completed', attempt_id: 'att-reply-first',
+        ticket_id: 777, outcome: 'replied', detail: null,
+        acted_by: { zammad_user_id: SUPPORT_ID, login: SUPPORT_LOGIN },
+        reply_article: {
+          id: 9001, internal: false, sender: 'Agent', author_id: SUPPORT_ID,
+          created_at: '2026-12-22T10:06:40.000Z', body: REPLY_BODY,
+        },
+        body: REPLY_BODY, verified: true, finished_at: '2026-12-22T10:06:40.000Z',
+      });
+      assert.equal(obligation.replies.length, 5);
+      assert.deepEqual(obligation.replies.map((item: any) => item.work_id), [
+        'work-reply-first', 'work-reply-second', 'work-reply-queued',
+        'work-reply-misbound', 'work-reply-mismatch',
+      ]);
+      assert.deepEqual(obligation.replies.map((item: any) => item.action_id),
+        [actionId, actionId, actionId, actionId, actionId]);
+      assert.deepEqual(obligation.replies.map((item: any) => item.verified),
+        [true, true, false, false, false]);
+      assert.deepEqual(obligation.replies.map((item: any) => item.body),
+        [REPLY_BODY, secondBody, queuedBody, misboundQueuedBody, wrongTicketQueuedBody]);
+      assert.deepEqual(obligation.replies[0], {
+        action_id: actionId, work_id: 'work-reply-first', status: 'completed',
+        attempt_id: 'att-reply-first', ticket_id: 777, outcome: 'replied', detail: null,
+        acted_by: { role: 'support', label: 'Support agent' },
+        reply_article: {
+          id: 9001, internal: false, sender: 'Agent', author_id: SUPPORT_ID,
+          created_at: '2026-12-22T10:06:40.000Z', body: REPLY_BODY,
+        },
+        body: REPLY_BODY, verified: true, finished_at: '2026-12-22T10:06:40.000Z',
+      });
+      assert.deepEqual(obligation.replies[1], {
+        action_id: actionId, work_id: 'work-reply-second', status: 'completed',
+        attempt_id: 'att-reply-second', ticket_id: 777, outcome: 'replied', detail: null,
+        acted_by: { role: 'support', label: 'Support agent' },
+        reply_article: {
+          id: 9002, internal: false, sender: 'Agent', author_id: SUPPORT_ID,
+          created_at: '2026-12-22T10:09:05.000Z', body: secondBody,
+        },
+        body: secondBody, verified: true, finished_at: '2026-12-22T10:09:05.000Z',
+      });
+      assert.deepEqual(obligation.replies[2], {
+        action_id: actionId, work_id: 'work-reply-queued', status: 'queued',
+        attempt_id: 'att-reply-queued', ticket_id: 777, outcome: null, detail: null,
+        acted_by: null, reply_article: null, body: queuedBody, verified: false, finished_at: null,
+      });
+      // A receipt bound to another attempt keeps only the queued work visible.
+      assert.deepEqual(obligation.replies[3], {
+        action_id: actionId, work_id: 'work-reply-misbound', status: 'completed',
+        attempt_id: 'att-reply-misbound', ticket_id: 777, outcome: null, detail: null,
+        acted_by: null, reply_article: null, body: misboundQueuedBody, verified: false, finished_at: null,
+      });
+      // A receipt naming another ticket keeps only the queued work visible.
+      assert.deepEqual(obligation.replies[4], {
+        action_id: actionId, work_id: 'work-reply-mismatch', status: 'completed',
+        attempt_id: 'att-reply-mismatch', ticket_id: 777, outcome: null, detail: null,
+        acted_by: null, reply_article: null, body: wrongTicketQueuedBody, verified: false, finished_at: null,
+      });
+      const repliesJson = JSON.stringify(obligation.replies);
+      assert.equal(repliesJson.includes(SUPPORT_LOGIN), false);
+      assert.equal(repliesJson.includes('login'), false);
+      assert.equal(repliesJson.includes('zammad_user_id'), false);
+      assert.equal(repliesJson.includes(misboundNativeBody), false);
+      assert.equal(repliesJson.includes(wrongTicketNativeBody), false);
+
+      const shift = await hosted.inject({ method: 'GET', url: '/api/v1/shift', headers: { cookie: requester } });
+      assert.equal(shift.statusCode, 200, shift.body);
+      const shiftObligation = shift.json<{ obligations: Array<Record<string, any>> }>()
+        .obligations.find((item) => item.case_id === caseId);
+      assert.deepEqual(shiftObligation?.replies, obligation.replies);
+      assert.deepEqual(shiftObligation?.response, obligation.response);
+      assert.equal(JSON.stringify(shiftObligation?.replies).includes(SUPPORT_LOGIN), false);
+      const counts = await pool.query<{ works: string }>(
+        'SELECT count(*)::text AS works FROM hosted_connector_work WHERE lab_id=$1', [HOSTED_LAB]);
+      assert.equal(counts.rows[0]?.works, '6');
     } finally {
       await hosted.close();
     }

@@ -6,12 +6,23 @@
 const state = {
   me: null,
   renderToken: 0,
-  queueView: 'open',
+  serverOffset: 0,
+  lastHash: '',
+  arrivals: { seen: new Set(), floor: null, shownFloor: null, visit: null, holding: false, handoffFailed: false, blocked: false, verify: false, asks: 0, askUsed: 0, data: null, gap: null, items: [], checkedAt: null, failed: null, run: null, open: false, opening: null, said: new Set(), overlayCaret: null },
+  shiftRecords: null,
+  queue: null,
+  queueWidth: 576,
+  queuePreviewHidden: false,
+  signOutWarned: false,
+  shownDrafts: null,
+  lastMe: null,
+  allObligations: null,
   searchQuery: '',
   caseEvidence: null,
   caseDrafts: [],
   resolving: false,
-  showEvidence: false,
+  loadedAt: null,
+  arrived: false,
   overlay: null,
   overlayReturnFocus: null,
   openCases: null,
@@ -113,12 +124,17 @@ async function api(path, options = {}) {
     cache: 'no-store',
     headers,
     body,
+    signal: options.signal,
   });
+  const served = Date.parse(response.headers.get('date') || '');
+  if (Number.isFinite(served)) state.serverOffset = served - Date.now();
   let data = null;
   const type = response.headers.get('content-type') || '';
   if (type.includes('application/json')) data = await response.json().catch(() => null);
   else data = await response.text().catch(() => '');
-  if (response.status === 401) {
+  // A background check must not take the page away while someone is typing.
+  if (response.status === 401 && !options.quiet) {
+    endVisit(state.me && state.arrivals.visit ? state.arrivals.visit.id : undefined);
     state.me = null;
     renderSignedOut();
   }
@@ -136,9 +152,24 @@ function formatTime(iso) {
   if (typeof iso !== 'string') return '';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString(undefined, {
-    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-  });
+  return `${date.toLocaleString('en-US', {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC',
+  })} UTC`;
+}
+
+// The server's clock, taken from its last response. Expiry and overdue checks
+// must not depend on the analyst's computer.
+function serverNow() {
+  return Date.now() + state.serverOffset;
+}
+
+function ageText(iso) {
+  const minutes = Math.floor((serverNow() - Date.parse(iso)) / 60000);
+  if (!Number.isFinite(minutes)) return 'Unknown';
+  if (minutes < 1) return 'Now';
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`;
 }
 
 function formatAmount(record) {
@@ -217,11 +248,511 @@ function statusTone(status) {
   return '';
 }
 
-function parseHash() {
-  const raw = window.location.hash.replace(/^#\/?/, '');
-  const [pathPart] = raw.split('?');
+// ---------- Unsaved text ----------
+// What an analyst types is kept in this tab until it is submitted, discarded
+// or they sign out. It is keyed by lab, person, case (or lab), kind and object,
+// and carries what it was written against where the page knows it: the record's
+// revision, its protection and the saved draft. It never leaves the browser.
+const DRAFT_PREFIX = 'ares.unsaved.v1|';
+const STALE_DRAFT = 'Something changed after you wrote this. Review the change, then keep or discard your text.';
+const HANDOFF_DRAFT = { scope: 'lab', kind: 'handoff notes', ref: 'shift' };
+const NOT_LOADED = "Unknown. Couldn't be loaded.";
+const HANDOFF_RECEIVER = { scope: 'lab', kind: 'handoff receiver', ref: 'shift' };
+const memoryDrafts = new Map();
+
+function draftOwner() {
+  // An expired session clears state.me while a text box can still be open.
+  const me = state.me || state.lastMe;
+  return `${DRAFT_PREFIX}${encodeURIComponent(me.lab_id)}|${encodeURIComponent(me.principal_id)}|`;
+}
+
+function draftKey(draft) {
+  return draftOwner() + [draft.scope, draft.kind, draft.ref].map(encodeURIComponent).join('|');
+}
+
+function draftKeys() {
+  const keys = new Set(memoryDrafts.keys());
+  try {
+    for (let index = 0; index < sessionStorage.length; index += 1) {
+      const key = sessionStorage.key(index);
+      if (key && key.startsWith(DRAFT_PREFIX)) keys.add(key);
+    }
+  } catch { /* Storage is blocked; the in-memory copy still covers this page. */ }
+  return [...keys];
+}
+
+function readKey(key) {
+  if (memoryDrafts.has(key)) return memoryDrafts.get(key);
+  try {
+    const value = JSON.parse(sessionStorage.getItem(key));
+    return value && typeof value.text === 'string' ? value : null;
+  } catch { return null; }
+}
+
+function storeKey(key, value) {
+  if (value) memoryDrafts.set(key, value); else memoryDrafts.delete(key);
+  try {
+    if (value) sessionStorage.setItem(key, JSON.stringify(value)); else sessionStorage.removeItem(key);
+  } catch { /* See draftKeys. */ }
+}
+
+function readDraft(draft) {
+  return readKey(draftKey(draft));
+}
+
+function writeDraft(draft, text) {
+  const key = draftKey(draft);
+  const prior = readKey(key);
+  state.signOutWarned = false;
+  storeKey(key, text ? {
+    text,
+    base: prior ? prior.base : draft.base ?? null,
+    saved: prior ? prior.saved : draft.saved ?? null,
+    protection: prior ? prior.protection : draft.protection ?? null,
+  } : null);
+}
+
+// Pass the submitted text to keep anything typed after the request was sent.
+function clearDraft(draft, submitted, saved) {
+  const kept = readDraft(draft);
+  if (submitted !== undefined && kept && kept.text.trim() !== submitted.trim()) {
+    if (saved !== undefined) storeKey(draftKey(draft), { ...kept, saved });
+    return;
+  }
+  storeKey(draftKey(draft), null);
+}
+
+// What moved since the text was written: the record, its protection, or a
+// draft saved from another tab. Undefined means the page could not tell.
+function draftChanges(draft) {
+  const kept = readDraft(draft);
+  const moved = (name) => Boolean(kept) && draft[name] !== undefined && kept[name] !== null && kept[name] !== undefined
+    && kept[name] !== draft[name];
+  // Text written while saved drafts could not be read may hide one.
+  const unseen = Boolean(kept) && kept.saved === null && draft.saved > 0;
+  return { kept, base: moved('base'), protection: moved('protection'), saved: moved('saved') || unseen };
+}
+
+function draftIsStale(draft) {
+  const changes = draftChanges(draft);
+  return changes.base || changes.protection || changes.saved;
+}
+
+function draftField(node, draft) {
+  const kept = readDraft(draft);
+  if (state.shownDrafts) state.shownDrafts.add(draftKey(draft));
+  if (kept) node.value = kept.text;
+  node.addEventListener('input', () => { writeDraft(draft, node.value); });
+  return node;
+}
+
+function draftNote(draft, thing, { savedText = '', redraw = rerender } = {}) {
+  const { kept, base, protection, saved } = draftChanges(draft);
+  if (!base && !protection && !saved) return null;
+  return el('div', { class: 'draft-note', role: 'status' },
+    protection ? el('p', { text: `Protection changed from "${kept.protection}" to "${draft.protection}" after you wrote this.` }) : null,
+    base ? el('p', { text: `This ${thing} changed after you wrote this. You wrote it at revision ${kept.base}. It is now at revision ${draft.base}.` }) : null,
+    saved ? el('p', { text: savedText ? 'You also have a different saved draft:' : 'Your saved draft was cleared from another tab.' }) : null,
+    saved && savedText ? el('p', { class: 'saved-draft', text: savedText }) : null,
+    el('div', { class: 'decision-actions' },
+      el('button', {
+        class: 'button secondary', type: 'button', text: 'Keep my text',
+        onclick: () => {
+          const now = readDraft(draft);
+          if (now) storeKey(draftKey(draft), {
+            ...now, base: draft.base ?? now.base, saved: draft.saved ?? now.saved, protection: draft.protection ?? now.protection,
+          });
+          void redraw();
+        },
+      }),
+      el('button', {
+        class: 'button secondary', type: 'button', text: saved && savedText ? 'Use the saved draft' : 'Discard my text',
+        onclick: () => { clearDraft(draft); void redraw(); },
+      }),
+    ),
+  );
+}
+
+function draftsFor(scope) {
+  const owner = draftOwner();
+  return draftKeys().filter((key) => key.startsWith(owner)).map((key) => {
+    const [caseId, kind, ref] = key.slice(owner.length).split('|').map(decodeURIComponent);
+    return { scope: caseId, kind, ref, ...readKey(key) };
+  }).filter((entry) => entry.text && entry.kind !== HANDOFF_RECEIVER.kind && (!scope || entry.scope === scope));
+}
+
+// Text whose form is not on this page, for example because a colleague took
+// the case. Call it after the page's own fields have been built.
+function keptDraftsSection(caseId, formsLoaded) {
+  const kept = draftsFor(null).filter((entry) => (entry.scope === caseId || (entry.scope === 'lab' && entry.ref === 'global'))
+    && !state.shownDrafts.has(draftKey(entry)));
+  if (!kept.length) return null;
+  const why = (entry) => (formsLoaded || ['resolution reason', 'takeover reason'].includes(entry.kind)
+    ? "The case changed and you can't submit this now. Copy anything you still need."
+    : "Part of this page couldn't be loaded. Your text is still in this tab. Refresh to try again.");
+  return section('Your unsent text', 'Not recorded', kept.map((entry) => (entry.kind === 'message' ? el('div', { class: 'kept-draft' },
+    el('p', { class: 'row-title', text: 'Message' }),
+    el('p', { class: 'row-sub', text: "You have an unsent message in this case's conversation." }),
+    el('div', { class: 'decision-actions' },
+      el('a', { class: 'button secondary', href: `#/cases/${encodeURIComponent(caseId)}/conversation`, text: 'Finish message' })),
+  ) : el('div', { class: 'kept-draft' },
+    el('p', { class: 'row-title', text: capitalize(entry.kind) }),
+    el('p', { class: 'row-sub', text: why(entry) }),
+    el('textarea', { readonly: 'readonly', 'aria-label': `Unsent ${entry.kind}`, value: entry.text }),
+    el('div', { class: 'decision-actions' },
+      el('button', {
+        class: 'button secondary', type: 'button', text: 'Copy text',
+        onclick: async (event) => {
+          const box = event.currentTarget.closest('.kept-draft').querySelector('textarea');
+          try { await navigator.clipboard.writeText(entry.text); setNotice('Text copied.', 'ok'); }
+          catch { box.focus(); box.select(); setNotice('Select Copy from your browser menu. The text is selected.'); }
+        },
+      }),
+      el('button', {
+        class: 'button secondary', type: 'button', text: 'Discard text',
+        onclick: () => { clearDraft(entry); void rerender(); },
+      }),
+    ),
+  ))));
+}
+
+function dropOthersDrafts() {
+  const owner = draftOwner();
+  for (const key of draftKeys()) if (!key.startsWith(owner)) storeKey(key, null);
+}
+
+function confirmSignOut(event) {
+  const count = state.me ? draftsFor(null).length : 0;
+  if (count && !state.signOutWarned) {
+    event.preventDefault();
+    state.signOutWarned = true;
+    setNotice(`You have unsent text in ${count === 1 ? '1 place' : `${count} places`}. Signing out deletes it. Select Sign out again to continue.`, 'error');
+    return;
+  }
+  for (const key of draftKeys()) storeKey(key, null);
+  endVisit();
+}
+
+function chatDraft(caseId) {
+  const meta = state.chatDraftMeta[caseId];
+  return { scope: caseId, kind: 'message', ref: caseId, saved: meta ? meta.draft_revision : undefined };
+}
+
+function announceChatSave(saved) {
+  if (saved) setNotice('Your draft was saved on the previous case.', 'ok');
+  else setNotice("Your draft couldn't be saved to the previous case. It's still in this tab.", 'error');
+}
+
+// ---------- Return to place ----------
+// Each history entry remembers where it came from, its scroll and its focus.
+const PLACE_NAMES = {
+  shift: 'Shift', queue: 'queue', search: 'search', case: 'case', conversation: 'conversation', authority: 'Authority',
+  coverage: 'coverage', handoffs: 'handoffs', members: 'members', profile: 'profile',
+};
+
+function place() {
+  return history.state && history.state.ares ? history.state : null;
+}
+
+function savePlace(change, hash) {
+  history.replaceState({ ares: true, ...(place() || {}), ...change }, '', hash || window.location.hash || '#/shift');
+  state.lastHash = window.location.hash;
+}
+
+function focusKey(node) {
+  if (!(node instanceof Element) || !node.closest('#view')) return null;
+  if (node.id) return `#${CSS.escape(node.id)}`;
+  const href = node.getAttribute('href');
+  if (href) return `[href="${CSS.escape(href)}"]`;
+  const label = node.getAttribute('aria-label');
+  return label ? `${node.tagName.toLowerCase()}[aria-label="${CSS.escape(label)}"]` : null;
+}
+
+function watchPlace() {
+  let timer = null;
+  const save = () => {
+    clearTimeout(timer);
+    timer = null;
+    if (window.location.hash !== state.lastHash || document.getElementById('view').getAttribute('aria-busy') === 'true') return;
+    const list = document.getElementById('queue-rows');
+    const here = place() || {};
+    const { key, caret } = typingPlace(document.getElementById('view'));
+    savePlace({ y: window.scrollY, listY: list ? list.scrollTop : 0, focus: key || here.focus || null, caret: key ? caret : here.caret || null });
+  };
+  const soon = () => { if (!timer) timer = setTimeout(save, 120); };
+  document.addEventListener('scroll', soon, { capture: true, passive: true });
+  document.addEventListener('focusin', soon);
+  // The caret is read before focus leaves a text box for a link or button.
+  document.addEventListener('pointerdown', save, { capture: true });
+  // Links and Enter leave at once, so record the place before the move.
+  document.addEventListener('click', save, { capture: true });
+  document.addEventListener('keydown', (event) => { if (['Enter', 'Tab', 'F8'].includes(event.key)) save(); }, { capture: true });
+}
+
+function enterHistoryEntry() {
+  const from = state.lastHash;
+  state.lastHash = window.location.hash;
+  if (!place()) savePlace({ from: from || '#/shift' });
+}
+
+function backLink() {
+  const here = place();
+  const from = here && here.from ? here.from : null;
+  const name = from ? parseHash(from).name : null;
+  if (!name) return el('a', { class: 'back', href: '#/queue', text: 'Go to queue' });
+  return el('a', {
+    class: 'back', href: from, text: `Back to ${PLACE_NAMES[name] || name}`,
+    onclick: (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+      event.preventDefault();
+      history.back();
+    },
+  });
+}
+
+// ---------- One current protection state ----------
+// Uses the latest hold that took effect, with that hold's own recheck. Later
+// refused, declined or waiting requests sit beside it and never replace it.
+const HELD = ['held', 'held_from_readback'];
+const RELEASED = ['released', 'released_from_readback'];
+const IN_PROGRESS_MS = 10 * 60 * 1000;
+const NO_EFFECT = ['denied', 'rejected', 'ineligible', 'not_attempted'];
+
+function holdNames(action) {
+  const request = action.request || {};
+  return (Array.isArray(request.target_names) ? request.target_names : []);
+}
+
+function isHold(action) {
+  return Boolean(action.request) && ['bill.hold', 'bill.batch_hold'].includes(action.request.capability);
+}
+
+function tookEffect(action, invoice) {
+  return isHold(action) && (action.targets || []).some((target) => HELD.includes(target.outcome)
+    && (!invoice || target.invoice_name === invoice));
+}
+
+function isRelease(action) {
+  return Boolean(action.request) && action.request.capability === 'bill.release';
+}
+
+function wasReleased(action, invoice) {
+  return isRelease(action) && (action.targets || []).some((target) => RELEASED.includes(target.outcome)
+    && target.invoice_name === invoice);
+}
+
+// Unknown unless the server recorded that this hold or release did, or did
+// not, change the invoice.
+function resultUnknown(action, invoice) {
+  if (!isHold(action) && !isRelease(action)) return false;
+  if (tookEffect(action, invoice) || wasReleased(action, invoice)) return false;
+  // Until the work settles, "not attempted" is only the server's placeholder.
+  if (['requested', 'dispatching', 'unknown'].includes(action.status)) return true;
+  const target = (action.targets || []).find((entry) => entry.invoice_name === invoice);
+  // A refusal recorded after the work began may follow a real change. Only
+  // these two reasons are checked against the invoice before any write.
+  if (target && target.outcome === 'ineligible'
+    && (target.after || (target.before && !['target_revision_stale', 'invoice_ineligible'].includes(action.reason)))) return true;
+  if (['awaiting_decision', 'refused', 'declined'].includes(action.status)) return false;
+  return !(target && NO_EFFECT.includes(target.outcome));
+}
+
+function requestedAt(action) {
+  return Date.parse((action.requested && action.requested.at) || action.created_at || '') || 0;
+}
+
+const CONFLICT_TEXT = {
+  released_by_finance: 'Finance released the hold.',
+  paid: 'The invoice was paid after the hold.',
+  edited: 'The invoice was edited after the hold. The hold is no longer confirmed.',
+};
+
+function protectionOf(obligation, all) {
+  if (!obligation) return { kind: 'unknown', label: 'Unknown', tone: 'warn', action: null, others: [], text: "Protection couldn't be loaded." };
+  const invoice = obligation.native_invoice_id;
+  const actions = (Array.isArray(obligation.actions) ? obligation.actions : []).slice()
+    .sort((a, b) => requestedAt(a) - requestedAt(b));
+  const action = actions.filter((entry) => tookEffect(entry, invoice)).at(-1) || null;
+  const later = actions.filter((entry) => entry !== action && (!action || requestedAt(entry) > requestedAt(action)));
+  const last = later.filter((entry) => resultUnknown(entry, invoice) || wasReleased(entry, invoice)).at(-1) || null;
+  const released = last && wasReleased(last, invoice) ? last : null;
+  const base = { action, others: later };
+  if (last && !released) {
+    return { ...base, kind: 'unknown', label: 'Unknown', tone: 'warn', at: last.updated_at,
+      // A person is needed once it is not simply in progress, or if the hold
+      // before it had already lapsed.
+      stuck: !['requested', 'dispatching'].includes(last.status) || !(serverNow() - Date.parse(last.updated_at) < IN_PROGRESS_MS)
+        || Boolean(action && action.recheck && action.recheck.conflict),
+      text: `A ${isRelease(last) ? 'release' : action ? 'newer hold' : 'hold'} was requested and its result isn't known.` };
+  }
+  if (!action) return { ...base, kind: 'none', label: 'No hold', tone: '', text: 'No hold has taken effect on this case.' };
+  if (released) {
+    return { ...base, kind: 'released', label: 'Released', tone: '', at: released.updated_at, text: 'The hold was released through ARES.' };
+  }
+  const recheck = action.recheck || {};
+  const conflict = recheck.conflict || null;
+  const newer = (all || []).flatMap((entry) => (entry.case_id !== obligation.case_id && entry.org_id === obligation.org_id
+    ? (entry.actions || []).filter((other) => tookEffect(other, invoice) && requestedAt(other) > requestedAt(action))
+      .map((other) => ({ other, caseId: entry.case_id })) : []))
+    .sort((a, b) => requestedAt(a.other) - requestedAt(b.other)).at(-1) || null;
+  // A conflict can be about this invoice, another invoice in the same batch
+  // hold, or the peer that must stay payable. Only the first two are lost holds.
+  const changed = conflict ? (conflict.current_readback && conflict.current_readback.name) || invoice : null;
+  if (conflict && changed !== invoice && !holdNames(action).includes(changed)) {
+    if (!newer) {
+      return { ...base, kind: 'peer', label: 'Peer changed', tone: 'warn', at: conflict.observed_at, changedAt: conflict.appeared_at,
+        text: `The hold was in place at this check. The peer invoice, ${changed}, has changed.` };
+    }
+  } else if (conflict) {
+    if (changed !== invoice) {
+      return { ...base, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
+        text: `The batch hold no longer covers ${changed} (${plainText(conflict.kind)}).` };
+    }
+    if (newer) {
+      return { ...base, newer, kind: 'superseded', label: 'Newer hold', tone: 'warn', at: conflict.observed_at,
+        text: 'A check found this hold gone. Another case has held the invoice since, so use that case for its current state.' };
+    }
+    return { ...base, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
+      text: CONFLICT_TEXT[conflict.kind] || `The hold no longer matches the invoice (${plainText(conflict.kind) || 'reason not recorded'}).` };
+  }
+  if (newer) {
+    return { ...base, newer, kind: 'superseded', label: 'Newer hold', tone: 'warn', at: recheck.last_checked_at,
+      text: 'Another case has held this invoice since. Use that case for its current state.' };
+  }
+  const checked = (obligation.work_items || []).some((work) => work.kind === 'invoice.recheck'
+    && work.action_id === action.action_id && work.status === 'completed');
+  if (recheck.last_result === 'held' && checked) {
+    const due = Date.parse(recheck.next_at || '');
+    if (Number.isFinite(due) && due < serverNow()) {
+      return { ...base, kind: 'overdue', label: 'Check overdue', tone: 'warn', at: recheck.last_confirmed_at,
+        text: `The hold was in place when last checked. The next check was due ${formatTime(recheck.next_at)}.` };
+    }
+    return { ...base, kind: 'held', label: 'Held', tone: 'ok', at: recheck.last_confirmed_at,
+      text: `An independent check found the hold in place.${recheck.next_at ? ` Next check due ${formatTime(recheck.next_at)}.` : ''}` };
+  }
+  if (recheck.last_result === 'held') {
+    return { ...base, kind: 'unchecked', label: 'Not checked', tone: 'warn', at: action.updated_at,
+      stuck: action.status === 'needs_investigation',
+      text: action.reason === 'peer_not_payable' ? "The hold was placed, but the peer invoice couldn't be confirmed as payable."
+        : 'The hold was placed. No independent check has confirmed it.' };
+  }
+  return { ...base, kind: 'unknown', label: 'Unknown', tone: 'warn', at: recheck.last_checked_at, stuck: action.status === 'needs_investigation',
+    text: recheck.last_result === 'not_held' ? 'The last check did not find the hold.' : "The last check couldn't confirm the hold." };
+}
+
+// A recheck conflict can be about the peer invoice while the hold is still there.
+function conflictIsAboutPeer(obligation, conflict, actionId) {
+  const name = conflict && conflict.current_readback && conflict.current_readback.name;
+  const action = (obligation.actions || []).find((entry) => entry.action_id === actionId);
+  return Boolean(name) && name !== obligation.native_invoice_id && !(action && holdNames(action).includes(name));
+}
+
+function noticeIsAboutPeer(obligation, notice) {
+  const payload = notice.payload || {};
+  return conflictIsAboutPeer(obligation, payload.conflict, payload.action_id);
+}
+
+function waitingRequests(obligation) {
+  return ((obligation && obligation.actions) || []).filter((action) => action.status === 'awaiting_decision');
+}
+
+// Requests this person may decide. Nobody decides their own.
+function waitingForMe(obligation) {
+  return state.me.can_write
+    ? waitingRequests(obligation).filter((action) => !(action.requested && action.requested.by === state.me.principal_id)) : [];
+}
+
+function waitingDecision(obligation) {
+  return { forMe: waitingForMe(obligation)[0] || null, any: waitingRequests(obligation)[0] || null };
+}
+
+// Why a case needs a person, or null. Lapses come first because loss is live.
+// Closing a case changes neither the hold nor a waiting request, so the case
+// status is not considered here.
+function needOf(obligation, protection) {
+  if (protection.kind === 'lapsed') return { rank: 0, label: 'Lapsed', text: protection.text };
+  const { forMe } = waitingDecision(obligation);
+  if (forMe) return { rank: 1, label: 'Decision', text: `${actionLabel(forMe)} is waiting for your decision.` };
+  // Scheduled checks stop here until someone looks, so it needs a person.
+  if (protection.stuck || protection.kind === 'peer') return { rank: 2, label: protection.label, text: protection.text };
+  return null;
+}
+
+// The one list behind Needs you in the queue, its count and Shift.
+function casesNeedingYou(obligations) {
+  return sortQueue(obligations.map((entry) => queueEntry(caseFromObligation(entry), entry, obligations)).filter((entry) => entry.need));
+}
+
+function lapseStep(isOpen) {
+  return isOpen ? "Ask Finance whether this change was intended. Closing the case won't restore the hold."
+    : "Closing this case didn't restore the hold. Ask Finance what should happen to this invoice next.";
+}
+
+function nextStep(item, obligation, protection) {
+  if (!obligation) return "Refresh to try again. Don't rely on a hold until this loads.";
+  const isOpen = item.status === 'open';
+  const { forMe, any } = waitingDecision(obligation);
+  const { kind, stuck } = protection;
+  if (kind === 'lapsed') {
+    return `${lapseStep(isOpen)}${forMe ? ` ${actionLabel(forMe)} is also waiting for your decision.`
+      : any ? ` ${actionLabel(any)} is also waiting for another lab member.` : ''}`;
+  }
+  const alsoWaiting = any ? ` ${actionLabel(any)} is also waiting for another lab member.` : '';
+  if (kind === 'peer' && !forMe) return `Check why the peer invoice changed. The hold isn't confirmed after this check.${alsoWaiting}`;
+  if (stuck && !forMe) return `Don't rely on the hold. Ask Finance to check the invoice.${alsoWaiting}`;
+  if (any) {
+    return `${actionLabel(forMe || any)} is waiting for ${forMe ? 'your decision' : 'another lab member'}.${
+      kind === 'superseded' ? ' Another case has held this invoice since.'
+        : stuck || ['peer', 'overdue', 'unknown', 'unchecked'].includes(kind) ? " Don't rely on the current hold until someone checks it." : ''}`;
+  }
+  if (kind === 'superseded') return 'Another case has held this invoice since. Use that case for its current state.';
+  if (['overdue', 'unknown', 'unchecked'].includes(kind)) return "Don't rely on the hold until a new check confirms it.";
+  return isOpen ? 'Review the evidence and choose the next step.' : 'This case is resolved.';
+}
+
+function attemptText(action) {
+  const result = action.status === 'awaiting_decision' ? 'waiting for a decision' : plainText(action.status) || 'result not recorded';
+  const detail = ['refused', 'declined'].includes(action.status) && action.reason && action.reason !== 'operator_declined'
+    ? ` (${plainText(action.reason)})` : '';
+  return `${actionLabel(action)} requested ${formatTime(action.requested && action.requested.at)}: ${result}${detail}`;
+}
+
+function sourceFreshness(caseState) {
+  if (!caseState) return "Unknown. The source status couldn't be loaded.";
+  if (!caseState.source_read_at) return 'Unknown. No source read is recorded.';
+  return caseState.stale ? `Out of date. Last read ${formatTime(caseState.source_read_at)}.` : `Current. Last read ${formatTime(caseState.source_read_at)}.`;
+}
+
+function currentStateBlock(item, obligation, all, caseState) {
+  const protection = protectionOf(obligation, all);
+  const amount = obligation && obligation.observation ? formatAmount(obligation.observation.record) : '';
+  return el('div', { class: `state-block ${protection.tone}` },
+    el('div', { class: 'state-head' },
+      el('span', { class: `pill ${protection.tone}`, text: protection.kind === 'lapsed' ? 'Protection lapsed' : protection.label }),
+      protection.at ? el('span', { class: 'state-time', text: `${protection.kind === 'lapsed' ? 'Found' : 'As of'} ${formatTime(protection.at)}` }) : null,
+    ),
+    el('p', { class: 'state-text', text: protection.text }),
+    protection.changedAt ? el('p', { class: 'row-sub', text: `${protection.kind === 'peer' ? 'The peer' : 'The'} invoice changed ${formatTime(protection.changedAt)}.` }) : null,
+    protection.newer ? el('a', { class: 'state-link', href: `#/cases/${encodeURIComponent(protection.newer.caseId)}`, text: 'Open the case with the newer hold' }) : null,
+    el('dl', { class: 'facts' },
+      el('dt', { text: 'Next step' }), el('dd', { text: nextStep(item, obligation, protection) }),
+      el('dt', { text: 'Disputed amount' }), el('dd', { class: amount ? 'mono' : '', text: amount || (obligation ? 'Not recorded' : 'Unknown') }),
+      el('dt', { text: 'Source data' }), el('dd', { text: sourceFreshness(caseState) }),
+      protection.others.length ? el('dt', { text: protection.action ? 'Requests since this hold' : 'Requests' }) : null,
+      protection.others.length ? el('dd', {}, protection.others.map((action) => el('p', { text: attemptText(action) }))) : null,
+    ),
+  );
+}
+
+function parseHash(hash = window.location.hash) {
+  const raw = hash.replace(/^#\/?/, '');
+  const [pathPart, queryPart = ''] = raw.split('?');
   const parts = pathPart.split('/').filter(Boolean);
-  if (parts[0] === 'queue') return { name: 'queue' };
+  if (parts[0] === 'queue') {
+    const query = new URLSearchParams(queryPart);
+    const view = query.get('view');
+    return { name: 'queue', view: QUEUE_VIEWS.some(([id]) => id === view) ? view : 'open', selected: query.get('case') || null };
+  }
   if (parts[0] === 'cases' && parts[1] && parts[2] === 'conversation') {
     return { name: 'conversation', id: decodeURIComponent(parts[1]) };
   }
@@ -325,21 +856,33 @@ function latestLapse(obligation) {
   return list.slice().reverse().find((item) => item.kind === 'protection_lapsed') || null;
 }
 
-function nextDecisionText(obligation) {
+function nextDecisionText(obligation, all) {
   const decision = obligation.decision || {};
   const effect = obligation.effect || {};
   const actions = Array.isArray(obligation.actions) ? obligation.actions : [];
   const waiting = actions.find((item) => item.status === 'awaiting_decision');
+  // The decision form passes one request without its case. A whole case can
+  // have several, so it uses the same rule as Needs you and the case page.
+  if (obligation.case_id) {
+    const protection = protectionOf(obligation, all);
+    const isOpen = obligation.case_status === 'open';
+    if (!isOpen || waiting || protection.stuck || ['lapsed', 'peer', 'superseded', 'overdue', 'unknown', 'unchecked'].includes(protection.kind)) {
+      return nextStep({ status: obligation.case_status }, obligation, protection);
+    }
+  }
   if (waiting) {
     const mine = waiting.requested && state.me && waiting.requested.by === state.me.principal_id;
     const wider = waiting.request && waiting.request.capability === 'bill.batch_hold';
     const label = wider ? 'Batch hold request' : 'Request';
-    return mine
+    return mine || !state.me.can_write
       ? `${label} needs a decision from another lab member.`
       : `${label} needs your decision. Approve it once or decline with a reason.`;
   }
   if (effect.status === 'needs_investigation') {
-    return 'The invoice changed after the hold. Review it, then hold it again or close the case.';
+    const { kind } = protectionOf(obligation, all);
+    if (kind === 'released') return 'The hold was released through ARES. Resolve the case or hand it off.';
+    if (kind === 'held') return 'An action on this case needs review. Check Current state on the case before you act.';
+    return "The result of the hold isn't confirmed. Check Current state on the case before you act.";
   }
   if (decision.state === 'declined') return 'Declined. Resolve the case or hand it off.';
   if (decision.state === 'approved' && effect.status === 'executed') {
@@ -349,32 +892,34 @@ function nextDecisionText(obligation) {
   return 'Review the evidence and choose the next step.';
 }
 
-function obligationLine(obligation) {
+function obligationLine(obligation, all) {
   const decision = obligation.decision || {};
   const effect = obligation.effect || {};
   const recheck = (obligation.recheck && obligation.recheck.recorded) || {};
   const response = obligation.response || {};
-  const lapse = latestLapse(obligation);
+  const { kind, label } = protectionOf(obligation, all);
   return [
     `Decision: ${plainText(decision.state) || 'not requested'}`,
     `Action: ${plainText(effect.status) || 'none'}${effect.reason ? ` (${plainText(effect.reason)})` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}`,
     `Recheck: ${plainText(recheck.last_result) || 'not run'}${recheck.conflict && recheck.conflict.kind ? ` (${plainText(recheck.conflict.kind)})` : ''}`,
-    lapse ? 'Protection lapsed' : null,
+    kind === 'lapsed' ? 'Protection lapsed' : ['peer', 'superseded'].includes(kind) ? label : null,
     `Reply: ${plainText(response.outcome) || 'pending'}${response.verified ? ', verified' : ''}`,
   ].filter(Boolean).join(' · ');
 }
 
 function obligationSection(obligations) {
+  if (!Array.isArray(obligations)) return section('Invoices under review', 'Unknown', el('p', { class: 'empty', text: "These couldn't be loaded. Refresh to try again." }));
   const list = Array.isArray(obligations) ? obligations : [];
   const body = list.length
     ? list.map((obligation) => row([
       el('a', {
+        id: `review-${obligation.case_id}`,
         class: 'row-title',
         href: `#/cases/${encodeURIComponent(obligation.case_id)}`,
         text: `${obligation.native_invoice_id} - ${obligation.org_id}`,
       }),
-      el('p', { class: 'row-sub', text: obligationLine(obligation) }),
-      el('p', { class: 'row-sub', text: nextDecisionText(obligation) }),
+      el('p', { class: 'row-sub', text: obligationLine(obligation, list) }),
+      el('p', { class: 'row-sub', text: nextDecisionText(obligation, list) }),
     ], [
       el('button', {
         class: 'button secondary', type: 'button', text: 'Conversation',
@@ -389,7 +934,7 @@ function obligationSection(obligations) {
   return section('Invoices under review', `${list.length} tracked`, body);
 }
 
-function obligationDetail(obligation) {
+function obligationDetail(obligation, all) {
   const decision = obligation.decision || {};
   const effect = obligation.effect || {};
   const peer = obligation.peer || {};
@@ -414,12 +959,12 @@ function obligationDetail(obligation) {
     el('dt', { text: 'Defender finding' }), el('dd', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
     el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
     el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effect.reason ? `, ${plainText(effect.reason)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
-    el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation)}` : nextDecisionText(obligation) }),
+    el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
     el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - outstanding ${money(after.outstanding_amount)}` : 'Not confirmed yet' }),
     currentInvoice ? el('dt', { text: 'Invoice now' }) : null,
     currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - outstanding ${money(currentInvoice.outstanding_amount)}` }) : null,
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
-    el('dt', { text: 'Recheck' }), el('dd', { text: `${plainText(recorded.last_result) || 'not run'}${conflict ? ` - conflict, ${plainText(conflict.kind)}: ${conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
+    el('dt', { text: 'Recheck' }), el('dd', { text: `${plainText(recorded.last_result) || 'not run'}${conflict ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
     el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded - latest (${plainText(latestRun.trigger)}) at ${formatTime(latestRun.recorded_at)}` : 'None recorded yet' }),
     el('dt', { text: 'Customer reply' }), el('dd', { text: response.reply_article ? `Ticket ${response.ticket_id} article ${response.reply_article.id} by ${response.acted_by ? response.acted_by.login : 'unknown'} - ${response.verified ? 'verified' : 'unverified'}` : (response.status ? `Reply ${plainText(response.status)}` : 'Pending') }),
     response.body ? el('dt', { text: 'Reply text' }) : null,
@@ -427,9 +972,9 @@ function obligationDetail(obligation) {
   );
   const lapseBox = lapse
     ? el('div', { class: 'lapse-box', role: 'alert' },
-      el('strong', { text: 'Protection lapsed' }),
+      el('strong', { text: noticeIsAboutPeer(obligation, lapse) ? 'Peer invoice changed' : protectionOf(obligation, all).kind === 'lapsed' ? 'Protection lapsed' : 'Protection lapsed earlier' }),
       el('p', {
-        text: `A recheck (${plainText(lapsePayload.trigger || 'due')}) found ${plainText(lapsePayload.reason) || 'a change'} at ${formatTime(lapsePayload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(lapsePayload.previous_status) || 'unknown'} to ${plainText(lapsePayload.status || effect.status)}. ${lapsePayload.conflict && lapsePayload.conflict.detail ? lapsePayload.conflict.detail : 'No new hold or customer reply was sent.'}`,
+        text: `A recheck (${plainText(lapsePayload.trigger || 'due')}) found ${plainText(lapsePayload.reason) || 'a change'} at ${formatTime(lapsePayload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(lapsePayload.previous_status) || 'unknown'} to ${plainText(lapsePayload.status || effect.status)}. ${noticeIsAboutPeer(obligation, lapse) ? 'The hold was still in place at that check.' : lapsePayload.conflict && lapsePayload.conflict.detail ? lapsePayload.conflict.detail : 'No new hold or customer reply was sent.'}`,
       }),
     )
     : null;
@@ -438,6 +983,7 @@ function obligationDetail(obligation) {
 
 function pauseForm(kind, scope, caseId, label, enabled) {
   if (!enabled) return null;
+  const draft = { scope: scope === 'case' ? caseId : 'lab', kind: `${kind} reason`, ref: scope };
   const placeholder = `Reason to ${kind} ${scope === 'global' ? 'all automated work' : 'this case'}`;
   return el('form', {
     class: 'inline-form',
@@ -448,18 +994,18 @@ function pauseForm(kind, scope, caseId, label, enabled) {
         setNotice(ERRORS.invalid_pause_change, 'error');
         return;
       }
-      void changePause(kind, scope, caseId, reason);
+      void changePause(kind, scope, caseId, reason, draft);
     },
   },
-  el('input', {
+  draftField(el('input', {
     name: 'reason', maxlength: '400', required: 'required', placeholder,
     'aria-label': `${label} reason`,
-  }),
+  }), draft),
   el('button', { class: `button${kind === 'resume' ? '' : ' secondary'}`, type: 'submit', text: label }),
   );
 }
 
-async function changePause(kind, scope, caseId, reason) {
+async function changePause(kind, scope, caseId, reason, draft) {
   setNotice(null);
   const body = { v: '1.0', request_id: requestId(), kind, scope, reason };
   if (scope === 'case') body.case_id = caseId;
@@ -468,6 +1014,7 @@ async function changePause(kind, scope, caseId, reason) {
     setNotice(errorMessage(result, 'The pause could not be changed.'), 'error');
     return;
   }
+  clearDraft(draft, reason);
   setNotice(
     kind === 'pause'
       ? `Paused ${scope === 'global' ? 'all automated work' : 'this case'}. New automated actions wait until you resume.`
@@ -505,6 +1052,28 @@ function shiftPauseSection(pauses) {
   return section('Automation', globalPause ? 'Lab paused' : 'Running', parts);
 }
 
+function shiftNeedsSection(obligations) {
+  if (!Array.isArray(obligations)) {
+    return section('Needs you', 'Unknown', el('p', { class: 'empty', text: "Protection and decisions couldn't be loaded. Refresh to try again." }));
+  }
+  const needing = casesNeedingYou(obligations);
+  const shown = needing.slice(0, 5);
+  const node = section('Needs you', String(needing.length), needing.length ? [
+    ...shown.map(({ item, obligation, protection, need }) => row([
+      // A case can be listed in several sections, so each link has its own id
+      // and focus returns to the one that was used.
+      el('a', { id: `needs-${item.case_id}`, class: 'row-title', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.scope.native_invoice_id }),
+      el('p', { class: 'row-sub', text: `${item.case_id.slice(0, 8)} · ${item.scope.org_id} · owner ${item.owner_display_name} · case ${item.status === 'open' ? 'open' : 'closed'}` }),
+      el('p', { text: need.text }),
+      nextStep(item, obligation, protection) !== need.text ? el('p', { class: 'row-sub', text: nextStep(item, obligation, protection) }) : null,
+    ], el('span', { class: `pill ${need.rank === 0 ? 'danger' : 'warn'}`, text: need.label }))),
+    needing.length > shown.length ? el('p', { class: 'row-note' }, el('a', { class: 'state-link', href: '#/queue?view=needs', text: `Show all ${needing.length} in the queue` })) : null,
+  ] : el('p', { class: 'empty', text: QUEUE_EMPTY.needs }));
+  node.id = 'shift-needs';
+  node.dataset.cases = needing.map(({ item, need }) => `${item.case_id} ${need.label}`).sort().join();
+  return node;
+}
+
 function shiftContent(data, pauses) {
   const labels = data.labels || {};
   const cases = Array.isArray(data.cases) ? data.cases : [];
@@ -515,7 +1084,7 @@ function shiftContent(data, pauses) {
   const openBody = openCases.length
     ? openCases.map((item) => row(
       [
-        el('a', { class: 'row-title', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.scope.native_invoice_id }),
+        el('a', { id: `open-${item.case_id}`, class: 'row-title', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.scope.native_invoice_id }),
         el('p', { class: 'row-sub', text: `${item.scope.org_id} · owner ${labels[item.owner] || 'Lab member'} · opened ${formatTime(item.opened_at)}` }),
       ],
       [
@@ -562,8 +1131,10 @@ function shiftContent(data, pauses) {
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Shift' }),
       el('h1', { text: `Welcome, ${state.me.display_name}` }),
-      el('p', { text: 'Open cases, new evidence and defender findings for this shift.' }),
+      el('p', { id: 'shift-interval', text: intervalText() }),
+      el('p', { id: 'shift-unseen', text: unseenText() }),
     ),
+    shiftNeedsSection(data.obligations),
     shiftPauseSection(pauses),
     section('Open cases', `${openCases.length} in ${data.lab_id}`, openBody),
     section('Unclaimed evidence', `${unclaimed.length} waiting`, unclaimedBody),
@@ -605,53 +1176,1102 @@ function defenderShiftSection(defender, cases) {
 }
 
 async function renderShiftView(token) {
+  const ask = nextAsk();
   const [result, pausesResult] = await Promise.all([api('/api/v1/shift'), api('/api/v1/pauses')]);
   if (token !== state.renderToken) return null;
   if (!result.ok) throw new Error(errorMessage(result, 'Shift could not be loaded.'));
+  state.shiftRecords = Array.isArray(result.data.unclaimed) ? result.data.unclaimed : null;
+  // The page and the notice must describe the same moment.
+  if (state.shiftRecords && Array.isArray(result.data.obligations) && !unsureWho()
+    && state.arrivals.visit) takeNews(result.data, ask);
   return shiftContent(result.data, pausesResult.ok ? pausesResult.data : null);
 }
 
-function renderQueue(data) {
-  const tabs = ['open', 'mine', 'unassigned', 'resolved'];
-  const tabBar = el('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Queue filters' },
-    tabs.map((viewName) => el('button', {
-      class: `tab${state.queueView === viewName ? ' active' : ''}`,
-      type: 'button',
-      role: 'tab',
-      'aria-selected': state.queueView === viewName ? 'true' : 'false',
-      text: viewName[0].toUpperCase() + viewName.slice(1),
-      onclick: () => {
-        state.queueView = viewName;
-        void rerender();
-      },
-    })),
-  );
-  const items = Array.isArray(data.items) ? data.items : [];
-  const body = items.length
-    ? items.map((item) => row(
-      [
-        el('a', { class: 'row-title', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.scope.native_invoice_id }),
-        el('p', { class: 'row-sub', text: `${item.scope.org_id} · owner ${item.owner_display_name} · revision ${item.revision}` }),
-      ],
-      [el('span', { class: `pill ${item.status}`, text: item.status === 'open' ? 'Open' : 'Resolved' })],
-    ))
-    : el('p', { class: 'empty', text: 'No cases match this filter.' });
-  return el('div', { class: 'stack' },
-    el('div', { class: 'heading' },
-      el('p', { class: 'eyebrow', text: 'Queue' }),
-      el('h1', { text: 'Case queue' }),
-      el('p', { text: 'Every case in the lab, filtered by assignment and status.' }),
+// ---------- Queue: list and preview ----------
+const QUEUE_VIEWS = [
+  ['needs', 'Needs you'], ['open', 'All open'], ['mine', 'Mine'], ['unassigned', 'Unassigned'],
+  ['zoltra', 'Zoltra handling'], ['unreviewed', 'Unreviewed'], ['resolved', 'Resolved']];
+const QUEUE_EMPTY = {
+  needs: 'No lapsed holds, stuck holds or decisions waiting for you.',
+  open: 'No open cases.', mine: 'You have no open cases.', unassigned: 'No unassigned cases.', resolved: 'No resolved cases.',
+  zoltra: 'Zoltra has no unfinished reviews or questions on open cases.',
+  unreviewed: 'Every open case has a finding or decision recorded by a person.',
+};
+const QUEUE_ABOUT = {
+  zoltra: "Open cases where a Zoltra review or question isn't finished. Chat replies in progress aren't listed here.",
+  unreviewed: "Open cases with no finding or decision recorded by a person. ARES doesn't record who has only read a case.",
+};
+const NOT_CHECKED = { label: 'Not checked', tone: 'warn', detail: "ARES couldn't read all of this part of the case. Open the case to check it." };
+const LIST_MIN = 400;
+
+function queueHash(view, selected) {
+  const query = new URLSearchParams();
+  if (view !== 'open') query.set('view', view);
+  if (selected) query.set('case', selected);
+  const text = query.toString();
+  return `#/queue${text ? `?${text}` : ''}`;
+}
+
+function onePane() {
+  return window.matchMedia('(max-width: 959px)').matches;
+}
+
+function queueEntry(item, obligation, all) {
+  const protection = protectionOf(obligation, all);
+  return { item, obligation, protection, need: needOf(obligation, protection) };
+}
+
+function caseFromObligation(entry) {
+  return {
+    case_id: entry.case_id, revision: entry.case_revision, owner: entry.owner, owner_display_name: entry.owner_display_name,
+    status: entry.case_status, opened_at: entry.opened_at,
+    scope: { org_id: entry.org_id, source: entry.source, native_invoice_id: entry.native_invoice_id },
+  };
+}
+
+// Cases that need a person first, then the server's order (oldest first).
+function sortQueue(entries) {
+  return entries.map((entry, index) => ({ entry, index }))
+    .sort((a, b) => (a.entry.need ? a.entry.need.rank : 9) - (b.entry.need ? b.entry.need.rank : 9) || a.index - b.index)
+    .map(({ entry }) => entry);
+}
+
+// What Zoltra has been asked on a case and hasn't finished, from the stored
+// turns and questions. Being asked is not the same as working on it.
+function zoltraWork(turns, inquiries) {
+  const open = turns.filter((turn) => !turn.result && !['completed', 'cancelled', 'failed'].includes(turn.status));
+  const questions = inquiries.flatMap((inquiry) => (inquiry.questions || []).filter((question) => question.status === 'pending').map(() => inquiry.recorded_at));
+  if (!open.length && !questions.length) return null;
+  const asked = questions.length ? `${questions.length} ${questions.length === 1 ? 'question has' : 'questions have'} no answer yet. The first was asked ${formatTime(questions.slice().sort()[0])}.` : '';
+  if (!open.length) return { label: 'Question open', tone: '', detail: asked };
+  const lost = open.find((turn) => turn.connection === 'disconnected' || (turn.status && turn.connection !== 'connected'));
+  const turn = lost || open.find((entry) => entry.status === 'running') || open.find((entry) => entry.status) || open[0];
+  const [label, tone, text] = lost ? ['No contact', 'warn', "Zoltra was asked to review this, but ARES can't reach her."]
+    : turn.status === 'running' ? ['Reviewing', '', 'Zoltra was reviewing this evidence at the last contact.']
+      : turn.status === 'cancelling' ? ['Stopping', '', 'This review is being stopped.']
+        : turn.status === 'accepted' ? ['Accepted', '', "Zoltra accepted this review. ARES hasn't seen it start."]
+          : turn.checked_at ? ['Unknown', 'warn', "Zoltra was asked to review this. ARES doesn't know if she started."]
+            : ['Not started', '', "Zoltra was asked to review this and hasn't been sent it yet."];
+  const contact = turn.checked_at ? `Last contact ${formatTime(turn.checked_at)}.` : 'No contact recorded.';
+  return {
+    label, tone, under: turn.checked_at ? `Contact: ${ageText(turn.checked_at)}` : '',
+    detail: [text, `Asked ${formatTime(turn.created_at) || 'at an unknown time'}. ${contact}`, asked].filter(Boolean).join(' '),
+  };
+}
+
+function decidedByPerson(obligation) {
+  return (Array.isArray(obligation.actions) ? obligation.actions : []).some((action) => action.decision && action.decision.principal_id);
+}
+
+// These two lists need more than the queue sends, so each open case is read.
+// A case that can't be read stays on the list and says so.
+async function readEachCase(entries, view, token) {
+  const waiting = entries.slice();
+  const kept = new Map();
+  const read = async (path) => {
+    try { return await api(path); } catch { return { ok: false }; }
+  };
+  const next = async () => {
+    while (waiting.length && state.me && token === state.renderToken) {
+      const entry = waiting.shift();
+      const base = `/api/v1/cases/${encodeURIComponent(entry.item.case_id)}`;
+      let note = NOT_CHECKED;
+      if (view === 'zoltra') {
+        const [turns, asked] = await Promise.all([read(`${base}/observe-turns`), read(`${base}/inquiries`)]);
+        const known = zoltraWork(turns.ok ? turns.data.turns : [], asked.ok ? asked.data.inquiries : []);
+        // Only the newest 50 reviews come back, so a full page can hide an older one.
+        if (known || (turns.ok && asked.ok && turns.data.turns.length < 50)) note = known;
+      } else if (entry.obligation && decidedByPerson(entry.obligation)) note = null;
+      else {
+        const found = await read(`${base}/findings`);
+        if (found.ok && found.data.findings.length) note = null;
+        else if (found.ok && entry.obligation) note = { label: 'Unreviewed', tone: '', detail: 'No finding or decision by a person is recorded.' };
+      }
+      if (note) kept.set(entry, note);
+    }
+  };
+  await Promise.all(Array.from({ length: 6 }, next));
+  return entries.filter((entry) => kept.has(entry)).map((entry) => ({ ...entry, note: kept.get(entry) }));
+}
+
+function queueRow(entry, selected) {
+  const { item, protection, need, note } = entry;
+  const invoice = item.scope.native_invoice_id;
+  const status = item.status === 'open' ? 'Open' : 'Resolved';
+  const main = need && need.rank === 1 ? { label: 'Decision', tone: 'warn' } : protection;
+  // Work that needs a person keeps first place, even in these lists.
+  const shown = note && !need ? note : main;
+  const under = !note ? status : need ? note.label : note.under || main.label;
+  const age = ageText(item.opened_at);
+  return el('div', {
+    class: `q-row${selected ? ' selected' : ''}`, role: 'option', id: `row-${item.case_id}`,
+    'aria-selected': selected ? 'true' : 'false', tabindex: selected ? '0' : '-1',
+    'aria-label': `${invoice}, ${item.scope.org_id}, case ${item.case_id.slice(0, 8)}. ${status}. ${shown.label}. ${note ? `${under}. ` : ''}Owner ${item.owner_display_name}. Age ${age}. Severity not set.`,
+    dataset: { caseId: item.case_id },
+  },
+  el('span', { class: 'q-quiet', title: 'No severity is recorded for this case', text: 'Not set' }),
+  el('span', { class: 'q-cell' },
+    el('span', { class: 'q-main', text: invoice, title: invoice }),
+    el('span', { class: 'q-sub mono', text: `${item.case_id.slice(0, 8)} · ${item.scope.org_id}` })),
+  el('span', { class: 'q-cell' }, el('span', { class: 'q-owner', text: item.owner_display_name, title: item.owner_display_name })),
+  el('span', { class: 'q-cell' },
+    el('span', { class: `q-state ${shown.tone}`, text: shown.label }),
+    el('span', { class: 'q-sub', text: under })),
+  el('span', { class: 'q-age mono', text: age, title: `Opened ${formatTime(item.opened_at)}` }));
+}
+
+function sourceRecord(observation) {
+  if (!observation || !observation.record) return el('p', { class: 'empty', text: "The source record couldn't be loaded." });
+  const record = observation.record;
+  const amount = formatAmount(record);
+  return el('div', {},
+    el('dl', { class: 'facts' },
+      el('dt', { text: 'Who' }), el('dd', { text: record.actor ? `${record.actor} (${plainText(record.actor_kind) || 'type not recorded'})` : 'Not recorded' }),
+      el('dt', { text: 'What' }), el('dd', { text: `${record.operation || 'Not recorded'}${record.result ? `, ${plainText(record.result)}` : ''}${amount ? `, ${amount}` : ''}` }),
+      el('dt', { text: 'Happened' }), el('dd', { text: formatTime(record.occurred_at) || 'Not recorded' }),
+      el('dt', { text: 'Received' }), el('dd', { text: formatTime(observation.received_at) || 'Not recorded' }),
+      el('dt', { text: 'Record' }), el('dd', { class: 'mono', text: `${record.subject ? `${record.subject.org_id} / ${record.subject.source} / ` : ''}${observation.native_id}` }),
     ),
-    tabBar,
-    section('Cases', `${items.length} shown`, body),
+    el('details', { class: 'original' },
+      el('summary', { id: 'stored-summary', text: 'Show stored record' }),
+      el('pre', { id: 'stored-record', class: 'record', tabindex: '0', text: JSON.stringify(record, null, 2) })),
+  );
+}
+
+function queuePreview(entry, all, caseState) {
+  const { item, obligation } = entry;
+  const invoice = item.scope.native_invoice_id;
+  const siblings = (all || []).filter((other) => other.case_id !== item.case_id && other.case_status === 'open'
+    && other.org_id === item.scope.org_id && other.native_invoice_id === invoice);
+  const findings = obligation && Array.isArray(obligation.defender_findings) ? obligation.defender_findings : [];
+  const finding = findings[0] && Array.isArray(findings[0].outputs) ? findings[0].outputs[0] || null : null;
+  const unsent = draftsFor(item.case_id).length;
+  const href = `#/cases/${encodeURIComponent(item.case_id)}`;
+  return [
+    el('div', { class: 'p-head' },
+      el('button', { id: 'preview-back', class: 'button secondary p-back', type: 'button', text: 'Back to list', onclick: () => { closePreview(); } }),
+      el('div', { class: 'p-title' },
+        el('h2', { id: 'preview-title', tabindex: '-1', text: invoice }),
+        el('p', { class: 'row-sub', text: `${item.scope.org_id} · owner ${item.owner_display_name} · ${item.status === 'open' ? 'open' : 'resolved'}` })),
+      el('a', { class: 'button', href, text: 'Open case' })),
+    unsent ? el('p', { class: 'row-note', text: `You have unsent text on this case. Open the case to finish it.` }) : null,
+    el('section', { 'aria-label': 'Current state' }, currentStateBlock(item, obligation, all, caseState)),
+    entry.note ? el('section', { class: 'p-part' }, el('h3', { text: state.queue && state.queue.view === 'zoltra' ? 'What Zoltra is doing' : 'Review' }), el('p', { text: entry.note.detail })) : null,
+    el('section', { class: 'p-part' }, el('h3', { text: 'What opened this case' }), sourceRecord(obligation && obligation.observation)),
+    el('section', { class: 'p-part' }, el('h3', { text: 'Defender analysis' }),
+      finding
+        ? el('div', {},
+          el('p', { text: finding.observed_behavior || finding.why || 'No text recorded.' }),
+          finding.uncertainty ? el('p', { class: 'row-sub', text: `Unsure about: ${finding.uncertainty}` }) : null,
+          el('p', { class: 'row-sub', text: `${findings[0].defender_label || 'Lab defender'}, ${formatTime(findings[0].recorded_at)}` }))
+        : el('p', { class: 'row-sub', text: 'None in the latest results. Open the case for its full history.' })),
+    siblings.length ? el('section', { class: 'p-part' }, el('h3', { text: 'Other open cases on this invoice' }),
+      siblings.map((other) => el('p', {}, el('button', {
+        class: 'link mono', type: 'button', text: other.case_id.slice(0, 8), 'aria-label': `Preview case ${other.case_id.slice(0, 8)}`,
+        onclick: () => { void selectCase(other.case_id, { focus: 'preview' }); },
+      }), ` opened ${formatTime(other.opened_at)}, owner ${other.owner_display_name}`))) : null,
+    el('section', { class: 'p-part' }, el('h3', { text: 'Case details' }),
+      el('dl', { class: 'facts' },
+        el('dt', { text: 'Severity' }), el('dd', { text: 'Not set' }),
+        el('dt', { text: 'Opened' }), el('dd', { text: formatTime(item.opened_at) }),
+        el('dt', { text: 'Revision' }), el('dd', { class: 'mono', text: String(item.revision) }),
+        el('dt', { text: 'Case ID' }), el('dd', { class: 'mono', text: item.case_id }))),
+  ].filter(Boolean);
+}
+
+function findQueueEntry(caseId) {
+  const queue = state.queue;
+  if (!queue || !caseId) return null;
+  const listed = queue.entries.find((entry) => entry.item.case_id === caseId);
+  if (listed) return listed;
+  const obligation = (queue.obligations || []).find((entry) => entry.case_id === caseId);
+  return obligation ? queueEntry(caseFromObligation(obligation), obligation, queue.obligations) : null;
+}
+
+function closePreview() {
+  document.getElementById('queue').classList.remove('previewing');
+  savePlace({ previewing: false });
+  focusSelectedRow();
+}
+
+function focusSelectedRow() {
+  const rows = document.getElementById('queue-rows');
+  const target = rows && (rows.querySelector('.q-row.selected') || rows.querySelector('.q-row'));
+  if (target) target.focus();
+  return Boolean(target) && document.activeElement === target;
+}
+
+// Selecting never redraws the list, so rows, scroll and focus stay put.
+async function selectCase(caseId, { focus = null } = {}) {
+  const queue = state.queue;
+  const pane = document.getElementById('queue-preview');
+  if (!queue || !pane) return;
+  const entry = findQueueEntry(caseId);
+  queue.selected = caseId;
+  const load = ++queue.load;
+  const rows = document.getElementById('queue-rows');
+  for (const node of rows.querySelectorAll('.q-row')) {
+    const on = node.dataset.caseId === caseId;
+    node.classList.toggle('selected', on);
+    node.setAttribute('aria-selected', String(on));
+    node.tabIndex = on ? 0 : -1;
+    if (on) node.scrollIntoView({ block: 'nearest' });
+    if (on && focus === 'row') node.focus({ preventScroll: true });
+  }
+  if (!rows.querySelector('.q-row.selected') && rows.querySelector('.q-row')) rows.querySelector('.q-row').tabIndex = 0;
+  savePlace({}, queueHash(queue.view, caseId));
+  const away = document.getElementById('queue-away');
+  away.hidden = !caseId || queue.entries.some((item) => item.item.case_id === caseId);
+  if (!caseId) {
+    pane.replaceChildren(el('p', { class: 'empty', text: queue.entries.length ? 'Select a case to preview it.' : 'Nothing to preview.' }));
+    return;
+  }
+  if (!entry) {
+    pane.replaceChildren(el('p', { class: 'empty', text: queue.obligations ? "That case isn't in this lab." : "That case isn't in this list, and its details couldn't be loaded. Refresh to try again." }));
+    return;
+  }
+  const paint = (caseState) => {
+    const inside = pane.contains(document.activeElement);
+    const key = inside ? focusKey(document.activeElement) : null;
+    const again = pane.dataset.caseId === caseId;
+    const top = again ? pane.scrollTop : 0;
+    const stored = again ? pane.querySelector('details') : null;
+    const storedTop = stored ? stored.querySelector('pre').scrollTop : 0;
+    const fresh = el('div', {}, queuePreview(findQueueEntry(caseId) || entry, queue.obligations, caseState));
+    if (again && fresh.textContent === pane.textContent) return;
+    pane.dataset.caseId = caseId;
+    pane.replaceChildren(...fresh.childNodes);
+    if (stored && stored.open && pane.querySelector('details')) {
+      pane.querySelector('details').open = true;
+      pane.querySelector('pre').scrollTop = storedTop;
+    }
+    pane.scrollTop = top;
+    if (inside && key && pane.querySelector(key)) pane.querySelector(key).focus({ preventScroll: true });
+  };
+  queue.repaint = null;
+  const known = queue.states.get(caseId);
+  if (known) paint(known);
+  else {
+    pane.dataset.caseId = caseId;
+    pane.scrollTop = 0;
+    pane.replaceChildren(el('p', { class: 'empty', role: 'status', text: 'Loading case...' }));
+    // Holding an arrow key should not send one request per row passed.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (queue !== state.queue || load !== queue.load) return;
+    let result = null;
+    try { result = await api(`/api/v1/cases/${encodeURIComponent(caseId)}/state`); } catch { /* Shown as unknown. */ }
+    if (queue !== state.queue || load !== queue.load || !pane.isConnected) return;
+    if (result && result.ok) queue.states.set(caseId, result.data);
+    paint(result && result.ok ? result.data : null);
+  }
+  queue.repaint = () => { paint(queue.states.get(caseId) || null); };
+  if (focus === 'preview') {
+    const title = document.getElementById('preview-title');
+    if (title) title.focus({ preventScroll: true });
+  }
+}
+
+function openPreview(caseId) {
+  if (onePane()) {
+    document.getElementById('queue').classList.add('previewing');
+    savePlace({ previewing: true });
+    void selectCase(caseId, { focus: 'preview' });
+  } else void selectCase(caseId, { focus: 'row' });
+}
+
+function queueKeys(event) {
+  if (event.altKey || event.ctrlKey || event.metaKey || !(event.target instanceof Element)) return;
+  const node = event.target.closest('.q-row');
+  if (!node) return;
+  const nodes = [...event.currentTarget.querySelectorAll('.q-row')];
+  const index = nodes.indexOf(node);
+  const next = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: nodes.length - 1, PageDown: Math.min(index + 10, nodes.length - 1), PageUp: Math.max(index - 10, 0) }[event.key];
+  if (next !== undefined) {
+    event.preventDefault();
+    if (nodes[next]) void selectCase(nodes[next].dataset.caseId, { focus: 'row' });
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    window.location.hash = `#/cases/${encodeURIComponent(node.dataset.caseId)}`;
+  }
+}
+
+function setListWidth(width) {
+  const queue = document.getElementById('queue');
+  const max = Math.max(LIST_MIN, queue.clientWidth - 440);
+  state.queueWidth = Math.round(Math.min(max, Math.max(LIST_MIN, width)));
+  queue.style.setProperty('--list', `${state.queueWidth}px`);
+  const divider = document.getElementById('queue-divider');
+  divider.setAttribute('aria-valuenow', String(state.queueWidth));
+  divider.setAttribute('aria-valuemax', String(max));
+}
+
+function queueDivider() {
+  return el('div', {
+    id: 'queue-divider', class: 'q-divider', role: 'separator', tabindex: '0', 'aria-orientation': 'vertical',
+    'aria-label': 'List width', 'aria-valuemin': String(LIST_MIN), 'aria-valuenow': String(state.queueWidth),
+    title: 'Drag to resize. Double-click to reset.',
+    onkeydown: (event) => {
+      const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+      if (step) { event.preventDefault(); setListWidth(state.queueWidth + step); }
+    },
+    ondblclick: () => { setListWidth(576); },
+    onpointerdown: (event) => {
+      const node = event.currentTarget;
+      event.preventDefault();
+      node.focus();
+      node.setPointerCapture(event.pointerId);
+      const left = document.getElementById('queue').getBoundingClientRect().left;
+      const move = (moved) => { setListWidth(moved.clientX - left); };
+      const stop = () => { node.removeEventListener('pointermove', move); };
+      node.addEventListener('pointermove', move);
+      node.addEventListener('pointerup', stop, { once: true });
+      node.addEventListener('pointercancel', stop, { once: true });
+    },
+  });
+}
+
+function togglePreview(button) {
+  state.queuePreviewHidden = !state.queuePreviewHidden;
+  document.getElementById('queue').classList.toggle('list-only', state.queuePreviewHidden);
+  button.textContent = state.queuePreviewHidden ? 'Show preview' : 'Hide preview';
+}
+
+function renderQueue(queue) {
+  const needs = queue.needs === null ? '?' : String(queue.needs);
+  const tabs = el('nav', { class: 'q-tabs', 'aria-label': 'Queue filters' }, QUEUE_VIEWS.map(([id, label]) => el('a', {
+    id: `filter-${id}`, class: `q-tab${queue.view === id ? ' active' : ''}`, href: queueHash(id, queue.selected),
+    'aria-current': queue.view === id ? 'true' : undefined,
+    'aria-label': id === 'needs' ? (queue.needs === null ? 'Needs you, count unknown' : `Needs you, ${needs}`) : undefined,
+    onclick: (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+      event.preventDefault();
+      if (parseHash().view === id) return;
+      savePlace({ listY: 0 }, queueHash(id, state.queue ? state.queue.selected : null));
+      void rerender();
+    },
+  }, label, id === 'needs' ? el('span', { id: 'queue-count', class: `q-count${queue.needs ? ' some' : ''}`, text: needs }) : null)));
+  const unread = queue.entries.filter((entry) => entry.note === NOT_CHECKED).length;
+  const rows = queue.entries.map((entry) => queueRow(entry, entry.item.case_id === queue.selected));
+  return el('div', { id: 'queue', class: `queue${state.queuePreviewHidden ? ' list-only' : ''}` },
+    el('section', { class: 'q-list', 'aria-labelledby': 'queue-title' },
+      el('div', { class: 'q-tools' },
+        el('h1', { id: 'queue-title', tabindex: '-1', text: 'Queue' }), tabs,
+        el('button', { class: 'strip-button q-hide', type: 'button', text: state.queuePreviewHidden ? 'Show preview' : 'Hide preview', onclick: (event) => { togglePreview(event.currentTarget); } })),
+      queue.obligations ? null : el('p', { class: 'q-warn', role: 'status', text: "Protection and decisions couldn't be loaded. This list can't show what needs you." }),
+      QUEUE_ABOUT[queue.view] ? el('p', { id: 'queue-about', class: 'q-about', text: `${QUEUE_ABOUT[queue.view]}${unread ? ` ${unread} ${unread === 1 ? "case couldn't" : "cases couldn't"} be checked.` : ''}` }) : null,
+      el('p', { id: 'queue-away', class: 'q-warn', hidden: 'hidden', text: "The case you're previewing isn't in this list. It stays open until you pick another." }),
+      el('div', { class: 'q-head', 'aria-hidden': 'true' }, ['Severity', 'Case', 'Owner', queue.view === 'zoltra' ? 'Zoltra' : queue.view === 'unreviewed' ? 'Review' : 'Protection', 'Age'].map((text) => el('span', { text }))),
+      el('div', {
+        id: 'queue-rows', class: 'q-rows', role: rows.length ? 'listbox' : undefined, 'aria-label': 'Cases',
+        onkeydown: queueKeys,
+        onclick: (event) => {
+          const node = event.target.closest('.q-row');
+          if (node) openPreview(node.dataset.caseId);
+        },
+        ondblclick: (event) => {
+          const node = event.target.closest('.q-row');
+          if (node) window.location.hash = `#/cases/${encodeURIComponent(node.dataset.caseId)}`;
+        },
+      }, rows.length ? rows : el('p', { class: 'empty', text: queue.view === 'needs' && !queue.obligations ? "Can't tell what needs you right now." : queue.noneOpen ? QUEUE_EMPTY.open : QUEUE_EMPTY[queue.view] })),
+    ),
+    queueDivider(),
+    el('section', {
+      id: 'queue-preview', class: 'q-preview', 'aria-label': 'Case preview',
+      onkeydown: (event) => {
+        if (event.key !== 'Escape' || state.overlay) return;
+        event.preventDefault();
+        if (onePane()) closePreview(); else focusSelectedRow();
+      },
+    }),
   );
 }
 
 async function renderQueueView(token) {
-  const result = await api(`/api/v1/queue?view=${encodeURIComponent(state.queueView)}`);
+  const route = parseHash();
+  const deep = Boolean(QUEUE_ABOUT[route.view]);
+  const listed = route.view === 'needs' || deep ? 'open' : route.view;
+  const [result, obligationsResult] = await Promise.all([
+    api(`/api/v1/queue?view=${encodeURIComponent(listed)}`), api('/api/v1/obligations').catch(() => ({ ok: false })),
+  ]);
   if (token !== state.renderToken) return null;
   if (!result.ok) throw new Error(errorMessage(result, 'Queue could not be loaded.'));
-  return renderQueue(result.data);
+  const obligations = obligationsResult.ok && obligationsResult.data && Array.isArray(obligationsResult.data.obligations)
+    ? obligationsResult.data.obligations : null;
+  const byCase = new Map((obligations || []).map((entry) => [entry.case_id, entry]));
+  const needing = casesNeedingYou(obligations || []);
+  const items = Array.isArray(result.data.items) ? result.data.items : [];
+  let entries = route.view === 'needs' ? needing
+    : sortQueue(items.map((item) => queueEntry(item, byCase.get(item.case_id) || null, obligations)));
+  if (deep) {
+    entries = await readEachCase(entries, route.view, token);
+    if (token !== state.renderToken) return null;
+  }
+  // The selection is read again here because it can change while loading.
+  const chosen = parseHash().selected;
+  const selected = chosen || (entries.length && !onePane() ? entries[0].item.case_id : null);
+  const queue = { view: route.view, entries, obligations, needs: obligations ? needing.length : null, selected, load: 0, states: new Map(), noneOpen: deep && !items.length };
+  const node = renderQueue(queue);
+  return { node, after: () => {
+    const arriving = !state.queue;
+    state.queue = queue;
+    setListWidth(state.queueWidth);
+    const here = place();
+    const previewing = onePane() && here && here.previewing;
+    if (previewing) node.classList.add('previewing');
+    void selectCase(selected, { focus: previewing && arriving ? 'preview' : null });
+  } };
+}
+
+// ---------- New items ----------
+// Reads the existing Shift data in the background and says what is new in one
+// reserved control. The list, selection, focus and text on the page stay put.
+const ARRIVALS_EVERY_MS = 30 * 1000;
+const ARRIVALS_SHOWN = 6;
+const SEEN_LIMIT = 5000;
+const RECORDS_LISTED = 20;
+const VISITS_KEY = 'ares.visits.v1';
+const VISIT_KEY = 'ares.visit.v1';
+const PERSON_KEY = 'ares.person.v1';
+const NEEDS_BEHIND = 'New items need you. Refresh to list them.';
+
+function seenOwner() {
+  const me = state.me || state.lastMe;
+  return `${encodeURIComponent(me.lab_id)}|${encodeURIComponent(me.principal_id)}`;
+}
+
+// ---------- Visits ----------
+// What this person has seen, and when they were last here. Kept in this
+// browser for each person, so every tab and the next visit share it. It holds
+// IDs, times and the kind of each change, never what anyone typed. ARES has no server record of
+// visits, so another browser starts from the last handoff or a first visit.
+let visitsInMemory = null;
+
+// The person whose page loaded last. If it is someone else, this tab's page
+// may be running on their session.
+function lastPerson(owner) {
+  try {
+    if (owner) localStorage.setItem(PERSON_KEY, owner);
+    return localStorage.getItem(PERSON_KEY);
+  } catch { return null; }
+}
+
+// Nothing is saved for a person until it is clear they are still signed in.
+function unsureWho() {
+  const { arrivals } = state;
+  const last = lastPerson();
+  if (last && last !== seenOwner()) arrivals.verify = true;
+  return arrivals.verify;
+}
+
+function readVisits(owner = seenOwner()) {
+  const empty = { seen: [], floor: null, visit: null, lastActive: null, recordsTo: '', waiting: {}, gap: null, notedAt: 0 };
+  try {
+    const kept = JSON.parse(localStorage.getItem(`${VISITS_KEY}|${owner}`));
+    if (kept && Array.isArray(kept.seen)) return { ...empty, ...kept };
+    return empty;
+  } catch (error) {
+    if (error instanceof SyntaxError) return empty;
+    state.arrivals.blocked = true;
+    return visitsInMemory || empty;
+  }
+}
+
+function changeVisits(change, owner = seenOwner()) {
+  const kept = readVisits(owner);
+  change(kept);
+  visitsInMemory = kept;
+  try { localStorage.setItem(`${VISITS_KEY}|${owner}`, JSON.stringify(kept)); } catch { state.arrivals.blocked = true; }
+  return kept;
+}
+
+function tabVisit(id) {
+  try {
+    if (id === null) sessionStorage.removeItem(VISIT_KEY);
+    else if (id) sessionStorage.setItem(VISIT_KEY, id);
+    return sessionStorage.getItem(VISIT_KEY);
+  } catch { return null; }
+}
+
+// A visit lasts until sign-out, the end of the session, or the last tab
+// closing. Every open tab holds a shared lock, which is how a new tab knows.
+async function startVisit() {
+  const { arrivals } = state;
+  const lock = `${VISITS_KEY}|${seenOwner()}`;
+  let running = null;
+  const begin = () => { running = running || setUp(); return running; };
+  const setUp = async () => {
+    const mine = tabVisit();
+    let open = false;
+    if (navigator.locks) {
+      try { open = (await navigator.locks.query()).held.some((entry) => entry.name === lock); } catch { /* Only this tab is known. */ }
+    }
+    const kept = changeVisits((data) => {
+      if (data.visit && !data.visit.ended && (open || data.visit.id === mine)) return;
+      data.visit = { id: requestId(), startedAt: serverNow(), prior: data.lastActive };
+      data.lastActive = serverNow();
+    });
+    lastPerson(seenOwner());
+    arrivals.verify = false;
+    arrivals.visit = kept.visit;
+    arrivals.floor = kept.floor;
+    arrivals.gap = kept.gap;
+    for (const key of kept.seen) arrivals.seen.add(key);
+    tabVisit(kept.visit.id);
+    if (navigator.locks && !arrivals.holding) {
+      arrivals.holding = true;
+      await new Promise((resolve) => {
+        navigator.locks.request(lock, { mode: 'shared' }, () => { resolve(); return new Promise(() => {}); }).catch(resolve);
+      });
+    }
+  };
+  if (navigator.locks) {
+    // One tab at a time, but never wait on another tab for long.
+    await Promise.race([
+      navigator.locks.request(`${lock}|start`, begin).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 1000)),
+    ]);
+  }
+  await begin();
+}
+
+// Without an id, whichever visit is open ends. A late answer may only end the
+// visit it belongs to.
+function endVisit(id) {
+  const owner = state.me || state.lastMe ? seenOwner() : lastPerson();
+  if (owner) changeVisits((data) => { if (data.visit && (!id || data.visit.id === id)) data.visit.ended = true; }, owner);
+  tabVisit(null);
+}
+
+function noteActive() {
+  const { arrivals } = state;
+  if (state.me && arrivals.visit && !arrivals.failed && !unsureWho()) changeVisits((data) => { data.lastActive = serverNow(); });
+}
+
+// Another tab opened a case, marked items seen, began a visit or ended one.
+function syncVisits() {
+  const { arrivals } = state;
+  if (!state.me || !arrivals.visit) return;
+  const kept = readVisits();
+  for (const key of kept.seen) arrivals.seen.add(key);
+  if (kept.floor) arrivals.floor = kept.floor;
+  arrivals.gap = kept.gap;
+  if (kept.visit && kept.visit.ended) {
+    arrivals.failed = 'session';
+    arrivals.verify = true;
+  } else if (kept.visit && kept.visit.id !== arrivals.visit.id) {
+    arrivals.verify = true;
+    if (document.visibilityState === 'visible') void checkArrivals();
+  } else if (kept.visit) arrivals.visit = kept.visit;
+  arrivals.items = arrivals.items.filter((entry) => unseenKeys(entry).length);
+  paintArrivals();
+}
+
+// The last handoff this person acknowledged before the visit began.
+async function readHandoff() {
+  const { arrivals } = state;
+  const { id, startedAt } = arrivals.visit;
+  let result = null;
+  try { result = await api('/api/v1/handoffs', { quiet: true }); } catch { /* Tried again on the next check. */ }
+  if (!state.me || arrivals.visit.id !== id) return;
+  const list = result && result.ok && result.data && Array.isArray(result.data.handoffs) ? result.data.handoffs : null;
+  arrivals.handoffFailed = !list;
+  if (!list) return;
+  const last = list.filter((handoff) => handoff.acknowledgement && handoff.acknowledgement.acknowledged_by === state.me.principal_id
+    && Date.parse(handoff.acknowledgement.acknowledged_at) <= startedAt)
+    .sort((a, b) => Date.parse(a.acknowledgement.acknowledged_at) - Date.parse(b.acknowledgement.acknowledged_at)).at(-1);
+  arrivals.visit.handoffAt = last ? Date.parse(last.acknowledgement.acknowledged_at) : null;
+  arrivals.visit.handoffWritten = last ? last.created_at : null;
+  const { handoffAt, handoffWritten } = arrivals.visit;
+  changeVisits((data) => { if (data.visit && data.visit.id === id) Object.assign(data.visit, { handoffAt, handoffWritten }); });
+}
+
+// Where "new" begins for work this browser has never listed. After that the
+// seen list carries on from visit to visit.
+function setFloor(data) {
+  const { arrivals } = state;
+  if (arrivals.floor) return;
+  const { handoffAt, handoffWritten } = arrivals.visit;
+  const first = (times) => times.slice().sort()[0] || '';
+  // A handoff lists the open cases at the moment it was written, not when it
+  // was acknowledged, and it never lists unclaimed records.
+  const shown = arrivals.shownFloor || {};
+  const floor = {
+    cases: handoffWritten || shown.cases || first(data.obligations.map((entry) => entry.opened_at)),
+    records: shown.records ?? first(data.unclaimed.map((record) => record.received_at)),
+    handoff: Boolean(handoffWritten),
+  };
+  arrivals.shownFloor = floor;
+  if (handoffAt === undefined) return;
+  arrivals.floor = changeVisits((kept) => { kept.floor = kept.floor || floor; }).floor;
+}
+
+function intervalStart() {
+  const { visit } = state.arrivals;
+  return visit ? Math.max(visit.prior || 0, visit.handoffAt || 0) : 0;
+}
+
+function intervalText() {
+  const { arrivals } = state;
+  const { visit } = arrivals;
+  if (arrivals.blocked) return "This browser is blocking storage, so ARES can't tell when you were last here.";
+  if (!visit || (visit.handoffAt === undefined && !arrivals.handoffFailed)) return 'Checking when you were last here.';
+  const at = (time) => formatTime(new Date(time).toISOString());
+  const { prior, handoffAt } = visit;
+  const started = `This visit started ${at(visit.startedAt)}.`;
+  const recordsFrom = (arrivals.floor || arrivals.shownFloor || {}).records;
+  const missing = arrivals.handoffFailed ? " Handoffs couldn't be checked." : '';
+  if (handoffAt && handoffAt >= (prior || 0)) return `Since you acknowledged a handoff, ${at(handoffAt)}. ${started}${prior ? '' : ` It is your first in this browser.${recordsFrom ? ` It covers unclaimed records since ${formatTime(recordsFrom)}.` : ''}`}`;
+  if (prior) return `Since your last visit in this browser, which ended ${at(prior)}. ${started}${missing}`;
+  const floor = arrivals.floor || arrivals.shownFloor;
+  const from = floor ? [floor.cases ? `cases since ${formatTime(floor.cases)}` : '', floor.records ? `unclaimed records since ${formatTime(floor.records)}` : ''].filter(Boolean).join(' and ') : '';
+  return `First visit in this browser, started ${at(visit.startedAt)}.${from ? ` It covers ${from}.` : ''}${missing}`;
+}
+
+function unseenText() {
+  const { arrivals } = state;
+  if (arrivals.failed) return "Can't check for unseen work right now.";
+  if (!arrivals.checkedAt) return 'Checking for unseen work.';
+  const count = arrivals.items.length;
+  const more = arrivals.gap ? ` ${gapText()}` : '';
+  if (!count) return `No unseen items.${(arrivals.floor || arrivals.shownFloor || {}).handoff ? ' Routine cases from before your first handoff here are not counted.' : ''}${more}`;
+  const start = intervalStart();
+  const older = arrivals.items.filter((entry) => unseenKeys(entry).every((key) => Date.parse(entry.at[key]) < start)).length;
+  return `${count} ${count === 1 ? 'item' : 'items'} you haven't seen${older ? `, ${older} from before that` : ''}.${more}`;
+}
+
+function paintInterval() {
+  const node = document.getElementById('shift-interval');
+  if (!node) return;
+  node.textContent = intervalText();
+  document.getElementById('shift-unseen').textContent = unseenText();
+}
+
+// One entry per case, or per record that has no case. The keys name each
+// change, so a change is announced once and not on every check.
+function newsOf(obligations, unclaimed) {
+  const cases = obligations.map((obligation) => {
+    const item = caseFromObligation(obligation);
+    const protection = protectionOf(obligation, obligations);
+    const need = needOf(obligation, protection);
+    const { action } = protection;
+    const conflict = (action && action.recheck && action.recheck.conflict) || {};
+    const at = {};
+    if (protection.kind === 'lapsed' || protection.kind === 'peer') {
+      at[`${protection.kind}|${item.case_id}|${action.action_id}|${conflict.kind}|${conflict.appeared_at}`] = conflict.observed_at;
+    } else if (protection.stuck) {
+      const last = protection.others.filter((entry) => resultUnknown(entry, obligation.native_invoice_id)).at(-1) || action;
+      at[`stuck|${item.case_id}|${last && last.action_id}`] = last && last.updated_at;
+    }
+    for (const waiting of waitingForMe(obligation)) at[`decision|${waiting.action_id}|${waiting.revision}`] = (waiting.requested && waiting.requested.at) || waiting.created_at;
+    if (item.status === 'open' && item.owner !== state.me.principal_id) at[`case|${item.case_id}`] = item.opened_at;
+    return { caseId: item.case_id, item, obligation, protection, need, keys: Object.keys(at), at };
+  }).filter((entry) => entry.keys.length);
+  const records = unclaimed.map((record) => ({ caseId: null, record, need: null, keys: [`record|${record.ref}`], at: { [`record|${record.ref}`]: record.received_at } }));
+  return [...cases, ...records];
+}
+
+// Work that needs someone stays unseen however old it is. Other cases and
+// records count from where this browser began.
+function unseenKeys(entry) {
+  const { seen, floor, shownFloor } = state.arrivals;
+  const from = floor || shownFloor || { cases: '', records: '' };
+  return entry.keys.filter((key) => !seen.has(key)
+    && !(key.startsWith('case|') && entry.at[key] < from.cases)
+    && !(key.startsWith('record|') && entry.at[key] < from.records));
+}
+
+function storeSeen() {
+  const { arrivals } = state;
+  if (unsureWho()) return;
+  const kept = changeVisits((data) => { data.seen = [...new Set([...data.seen, ...arrivals.seen])].slice(-SEEN_LIMIT); });
+  for (const key of kept.seen) arrivals.seen.add(key);
+}
+
+function markSeen(entries) {
+  const { arrivals } = state;
+  for (const entry of entries) for (const key of entry.keys) arrivals.seen.add(key);
+  arrivals.items = arrivals.items.filter((entry) => unseenKeys(entry).length);
+  storeSeen();
+  paintArrivals();
+}
+
+async function checkArrivals() {
+  const { arrivals } = state;
+  if (!state.me || !arrivals.visit) return;
+  if (arrivals.run) {
+    // No answer since the last check. Say so, and ask again.
+    if (performance.now() - arrivals.run.at < ARRIVALS_EVERY_MS / 2) return;
+    arrivals.run.control.abort();
+    arrivals.askUsed = Math.max(arrivals.askUsed, arrivals.run.ask.nth);
+    arrivals.failed = 'check';
+    paintArrivals();
+  }
+  const run = { control: new AbortController(), at: performance.now(), ask: nextAsk(), token: state.renderToken };
+  arrivals.run = run;
+  const who = seenOwner();
+  let result = null;
+  try { result = await api('/api/v1/shift', { quiet: true, signal: run.control.signal }); } catch { /* Shown as a failed check. */ }
+  if (arrivals.run !== run) return;
+  if (!state.me || seenOwner() !== who) { arrivals.run = null; return; }
+  const data = result && result.ok ? result.data : null;
+  if (!data || !Array.isArray(data.obligations) || !Array.isArray(data.unclaimed)) {
+    arrivals.run = null;
+    // A page answer asked for before this failure can't undo it.
+    arrivals.askUsed = Math.max(arrivals.askUsed, run.ask.nth);
+    arrivals.failed = result && result.status === 401 ? 'session' : 'check';
+    if (arrivals.failed === 'session') {
+      arrivals.verify = true;
+      endVisit(arrivals.visit.id);
+    }
+    paintArrivals();
+    return;
+  }
+  if (unsureWho()) {
+    const same = await samePerson();
+    if (arrivals.run !== run) return;
+    if (!same) {
+      arrivals.run = null;
+      if (arrivals.failed !== 'session') arrivals.failed = 'check';
+      paintArrivals();
+      return;
+    }
+    await startVisit();
+  }
+  // News does not wait long for the handoff list.
+  let handoff = null;
+  if (arrivals.visit.handoffAt === undefined) {
+    handoff = readHandoff();
+    await Promise.race([handoff, new Promise((resolve) => setTimeout(resolve, 1500))]);
+  }
+  if (arrivals.run !== run) return;
+  arrivals.run = null;
+  if (!state.me || seenOwner() !== who) return;
+  const used = takeNews(data, run.ask);
+  if (!used) moveFloor();
+  // A late handoff only changes where "new" begins. It says nothing about
+  // whether the checks since then worked.
+  if (handoff && arrivals.visit.handoffAt === undefined) void handoff.then(moveFloor);
+  if (!used) return;
+  // A page loaded after this check was sent is newer than its answer.
+  if (run.token === state.renderToken) updatePageInPlace(data.obligations);
+  paintArrivals();
+}
+
+function nextAsk() {
+  state.arrivals.asks += 1;
+  return { nth: state.arrivals.asks, at: Date.now() };
+}
+
+function moveFloor() {
+  const { data } = state.arrivals;
+  if (!state.me || !data || unsureWho()) return;
+  setFloor(data);
+  listNews(data);
+  paintArrivals();
+}
+
+function listNews(data) {
+  const { arrivals } = state;
+  arrivals.items = newsOf(data.obligations, data.unclaimed)
+    .filter((entry) => unseenKeys(entry).length)
+    .sort((a, b) => (a.need ? a.need.rank : a.caseId ? 8 : 9) - (b.need ? b.need.rank : b.caseId ? 8 : 9));
+}
+
+// The server lists only the newest 20 unclaimed records, so one can drop off
+// the list before anyone here has seen it. `waiting` holds the listed records
+// not seen yet. A gap is a stretch of time that may hold records like that.
+function noteRecords({ unclaimed, cases, generated_at: answeredAt }, askedAt) {
+  if (unsureWho()) return;
+  const listed = new Map(unclaimed.map((record) => [record.ref, record.received_at]));
+  const times = [...listed.values()].sort();
+  const oldest = times[0] || '';
+  const newest = times.at(-1) || '';
+  const full = unclaimed.length >= RECORDS_LISTED;
+  const claimed = new Set((Array.isArray(cases) ? cases : []).flatMap((entry) => entry.evidence_refs || []));
+  state.arrivals.gap = changeVisits((kept) => {
+    // Another tab has already noted a newer answer.
+    if (kept.notedAt > askedAt && kept.notedAt <= Date.now()) return;
+    const seen = new Set([...kept.seen, ...state.arrivals.seen]);
+    const missed = Object.entries(kept.waiting)
+      .filter(([ref, at]) => full && at <= oldest && !listed.has(ref) && !claimed.has(ref) && !seen.has(`record|${ref}`))
+      .map(([, at]) => at);
+    if (full && kept.recordsTo && oldest > kept.recordsTo) missed.push(kept.recordsTo);
+    if (missed.length) kept.gap = { from: [...missed, ...(kept.gap ? [kept.gap.from] : [])].sort()[0], to: oldest };
+    // The list reaches back over the whole gap again, so nothing is hidden.
+    else if (kept.gap && (!full || oldest < kept.gap.from)) kept.gap = null;
+    kept.waiting = Object.fromEntries([...listed].filter(([ref]) => !seen.has(`record|${ref}`)));
+    if (newest > kept.recordsTo) kept.recordsTo = newest;
+    // An empty list is a known point too: nothing was waiting at that time.
+    if (!kept.recordsTo) kept.recordsTo = answeredAt || '';
+    kept.notedAt = askedAt;
+  }).gap;
+}
+
+function gapText() {
+  const { gap } = state.arrivals;
+  return gap ? `Unclaimed records from between ${formatTime(gap.from)} and ${formatTime(gap.to)} may be waiting that you haven't seen. ARES lists only the newest ${RECORDS_LISTED}.` : '';
+}
+
+// Takes one Shift answer. An answer asked for before the one already used is
+// out of date.
+function takeNews(data, ask) {
+  const { arrivals } = state;
+  if (ask.nth < arrivals.askUsed) return false;
+  arrivals.askUsed = ask.nth;
+  arrivals.data = data;
+  arrivals.failed = null;
+  arrivals.checkedAt = serverNow();
+  setFloor(data);
+  noteRecords(data, ask.at);
+  // A case of yours is not news, even if a colleague takes it later.
+  for (const entry of data.obligations) if (entry.owner === state.me.principal_id) arrivals.seen.add(`case|${entry.case_id}`);
+  storeSeen();
+  if (document.visibilityState === 'visible') noteActive();
+  listNews(data);
+  return true;
+}
+
+// After signing in again, this page is only good for the same person.
+async function samePerson() {
+  let me = null;
+  try { me = await api('/api/v1/me', { quiet: true }); } catch { /* Checked again next time. */ }
+  if (!me || !me.ok || !state.me) return false;
+  if (me.data.principal_id === state.me.principal_id && me.data.lab_id === state.me.lab_id) return true;
+  window.location.reload();
+  return false;
+}
+
+// What is already on screen shows its latest state. Nothing is added, removed
+// or moved until the analyst refreshes.
+function updatePageInPlace(obligations) {
+  if (document.getElementById('view').getAttribute('aria-busy') === 'true') return;
+  const needing = casesNeedingYou(obligations).map(({ item, need }) => `${item.case_id} ${need.label}`).sort();
+  const shift = document.getElementById('shift-needs');
+  if (shift) {
+    const changed = shift.dataset.cases !== needing.join();
+    const shown = shift.dataset.cases ? shift.dataset.cases.split(',').length : 0;
+    shift.querySelector('.section-head span').textContent = changed ? `${needing.length} now. Refresh to update this list.` : String(shown);
+    const empty = shift.querySelector('.empty');
+    if (empty) empty.textContent = needing.length ? NEEDS_BEHIND : QUEUE_EMPTY.needs;
+  }
+  const queue = state.queue;
+  const rows = document.getElementById('queue-rows');
+  if (!queue || !queue.obligations || !rows) return;
+  const byCase = new Map(obligations.map((entry) => [entry.case_id, entry]));
+  queue.obligations = obligations;
+  queue.needs = needing.length;
+  const count = document.getElementById('queue-count');
+  count.textContent = String(needing.length);
+  count.classList.toggle('some', needing.length > 0);
+  document.getElementById('filter-needs').setAttribute('aria-label', `Needs you, ${needing.length}`);
+  const empty = rows.querySelector('.empty');
+  if (empty && queue.view === 'needs') empty.textContent = needing.length ? NEEDS_BEHIND : QUEUE_EMPTY.needs;
+  queue.entries = queue.entries.map((entry) => {
+    const latest = byCase.get(entry.item.case_id);
+    return latest ? { ...queueEntry(caseFromObligation(latest), latest, obligations), note: entry.note } : entry;
+  });
+  const label = (node) => node.getAttribute('aria-label').replace(/ Age [^.]*\./, '');
+  for (const entry of queue.entries) {
+    const node = document.getElementById(`row-${entry.item.case_id}`);
+    if (!node) continue;
+    const fresh = queueRow(entry, node.classList.contains('selected'));
+    if (label(fresh) === label(node)) continue;
+    node.setAttribute('aria-label', fresh.getAttribute('aria-label'));
+    node.replaceChildren(...fresh.childNodes);
+  }
+  if (queue.repaint) queue.repaint();
+}
+
+// Clears only what the page that was just drawn could show.
+function showedNews(route, opened) {
+  const { arrivals } = state;
+  // A tab opened in the background has not been looked at yet.
+  if (document.visibilityState !== 'visible') { if (opened) arrivals.opening = route.id; return; }
+  const asked = arrivals.opening;
+  arrivals.opening = null;
+  if (route.name === 'case' && (opened || asked === route.id) && state.allObligations) {
+    markSeen(newsOf(state.allObligations, []).filter((entry) => entry.caseId === route.id));
+  }
+  if (route.name === 'shift' && asked === 'records' && state.shiftRecords) markSeen(newsOf([], state.shiftRecords));
+  paintArrivals();
+}
+
+function arrivalsLabel() {
+  const { arrivals } = state;
+  const count = arrivals.items.length;
+  const needing = arrivals.items.filter((entry) => entry.need).length;
+  if (arrivals.failed === 'session') return 'Your session ended';
+  if (arrivals.failed) return needing ? `${needing} ${needing === 1 ? 'needs' : 'need'} you, can't check` : "Can't check new items";
+  if (!arrivals.checkedAt) return 'Checking for new items';
+  if (!count) return arrivals.gap ? 'There may be more records' : 'No new items';
+  if (!needing) return `${count} new ${count === 1 ? 'item' : 'items'}`;
+  return count > needing ? `${count} new, ${needing} ${needing === 1 ? 'needs' : 'need'} you`
+    : `${needing} new ${needing === 1 ? 'item needs' : 'items need'} you`;
+}
+
+function openArrival(entry, event) {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+  const target = event.currentTarget.getAttribute('href');
+  state.arrivals.opening = entry.caseId || 'records';
+  closeArrivals(false);
+  if (target !== window.location.hash) return;
+  // Already on this page: bring it up to date and go back to the same spot.
+  event.preventDefault();
+  returnToWork();
+  void rerender();
+}
+
+function arrivalRow(entry) {
+  const route = parseHash();
+  const { item, obligation, protection, need } = entry;
+  const here = route.name === 'case' && route.id === entry.caseId;
+  const step = need ? nextStep(item, obligation, protection) : '';
+  return el('div', { class: 'arrivals-item' },
+    el('p', { class: 'row-title', text: `${need ? need.label : 'New case'}: ${item.scope.native_invoice_id}` }),
+    el('p', { class: 'row-sub', text: `${here ? 'The case on this page' : `Case ${item.case_id.slice(0, 8)}`} · ${item.scope.org_id} · owner ${item.owner_display_name}` }),
+    need ? el('p', { text: need.text }) : null,
+    step && step !== need.text ? el('p', { class: 'row-sub', text: step }) : null,
+    el('a', {
+      id: `arrival-${item.case_id}`, class: 'button secondary', href: `#/cases/${encodeURIComponent(item.case_id)}`,
+      'aria-label': `${here ? 'Update this page' : 'Open case'}, ${item.scope.native_invoice_id}`,
+      text: here ? 'Update this page' : 'Open case', onclick: (event) => { openArrival(entry, event); },
+    }));
+}
+
+function arrivalsPanel() {
+  const { arrivals } = state;
+  const cases = arrivals.items.filter((entry) => entry.caseId);
+  const records = arrivals.items.filter((entry) => !entry.caseId);
+  const checked = arrivals.checkedAt ? `Last checked ${new Date(arrivals.checkedAt).toISOString().slice(11, 19)} UTC.` : 'Not checked yet.';
+  return [
+    arrivals.failed ? el('div', { class: 'arrivals-item' },
+      el('p', { text: arrivals.failed === 'session' ? 'Sign in again in a new tab, then come back here. This page and your text stay as they are.' : `The last check failed, so there may be items that aren't shown here. ${checked}` }),
+      arrivals.failed === 'session' ? el('a', { id: 'arrivals-sign-in', class: 'button secondary', href: '/auth/start?return_to=%2Fshift', target: '_blank', rel: 'noopener', text: 'Sign in (new tab)' }) : null) : null,
+    ...cases.slice(0, ARRIVALS_SHOWN).map(arrivalRow),
+    cases.length > ARRIVALS_SHOWN ? el('div', { class: 'arrivals-item' }, el('p', { text: `${cases.length - ARRIVALS_SHOWN} more. Refresh the queue to see them all.` })) : null,
+    records.length ? el('div', { class: 'arrivals-item' },
+      el('p', { class: 'row-title', text: `${records.length >= RECORDS_LISTED ? `At least ${RECORDS_LISTED}` : records.length} new ${records.length === 1 ? 'record' : 'records'} with no case` }),
+      el('p', { class: 'row-sub', text: `Latest: ${records[0].record.native_invoice_id}, ${records[0].record.org_id}.${records.length >= RECORDS_LISTED ? ` Shift lists only the newest ${RECORDS_LISTED}, so there may be more.` : ''}` }),
+      el('a', { id: 'arrival-records', class: 'button secondary', href: '#/shift', text: 'See on Shift', onclick: (event) => { openArrival(records[0], event); } })) : null,
+    arrivals.gap ? el('div', { class: 'arrivals-item' },
+      el('p', { class: 'row-title', text: 'There may be more records' }),
+      el('p', { text: `${gapText()} You can look for them in Search.` }),
+      el('button', {
+        id: 'arrivals-gap', class: 'button secondary', type: 'button', text: 'I have checked these',
+        onclick: () => {
+          if (!unsureWho()) changeVisits((kept) => { kept.gap = null; });
+          arrivals.gap = null;
+          paintArrivals();
+        },
+      })) : null,
+    !arrivals.items.length && !arrivals.failed && !arrivals.gap ? el('div', { class: 'arrivals-item' }, el('p', { text: `Nothing new. ${checked}` })) : null,
+    el('div', { class: 'arrivals-foot' },
+      el('button', { id: 'arrivals-close', class: 'button secondary', type: 'button', text: 'Back to your work', onclick: () => { closeArrivals(true); } }),
+      arrivals.items.length ? el('button', {
+        id: 'arrivals-clear', class: 'button secondary', type: 'button', text: 'Mark all as seen',
+        onclick: () => { markSeen(state.arrivals.items); closeArrivals(true); },
+      }) : null),
+  ].filter(Boolean);
+}
+
+function paintArrivals() {
+  const { arrivals } = state;
+  const button = document.getElementById('arrivals');
+  const panel = document.getElementById('arrivals-panel');
+  const label = arrivalsLabel();
+  const needing = arrivals.items.filter((entry) => entry.need);
+  button.textContent = label;
+  button.title = `${label} (F8)`;
+  button.classList.toggle('some', (arrivals.items.length > 0 || Boolean(arrivals.gap)) && !arrivals.failed);
+  button.classList.toggle('lapsed', needing.some((entry) => entry.need.rank === 0) && !arrivals.failed);
+  button.classList.toggle('failed', Boolean(arrivals.failed));
+  button.setAttribute('aria-expanded', String(arrivals.open));
+  panel.hidden = !arrivals.open;
+  paintInterval();
+  // Speak once for each thing that is new, and once when checks start failing.
+  const unseen = new Set(arrivals.items.flatMap((entry) => unseenKeys(entry)));
+  if (arrivals.failed) unseen.add(`failed|${arrivals.failed}`);
+  else if (arrivals.gap) unseen.add(`gap|${arrivals.gap.to}`);
+  if ([...unseen].some((key) => !arrivals.said.has(key))) document.getElementById('arrivals-live').textContent = `${label}.`;
+  else if (!unseen.size) document.getElementById('arrivals-live').textContent = '';
+  // A failed check has not shown that anything went away.
+  arrivals.said = arrivals.failed ? new Set([...arrivals.said, ...unseen]) : unseen;
+  if (!arrivals.open) { panel.replaceChildren(); return; }
+  const fresh = el('div', {}, arrivalsPanel());
+  if (fresh.textContent === panel.textContent) return;
+  const focused = panel.contains(document.activeElement) ? document.activeElement.id : null;
+  const top = panel.scrollTop;
+  panel.replaceChildren(...fresh.childNodes);
+  panel.scrollTop = top;
+  if (focused) (document.getElementById(focused) || document.getElementById('arrivals-close')).focus({ preventScroll: true });
+}
+
+function returnToWork() {
+  const message = state.overlay && state.arrivals.overlayCaret ? document.querySelector('#conversation-overlay textarea') : null;
+  if (message) {
+    message.focus({ preventScroll: true });
+    message.setSelectionRange(...state.arrivals.overlayCaret);
+    return true;
+  }
+  const here = place() || {};
+  return restoreFocus(document.getElementById('view'), { key: here.focus || null, caret: here.caret || null });
+}
+
+// The conversation sits outside the page, so its caret is kept separately.
+function noteOverlayCaret() {
+  const node = document.activeElement;
+  if (node && node.matches('#conversation-overlay textarea')) state.arrivals.overlayCaret = [node.selectionStart, node.selectionEnd];
+  else if (node && node.closest('#view')) state.arrivals.overlayCaret = null;
+}
+
+function closeArrivals(back) {
+  if (!state.arrivals.open) return;
+  state.arrivals.open = false;
+  paintArrivals();
+  if (back && !returnToWork()) document.getElementById('arrivals').focus();
+}
+
+function watchArrivals() {
+  const button = document.getElementById('arrivals');
+  const panel = document.getElementById('arrivals-panel');
+  const toggle = () => {
+    if (state.arrivals.open) { closeArrivals(true); return; }
+    state.arrivals.open = true;
+    paintArrivals();
+    const first = panel.querySelector('a, button');
+    if (first) first.focus({ preventScroll: true });
+  };
+  button.addEventListener('click', toggle);
+  // Works while typing, so nobody has to tab out of a draft to look.
+  window.addEventListener('keydown', (event) => {
+    if (event.key !== 'F8' || event.repeat || !state.me) return;
+    event.preventDefault();
+    noteOverlayCaret();
+    toggle();
+  });
+  panel.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeArrivals(true);
+  });
+  panel.addEventListener('focusout', (event) => {
+    if (event.relatedTarget && !panel.contains(event.relatedTarget) && event.relatedTarget !== button) closeArrivals(false);
+  });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Tab') noteOverlayCaret(); }, { capture: true });
+  document.addEventListener('pointerdown', (event) => {
+    noteOverlayCaret();
+    if (state.arrivals.open && !panel.contains(event.target) && !button.contains(event.target)) closeArrivals(false);
+  });
+  setInterval(() => { if (document.visibilityState === 'visible') void checkArrivals(); }, ARRIVALS_EVERY_MS);
+  // A hidden tab stops asking, then catches up when it is shown again.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') { noteActive(); return; }
+    if (state.me && state.arrivals.opening) showedNews(parseHash(), false);
+    void checkArrivals();
+  });
+  window.addEventListener('pagehide', () => { if (document.visibilityState === 'visible') noteActive(); });
+  window.addEventListener('storage', (event) => { if (state.me && [PERSON_KEY, `${VISITS_KEY}|${seenOwner()}`].includes(event.key)) syncVisits(); });
 }
 
 function laterApproval(candidate, current) {
@@ -706,6 +2326,14 @@ function decisionSheet(action, item, drafts) {
     'aria-label': 'Decision reason',
   });
   textarea.value = draft && typeof draft.body.reason === 'string' ? draft.body.reason : '';
+  const local = { scope: item.case_id, kind: 'decision reason', ref: action.action_id, base: action.revision,
+    saved: Array.isArray(drafts) ? (draft ? draft.draft_revision : 0) : undefined };
+  const savedText = textarea.value;
+  if (state.me.can_write) draftField(textarea, local);
+  const decide = (decision) => {
+    if (draftIsStale(local)) { setNotice(STALE_DRAFT, 'error'); return; }
+    void decideAction(action, decision, textarea.value);
+  };
   const targets = action.request && Array.isArray(action.request.target_names)
     ? action.request.target_names.join(', ') : 'unknown';
   const parts = [
@@ -716,13 +2344,17 @@ function decisionSheet(action, item, drafts) {
     }),
     el('p', { class: 'hint', text: 'The request stays pending until someone decides.' }),
   ];
+  if (state.me.can_write && !Array.isArray(drafts)) {
+    parts.push(el('p', { class: 'hint', text: "Your saved draft couldn't be loaded. Refresh before you write." }));
+  }
   if (state.me.can_write && !mine) {
     parts.push(el('label', { for: reasonId, text: 'Decision reason' }));
     parts.push(textarea);
+    parts.push(draftNote(local, 'request', { savedText }));
     parts.push(el('div', { class: 'decision-actions' },
-      el('button', { class: 'button', type: 'button', text: 'Approve once', onclick: () => { void decideAction(action, 'approve', textarea.value); } }),
-      el('button', { class: 'button danger', type: 'button', text: 'Decline with reason', onclick: () => { void decideAction(action, 'decline', textarea.value); } }),
-      el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveDecisionDraft(action, textarea.value); } }),
+      el('button', { class: 'button', type: 'button', text: 'Approve once', onclick: () => { decide('approve'); } }),
+      el('button', { class: 'button danger', type: 'button', text: 'Decline with reason', onclick: () => { decide('decline'); } }),
+      el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveDecisionDraft(action, textarea.value, local); } }),
       draft ? el('span', { class: 'hint', text: `Draft saved, revision ${draft.draft_revision}${draft.object_changed ? ', request changed since' : ''}` }) : null,
     ));
   } else if (mine) {
@@ -730,8 +2362,9 @@ function decisionSheet(action, item, drafts) {
     if (state.me.can_write) {
       parts.push(el('label', { for: reasonId, text: 'Your notes' }));
       parts.push(textarea);
+      parts.push(draftNote(local, 'request', { savedText }));
       parts.push(el('div', { class: 'decision-actions' },
-        el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveDecisionDraft(action, textarea.value); } }),
+        el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveDecisionDraft(action, textarea.value, local); } }),
         draft ? el('span', { class: 'hint', text: `Draft saved, revision ${draft.draft_revision}${draft.object_changed ? ', request changed since' : ''}` }) : null,
       ));
     }
@@ -741,15 +2374,19 @@ function decisionSheet(action, item, drafts) {
   return el('div', { class: 'decision-sheet' }, parts);
 }
 
-async function saveDecisionDraft(action, text) {
+async function saveDecisionDraft(action, text, local) {
   setNotice(null);
   const prior = decisionDraft(action, state.caseDrafts);
+  if (draftIsStale(local)) {
+    setNotice(STALE_DRAFT, 'error');
+    return;
+  }
   const result = await api('/api/v1/drafts', {
     method: 'POST',
     body: {
       v: '1.0', request_id: requestId(), case_id: action.case_id,
       object_kind: 'action_decision', object_ref: action.action_id,
-      expected_draft_revision: prior ? prior.draft_revision : 0,
+      expected_draft_revision: local.saved ?? (prior ? prior.draft_revision : 0),
       base_revision: action.revision,
       body: { reason: String(text || '') },
     },
@@ -758,6 +2395,9 @@ async function saveDecisionDraft(action, text) {
     setNotice(errorMessage(result, 'The decision draft could not be saved.'), 'error');
     return;
   }
+  // The box stays live until the redraw, so later typing belongs to this save.
+  local.saved = result.data.draft_revision;
+  clearDraft(local, String(text || ''), local.saved);
   setNotice('Draft saved. Only you can see it.', 'ok');
   await rerender();
 }
@@ -777,6 +2417,7 @@ async function decideAction(action, decision, reason) {
     setNotice(errorMessage(result, decision === 'decline' ? 'The request could not be declined.' : 'The request could not be approved.'), 'error');
     return;
   }
+  clearDraft({ scope: action.case_id, kind: 'decision reason', ref: action.action_id }, trimmed);
   setNotice(
     decision === 'decline'
       ? 'Request declined.'
@@ -795,7 +2436,8 @@ function widerRequestForm(item, firstApproval, approvals) {
     .map((entry) => entry.evidence.invoice_name)
     .filter((name) => name !== item.scope.native_invoice_id);
   const peerDefault = peerNames[0] || '';
-  return el('details', { class: 'decision-sheet' },
+  const started = draftsFor(item.case_id).some((entry) => entry.ref === 'batch-hold');
+  return el('details', { class: 'decision-sheet', open: started ? 'open' : undefined },
     el('summary', { text: 'Request a batch hold' }),
     el('form', {
       class: 'form',
@@ -816,11 +2458,11 @@ function widerRequestForm(item, firstApproval, approvals) {
       },
     },
     el('label', { for: 'wider-second', text: 'Second invoice to hold' }),
-    el('input', { id: 'wider-second', name: 'second_name', maxlength: '140', required: 'required', placeholder: 'Invoice with the same changed payee' }),
+    draftField(el('input', { id: 'wider-second', name: 'second_name', maxlength: '140', required: 'required', placeholder: 'Invoice with the same changed payee' }), { scope: item.case_id, kind: 'second invoice', ref: 'batch-hold' }),
     el('label', { for: 'wider-second-revision', text: 'Second invoice revision' }),
-    el('input', { id: 'wider-second-revision', name: 'second_revision', maxlength: '120', required: 'required', value: firstApproval.evidence.invoice_revision }),
+    draftField(el('input', { id: 'wider-second-revision', name: 'second_revision', maxlength: '120', required: 'required', value: firstApproval.evidence.invoice_revision }), { scope: item.case_id, kind: 'second invoice revision', ref: 'batch-hold' }),
     el('label', { for: 'wider-peer', text: 'Peer invoice' }),
-    el('input', { id: 'wider-peer', name: 'peer_name', maxlength: '140', required: 'required', value: peerDefault, placeholder: 'Invoice that must stay payable' }),
+    draftField(el('input', { id: 'wider-peer', name: 'peer_name', maxlength: '140', required: 'required', value: peerDefault, placeholder: 'Invoice that must stay payable' }), { scope: item.case_id, kind: 'batch peer invoice', ref: 'batch-hold' }),
     el('p', { class: 'hint', text: 'Another operator must approve this before the hold is placed.' }),
     el('div', { class: 'actions' }, el('button', { class: 'button secondary', type: 'submit', text: 'Request batch hold' })),
     ),
@@ -855,6 +2497,9 @@ async function requestWiderHold(item, firstApproval, secondName, secondRevision,
     setNotice(errorMessage(result, 'The batch hold request could not be created.'), 'error');
     return;
   }
+  clearDraft({ scope: item.case_id, kind: 'second invoice', ref: 'batch-hold' }, secondName);
+  clearDraft({ scope: item.case_id, kind: 'batch peer invoice', ref: 'batch-hold' }, peerName);
+  clearDraft({ scope: item.case_id, kind: 'second invoice revision', ref: 'batch-hold' }, secondRevision);
   setNotice('Batch hold requested. Another operator must approve it.', 'ok');
   await rerender();
 }
@@ -865,7 +2510,12 @@ function caseActionSection(item, obligation, approvals, drafts) {
   const hold = actions.find((action) => action.request && action.request.capability === 'bill.hold') || null;
   const waiting = actions.filter((action) => action.status === 'awaiting_decision');
   const canWrite = state.me.can_write && item.status === 'open';
-  const parts = [obligationDetail(obligation)];
+  const parts = [];
+  const effective = protectionOf(obligation).action;
+  if (effective && obligation.primary_action_id && effective.action_id !== obligation.primary_action_id) {
+    parts.push(el('p', { class: 'row-note', text: 'This case has more than one hold. The decision and action result below are from the first one. Current state, at the top of the page, uses the latest hold that took effect.' }));
+  }
+  parts.push(obligationDetail(obligation, state.allObligations));
   for (const action of waiting) parts.push(decisionSheet(action, item, drafts));
   if (!hold && canWrite) {
     const approval = latestInvoiceApproval(approvals, item);
@@ -885,7 +2535,8 @@ function caseActionSection(item, obligation, approvals, drafts) {
         },
       },
       el('label', { for: 'hold-peer', text: 'Peer invoice' }),
-      el('input', { id: 'hold-peer', name: 'peer_name', maxlength: '140', required: 'required', placeholder: 'Invoice that must stay payable' }),
+      draftField(el('input', { id: 'hold-peer', name: 'peer_name', maxlength: '140', required: 'required', placeholder: 'Invoice that must stay payable' }),
+        { scope: item.case_id, kind: 'peer invoice', ref: 'hold' }),
       el('p', { class: 'hint', text: `Based on approval ${approval.approval_ref}, invoice revision ${approval.evidence.invoice_revision}. Another lab member must approve the hold.` }),
       el('div', { class: 'actions' }, el('button', { class: 'button', type: 'submit', text: 'Request invoice hold' })),
       ));
@@ -921,6 +2572,7 @@ async function requestHold(item, approval, peerName) {
     setNotice(errorMessage(result, 'The hold request could not be created.'), 'error');
     return;
   }
+  clearDraft({ scope: item.case_id, kind: 'peer invoice', ref: 'hold' }, peerName);
   setNotice('Hold requested. Another lab member must approve it.', 'ok');
   await rerender();
 }
@@ -933,15 +2585,17 @@ function caseStateSection(item, caseState, pausesState) {
   const incident = stateData.incident || {};
   const waiting = Array.isArray(stateData.waiting_action_ids) ? stateData.waiting_action_ids : [];
   const rows = [
-    el('dt', { text: 'Source data' }), el('dd', { text: stateData.stale ? `Out of date, last read ${shownTime(stateData.source_read_at)}` : `Current, last read ${shownTime(stateData.source_read_at)}` }),
+    el('dt', { text: 'Source data' }), el('dd', { text: sourceFreshness(caseState) }),
     el('dt', { text: 'Defender' }), el('dd', { text: `${capitalize(plainText(stateData.defender_connection || 'unknown'))}${stateData.defender_down ? ' (down)' : ''}` }),
-    el('dt', { text: 'Waiting on decision' }), el('dd', { text: stateData.worker_waiting_on_decision ? `Yes - ${waiting.join(', ') || 'action pending'}` : 'No' }),
-    el('dt', { text: 'Incident' }), el('dd', { text: incident.sustained ? `Ongoing (${(incident.basis || []).map(plainText).join(', ')})` : 'No ongoing incident' }),
-    el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : 'Running' }),
-    el('dt', { text: 'Lab automation' }), el('dd', { text: globalPause ? `Paused by ${globalPause.paused_by} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : 'Running' }),
+    el('dt', { text: 'Waiting on decision' }), el('dd', { text: !caseState ? NOT_LOADED : stateData.worker_waiting_on_decision ? `Yes - ${waiting.join(', ') || 'action pending'}` : 'No' }),
+    el('dt', { text: 'Incident' }), el('dd', { text: !caseState ? NOT_LOADED : incident.sustained ? `Ongoing (${(incident.basis || []).map(plainText).join(', ')})` : 'No ongoing incident' }),
+    el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : pausesState ? 'Running' : NOT_LOADED }),
+    el('dt', { text: 'Lab automation' }), el('dd', { text: globalPause ? `Paused by ${globalPause.paused_by} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : pausesState ? 'Running' : NOT_LOADED }),
   ];
   const controls = [];
-  if (state.me.can_write) {
+  if (!pausesState) {
+    controls.push(el('p', { class: 'hint', text: 'Refresh to pause or resume work.' }));
+  } else if (state.me.can_write) {
     controls.push(el('div', { class: 'row-actions' },
       local
         ? pauseForm('resume', 'case', item.case_id, 'Resume case', true)
@@ -955,7 +2609,7 @@ function caseStateSection(item, caseState, pausesState) {
   } else if (local || globalPause) {
     controls.push(el('p', { class: 'hint', text: 'Your role is read only. An operator or owner can change this.' }));
   }
-  return section('Case state', `Checked ${formatTime(stateData.checked_at)}`, [el('dl', { class: 'kv' }, rows), ...controls]);
+  return section('Case state', caseState ? `Checked ${formatTime(stateData.checked_at)}` : "Couldn't be loaded", [el('dl', { class: 'kv' }, rows), ...controls]);
 }
 
 function precedentCheckView(check) {
@@ -1027,6 +2681,7 @@ function findingsSection(findings) {
 }
 
 function renderCase(data, ctx) {
+  state.shownDrafts = new Set();
   const item = data.case;
   const labels = data.labels || {};
   const owner = data.owner_display_name || labels[item.owner] || 'Lab member';
@@ -1063,7 +2718,7 @@ function renderCase(data, ctx) {
             class: 'button secondary', type: 'button', text: observation ? 'Hide evidence' : 'Show evidence',
             onclick: () => {
               if (observation) {
-                state.showEvidence = false;
+                state.caseEvidence = null;
                 void rerender();
               } else {
                 void loadCaseEvidence(item.case_id, evidenceRef);
@@ -1080,11 +2735,14 @@ function renderCase(data, ctx) {
 
   const historyBody = changes.length
     ? changes.map((change) => row([
-      el('p', { class: 'row-title', text: `${change.principal_label || labels[change.principal_id] || 'Lab member'} ${changeSummary(change)}` }),
+      el('p', { class: 'row-title', text: `${change.principal_label || labels[change.principal_id] || 'Lab member'} ${changeSummary(change.change)}` }),
       el('p', { class: 'row-sub', text: `Revision ${change.revision} · ${formatTime(change.recorded_at)}` }),
     ]))
     : el('p', { class: 'empty', text: 'No changes yet.' });
 
+  const protection = obligation ? protectionOf(obligation, ctx.allObligations).label : undefined;
+  const resolveDraft = { scope: item.case_id, kind: 'resolution reason', ref: item.case_id, base: item.revision, protection };
+  const takeoverDraft = { scope: item.case_id, kind: 'takeover reason', ref: item.case_id, base: item.revision, protection };
   const resolveForm = canResolve
     ? el('form', {
       class: 'form',
@@ -1096,15 +2754,18 @@ function renderCase(data, ctx) {
           setNotice('Enter a reason before resolving the case.', 'error');
           return;
         }
+        if (draftIsStale(resolveDraft)) { setNotice(STALE_DRAFT, 'error'); return; }
         void resolveCase(item.case_id, item.revision, reason);
       },
     },
     el('label', { for: 'resolve-reason', text: 'Resolution reason' }),
-    el('textarea', { id: 'resolve-reason', name: 'reason', maxlength: '400', required: 'required', placeholder: 'For example: Payee change confirmed with the supplier.' }),
+    draftField(el('textarea', { id: 'resolve-reason', name: 'reason', maxlength: '400', required: 'required', placeholder: 'For example: Payee change confirmed with the supplier.' }), resolveDraft),
+    draftNote(resolveDraft, 'case'),
     el('div', { class: 'actions' },
       el('button', { class: 'button', type: 'submit', text: resolving ? 'Resolving...' : 'Resolve case', disabled: resolving ? 'disabled' : undefined }),
       el('span', { class: 'hint', text: 'Your name and reason are saved in the case history.' }),
     ),
+    protection === 'Lapsed' ? el('p', { class: 'hint', text: "The hold has lapsed. Closing the case won't restore it, so it stays in Needs you." }) : null,
   )
     : item.status === 'resolved'
       ? el('p', { class: 'empty', text: 'This case is resolved.' })
@@ -1123,11 +2784,13 @@ function renderCase(data, ctx) {
           setNotice('Enter a reason before taking over the case.', 'error');
           return;
         }
+        if (draftIsStale(takeoverDraft)) { setNotice(STALE_DRAFT, 'error'); return; }
         void takeOverCase(item.case_id, item.revision, reason);
       },
     },
     el('label', { for: 'takeover-reason', text: 'Takeover reason' }),
-    el('textarea', { id: 'takeover-reason', name: 'takeover_reason', maxlength: '400', required: 'required', placeholder: 'Why does this case need to move to you?' }),
+    draftField(el('textarea', { id: 'takeover-reason', name: 'takeover_reason', maxlength: '400', required: 'required', placeholder: 'Why does this case need to move to you?' }), takeoverDraft),
+    draftNote(takeoverDraft, 'case'),
     el('div', { class: 'actions' },
       el('button', { class: 'button secondary', type: 'submit', text: 'Take over case' }),
       el('span', { class: 'hint', text: 'You become the owner, and automated actions on this case pause.' }),
@@ -1166,9 +2829,11 @@ function renderCase(data, ctx) {
   }
   resolutionParts.push(takeoverForm);
   resolutionParts.push(resolveForm);
+  const stateSection = caseStateSection(item, caseState, pausesState);
+  const actionSection = caseActionSection(item, obligation, approvals, drafts);
 
   return el('div', { class: 'stack' },
-    el('a', { class: 'back', href: '#/shift', text: 'Back to Shift' }),
+    backLink(),
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Case' }),
       el('h1', { text: item.scope.native_invoice_id }),
@@ -1183,12 +2848,14 @@ function renderCase(data, ctx) {
         el('a', { class: 'button secondary', href: '#/handoffs', text: 'Hand off shift' }),
       ),
     ),
+    section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState)),
+    keptDraftsSection(item.case_id, ctx.formsLoaded),
     section('Summary', `Revision ${item.revision}`, summary),
-    caseStateSection(item, caseState, pausesState),
+    stateSection,
     evidenceSection,
     caseLinksSection(links),
     caseInquiriesSection(inquiries),
-    caseActionSection(item, obligation, approvals, drafts),
+    actionSection,
     casePrecedentSection(item),
     section('Defender analysis', `${turns.length} recorded`, [].concat(turnRows, observeControl)),
     findingsSection(findings),
@@ -1254,10 +2921,11 @@ async function renderCaseView(token) {
   const route = parseHash();
   const id = route.id || '';
   const encoded = encodeURIComponent(id);
+  state.allObligations = null;
   const [result, turnsResult, obligationsResult, approvalsResult, stateResult, pausesResult, findingsResult, draftsResult, linksResult, inquiriesResult] = await Promise.all([
     api(`/api/v1/cases/${encoded}`),
     api(`/api/v1/cases/${encoded}/observe-turns`),
-    api(`/api/v1/obligations?case_id=${encoded}`),
+    api('/api/v1/obligations'),
     api('/api/v1/approvals'),
     api(`/api/v1/cases/${encoded}/state`),
     api('/api/v1/pauses'),
@@ -1268,14 +2936,16 @@ async function renderCaseView(token) {
   ]);
   if (token !== state.renderToken) return null;
   if (!result.ok) {
+    if (result.status >= 500) throw new Error('The case could not be loaded.');
     return el('div', { class: 'stack' },
-      el('a', { class: 'back', href: '#/shift', text: 'Back to Shift' }),
+      backLink(),
       section('Case', 'Unavailable', el('p', { class: 'empty', text: errorMessage(result, 'Case could not be loaded.') })),
     );
   }
   const defenderTurns = turnsResult.ok ? turnsResult.data : { turns: [] };
-  const obligations = obligationsResult.ok && Array.isArray(obligationsResult.data.obligations)
-    ? obligationsResult.data.obligations : [];
+  const allObligations = obligationsResult.ok && Array.isArray(obligationsResult.data.obligations)
+    ? obligationsResult.data.obligations : null;
+  const obligations = (allObligations || []).filter((entry) => entry.case_id === id);
   const approvals = approvalsResult.ok && Array.isArray(approvalsResult.data.approvals)
     ? approvalsResult.data.approvals : [];
   const caseState = stateResult.ok ? stateResult.data : null;
@@ -1283,13 +2953,14 @@ async function renderCaseView(token) {
   const findings = findingsResult.ok && Array.isArray(findingsResult.data.findings)
     ? findingsResult.data.findings : [];
   const drafts = draftsResult.ok && Array.isArray(draftsResult.data.drafts)
-    ? draftsResult.data.drafts : [];
+    ? draftsResult.data.drafts : null;
   state.caseDrafts = drafts;
+  state.allObligations = allObligations;
   return renderCase(result.data, {
     observation: state.caseEvidence || null,
     resolving: state.resolving === true,
-    defenderTurns, obligation: obligations[0] || null, approvals,
-    caseState, pauses, findings, drafts,
+    defenderTurns, obligation: obligations[0] || null, allObligations, approvals,
+    caseState, pauses, findings, drafts, formsLoaded: Boolean(allObligations && approvalsResult.ok && pauses),
     links: linksResult.ok ? linksResult.data : null,
     inquiries: inquiriesResult.ok ? inquiriesResult.data : null,
   });
@@ -1302,8 +2973,9 @@ async function loadCaseEvidence(caseId, evidenceRef) {
     setNotice(errorMessage(result, 'The evidence record could not be loaded.'), 'error');
     return;
   }
+  if (parseHash().name !== 'case' || parseHash().id !== caseId) return;
   state.caseEvidence = result.data;
-  if (parseHash().name === 'case' && parseHash().id === caseId) await rerender();
+  await rerender();
 }
 
 async function resolveCase(caseId, revision, reason) {
@@ -1321,6 +2993,7 @@ async function resolveCase(caseId, revision, reason) {
     await rerender();
     return;
   }
+  clearDraft({ scope: caseId, kind: 'resolution reason', ref: caseId }, reason);
   setNotice('Case resolved.', 'ok');
   await rerender();
 }
@@ -1333,8 +3006,10 @@ async function takeOverCase(caseId, revision, reason) {
   });
   if (!result.ok) {
     setNotice(errorMessage(result, 'The case could not be taken over.'), 'error');
+    await rerender();
     return;
   }
+  clearDraft({ scope: caseId, kind: 'takeover reason', ref: caseId }, reason);
   setNotice('You now own this case.', 'ok');
   await rerender();
 }
@@ -1354,14 +3029,15 @@ async function requestObserveTurn(evidenceRef) {
 }
 
 function applyConversation(caseId, conversation) {
-  if (state.chatDrafts[caseId] === undefined) {
-    const draftText = conversation && conversation.draft && conversation.draft.body
-      && typeof conversation.draft.body.text === 'string' ? conversation.draft.body.text : '';
-    state.chatDrafts[caseId] = draftText;
-  }
-  state.chatDraftMeta[caseId] = conversation && conversation.draft
-    ? { draft_revision: conversation.draft.draft_revision }
-    : { draft_revision: 0 };
+  const draft = conversation && conversation.draft;
+  const kept = readDraft(chatDraft(caseId));
+  state.chatDrafts[caseId] = kept ? kept.text : savedChatText(conversation);
+  state.chatDraftMeta[caseId] = { draft_revision: draft ? draft.draft_revision : 0 };
+}
+
+function savedChatText(conversation) {
+  const body = conversation && conversation.draft && conversation.draft.body;
+  return body && typeof body.text === 'string' ? body.text : '';
 }
 
 function conversationThread(conversation, caseInfo) {
@@ -1393,7 +3069,10 @@ function conversationComposer(caseId, conversation, caseInfo) {
   const textarea = el('textarea', {
     'aria-label': 'Message to Zoltra', maxlength: '2000',
     placeholder: 'Question a finding or ask about the evidence',
-    oninput: (event) => { state.chatDrafts[caseId] = event.target.value; },
+    oninput: (event) => {
+      state.chatDrafts[caseId] = event.target.value;
+      writeDraft(chatDraft(caseId), event.target.value);
+    },
   });
   textarea.value = state.chatDrafts[caseId] || '';
   return el('div', { class: 'conv-compose' },
@@ -1401,6 +3080,7 @@ function conversationComposer(caseId, conversation, caseInfo) {
       ? el('p', { class: 'hint', text: `Your draft is kept. The case has changed since revision ${draft.base_revision}. Review it before sending.` })
       : null,
     textarea,
+    draftNote(chatDraft(caseId), 'case', { savedText: savedChatText(conversation), redraw: () => refreshConversation(caseId) }),
     el('div', { class: 'decision-actions' },
       el('span', { class: 'hint', text: `About ${caseInfo ? caseInfo.scope.native_invoice_id : caseId}. Approvals are made on the case page.` }),
       el('div', { class: 'decision-actions' },
@@ -1425,6 +3105,10 @@ function scopeSelect(cases, current, onChange) {
 
 async function saveChatDraft(caseId, text, silent) {
   if (!silent) setNotice(null);
+  if (draftIsStale(chatDraft(caseId))) {
+    if (!silent) setNotice(STALE_DRAFT, 'error');
+    return false;
+  }
   const caseResult = await api(`/api/v1/cases/${encodeURIComponent(caseId)}`);
   const baseRevision = caseResult.ok ? caseResult.data.case.revision : 0;
   const meta = state.chatDraftMeta[caseId] || { draft_revision: 0 };
@@ -1443,7 +3127,8 @@ async function saveChatDraft(caseId, text, silent) {
     return false;
   }
   state.chatDraftMeta[caseId] = { draft_revision: result.data.draft_revision };
-  state.chatDrafts[caseId] = String(text || '');
+  if (state.chatDrafts[caseId] === undefined || !silent) state.chatDrafts[caseId] = String(text || '');
+  clearDraft(chatDraft(caseId), String(text || ''), result.data.draft_revision);
   if (!silent) setNotice('Draft saved.', 'ok');
   return true;
 }
@@ -1454,6 +3139,7 @@ async function sendChatMessage(caseId, text) {
     setNotice(ERRORS.invalid_chat_message, 'error');
     return;
   }
+  if (draftIsStale(chatDraft(caseId))) { setNotice(STALE_DRAFT, 'error'); return; }
   const result = await api('/api/v1/conversations/messages', {
     method: 'POST',
     body: { v: '1.0', request_id: requestId(), case_id: caseId, body: text, object_ref: caseId },
@@ -1462,7 +3148,9 @@ async function sendChatMessage(caseId, text) {
     setNotice(errorMessage(result, 'The message could not be sent.'), 'error');
     return;
   }
-  state.chatDrafts[caseId] = '';
+  clearDraft(chatDraft(caseId), text);
+  const typedSince = readDraft(chatDraft(caseId));
+  state.chatDrafts[caseId] = typedSince ? typedSince.text : '';
   if (state.chatDraftMeta[caseId] && state.chatDraftMeta[caseId].draft_revision > 0) {
     await saveChatDraft(caseId, '', true);
   }
@@ -1485,7 +3173,7 @@ async function watchDefenderReply(caseId) {
       || (route.name === 'conversation' && route.id === caseId);
     if (!visible) { state.chatReplyWatch = null; return; }
     const encoded = encodeURIComponent(caseId);
-    const conv = await api(`/api/v1/conversations?case_id=${encoded}&object_ref=${encoded}`);
+    const conv = await api(`/api/v1/conversations?case_id=${encoded}&object_ref=${encoded}`, { quiet: true });
     if (state.chatReplyWatch !== watch) return;
     const messages = conv.ok && Array.isArray(conv.data.messages) ? conv.data.messages : null;
     if (!messages) continue;
@@ -1655,8 +3343,7 @@ async function switchConversationScope(newCaseId) {
   const next = newCaseId || null;
   if (next === overlay.caseId) return;
   if (overlay.caseId && state.chatDrafts[overlay.caseId] && state.chatDrafts[overlay.caseId].trim()) {
-    await saveChatDraft(overlay.caseId, state.chatDrafts[overlay.caseId], true);
-    setNotice('Your draft was saved on the previous case.', 'ok');
+    announceChatSave(await saveChatDraft(overlay.caseId, state.chatDrafts[overlay.caseId], true));
   }
   overlay.caseId = next;
   overlay.conversation = null;
@@ -1693,8 +3380,7 @@ async function renderConversationView(token) {
       if (!value || value === caseId) return;
       void (async () => {
         if (state.chatDrafts[caseId] && state.chatDrafts[caseId].trim()) {
-          await saveChatDraft(caseId, state.chatDrafts[caseId], true);
-          setNotice('Your draft was saved on the previous case.', 'ok');
+          announceChatSave(await saveChatDraft(caseId, state.chatDrafts[caseId], true));
         }
         window.location.hash = `#/cases/${encodeURIComponent(value)}/conversation`;
       })();
@@ -1823,13 +3509,14 @@ async function renderHandoffsView(token) {
       },
     },
     el('label', { for: 'handoff-receiver', text: 'Receiver' }),
-    el('select', { id: 'handoff-receiver', name: 'receiver_principal_id', required: 'required' },
+    draftField(el('select', { id: 'handoff-receiver', name: 'receiver_principal_id', required: 'required' },
+      el('option', { value: '', text: 'Choose a receiver' }),
       members.filter((member) => member.active && member.principal_id !== state.me.principal_id).map((member) => el('option', {
         value: member.principal_id, text: `${member.display_name} (${roleLabel(member.role)})`,
       })),
-    ),
+    ), HANDOFF_RECEIVER),
     el('label', { for: 'handoff-notes', text: 'Shift notes' }),
-    el('textarea', { id: 'handoff-notes', name: 'notes', maxlength: '2000', required: 'required', placeholder: 'What should the next analyst know?' }),
+    draftField(el('textarea', { id: 'handoff-notes', name: 'notes', maxlength: '2000', required: 'required', placeholder: 'What should the next analyst know?' }), HANDOFF_DRAFT),
     el('div', { class: 'actions' }, el('button', { class: 'button', type: 'submit', text: 'Record handoff' })),
     )
     : el('p', { class: 'empty', text: 'Your role is read only. An operator or owner can record a handoff.' });
@@ -1855,6 +3542,8 @@ async function createHandoff(receiverPrincipalId, notes) {
     setNotice(errorMessage(result, 'The handoff could not be recorded.'), 'error');
     return;
   }
+  clearDraft(HANDOFF_DRAFT, notes);
+  clearDraft(HANDOFF_RECEIVER);
   setNotice('Handoff recorded. It is waiting for the receiver to acknowledge it.', 'ok');
   await rerender();
 }
@@ -2625,6 +4314,33 @@ async function renderCoverageView(token) {
   );
 }
 
+function markLoaded(failed) {
+  const label = document.getElementById('loaded');
+  if (!failed) state.loadedAt = serverNow();
+  const at = state.loadedAt ? `${new Date(state.loadedAt).toISOString().slice(11, 19)} UTC` : null;
+  label.classList.toggle('failed', Boolean(failed));
+  label.textContent = failed
+    ? (at ? `Couldn't refresh. Showing data loaded ${at}.` : "Couldn't load this page.")
+    : `Loaded ${at}`;
+}
+
+function typingPlace(view) {
+  const node = document.activeElement;
+  const key = view.contains(node) ? focusKey(node) : null;
+  const caret = key && typeof node.selectionStart === 'number' ? [node.selectionStart, node.selectionEnd] : null;
+  return { key, caret };
+}
+
+function restoreFocus(view, { key, caret }) {
+  const node = key ? view.querySelector(key) : null;
+  if (!node) return false;
+  node.focus({ preventScroll: true });
+  if (caret) try { node.setSelectionRange(...caret); } catch { /* Not a text control. */ }
+  return true;
+}
+
+// Redrawing the page you are on keeps its content on screen until the new
+// content is ready, then puts scroll, focus and caret back.
 async function rerender() {
   if (!state.me) {
     renderSignedOut();
@@ -2634,8 +4350,23 @@ async function rerender() {
   const token = ++state.renderToken;
   const route = parseHash();
   const view = document.getElementById('view');
-  setActiveNav(route.name === 'case' || route.name === 'conversation' ? 'shift' : route.name);
-  view.replaceChildren(el('p', { class: 'empty', text: 'Loading...' }));
+  const main = document.getElementById('main');
+  const page = `${route.name}|${route.id || ''}`;
+  const same = view.dataset.page === page && !view.dataset.failed;
+  // Opening a case shows its news. Coming back to it or refreshing does not
+  // count, because the reader may be further down the page.
+  const opened = route.name === 'case' && (place() || {}).y === undefined;
+  setActiveNav(route.name === 'case' || route.name === 'conversation' ? 'queue' : route.name);
+  view.setAttribute('aria-busy', 'true');
+  main.classList.toggle('full', route.name === 'queue');
+  if (!same) {
+    state.queue = null;
+    state.loadedAt = null;
+    delete view.dataset.failed;
+    view.dataset.page = page;
+    view.replaceChildren(el('p', { class: 'empty', text: 'Loading...' }));
+    document.getElementById('loaded').textContent = 'Loading';
+  }
   try {
     let node = null;
     if (route.name === 'shift') node = await renderShiftView(token);
@@ -2648,17 +4379,49 @@ async function rerender() {
     else if (route.name === 'handoffs') node = await renderHandoffsView(token);
     else if (route.name === 'members') node = await renderMembersView(token);
     else if (route.name === 'profile') node = renderProfile();
-    if (node && token === state.renderToken) view.replaceChildren(node);
+    if (!node || token !== state.renderToken) return;
+    const here = place() || {};
+    const list = document.getElementById('queue-rows');
+    const typing = same ? typingPlace(view) : { key: here.focus || null, caret: here.caret || null };
+    const y = same ? window.scrollY : here.y || 0;
+    const listY = same && list && here.listY !== 0 ? list.scrollTop : here.listY || 0;
+    view.replaceChildren(node.node || node);
+    showedNews(route, opened);
+    if (document.getElementById('queue-rows')) document.getElementById('queue-rows').scrollTop = listY;
+    if (node.after) node.after();
+    const focused = restoreFocus(view, typing);
+    // The preview loads after the list, so its link may not be back yet.
+    const onRow = !same && !focused && typing.key && route.name === 'queue' && focusSelectedRow();
+    if (!same && !focused && !onRow && state.arrived) {
+      const title = view.querySelector('h1');
+      if (title) { title.tabIndex = -1; title.focus({ preventScroll: true }); }
+    }
+    state.arrived = true;
+    window.scrollTo(0, y);
+    markLoaded(false);
   } catch (error) {
     if (token !== state.renderToken) return;
+    markLoaded(true);
+    if (same) {
+      // Keep the address in step with the list that is still on screen.
+      if (state.queue) savePlace({}, queueHash(state.queue.view, state.queue.selected));
+      return;
+    }
+    view.dataset.failed = 'true';
     view.replaceChildren(section('Unavailable', null,
-      el('p', { class: 'empty', text: error instanceof Error ? error.message : 'The view could not be loaded.' }),
+      el('p', { class: 'empty', text: error instanceof TypeError || !(error instanceof Error) ? "This page couldn't be loaded. Check your connection, then refresh." : error.message }),
     ));
+  } finally {
+    if (token === state.renderToken) view.removeAttribute('aria-busy');
   }
 }
 
 async function boot() {
+  history.scrollRestoration = 'manual';
+  state.lastHash = window.location.hash;
+  watchPlace();
   window.addEventListener('hashchange', () => {
+    enterHistoryEntry();
     state.caseEvidence = null;
     state.resolving = false;
     state.renderToken += 1;
@@ -2688,6 +4451,9 @@ async function boot() {
     if (event.code === 'Space') spaceHeld = false;
   });
   window.addEventListener('blur', () => { spaceHeld = false; });
+  document.getElementById('refresh').addEventListener('click', () => { void rerender(); });
+  document.getElementById('sign-out').addEventListener('click', confirmSignOut);
+  watchArrivals();
   const toggle = document.getElementById('conversation-toggle');
   if (toggle) {
     toggle.addEventListener('click', (event) => {
@@ -2700,7 +4466,11 @@ async function boot() {
     return;
   }
   state.me = result.data;
+  state.lastMe = result.data;
+  dropOthersDrafts();
   renderShell();
+  await startVisit();
+  void checkArrivals();
   await rerender();
 }
 

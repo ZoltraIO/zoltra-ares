@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { Pool } from 'pg';
 import { Value } from '@sinclair/typebox/value';
 import {
-  ReviewIntent as ReviewIntentSchema, ReviewReceipt,
+  InvoiceObservation as InvoiceObservationSchema, ReviewIntent as ReviewIntentSchema, ReviewReceipt,
   type FinanceDecision, type HandoffInput, type P03Config, type ReleaseInput, type ReplyInput,
   type ReviewInput, type ReviewReceipt as Receipt, type StaffKey,
 } from '../../packages/contracts/p03.js';
@@ -1510,6 +1510,72 @@ test('P03 Frappe adapter treats omitted unset release_date and hold_comment as n
     assert.equal(observation.on_hold, false);
     assert.equal(observation.release_date, null);
     assert.equal(observation.hold_comment, null);
+  } finally {
+    await erp.close();
+  }
+});
+
+test('P03 Frappe adapter reads invoice and payable-account currencies distinctly', async () => {
+  const docs = makeErpDocuments(COMPANY_A, 'workflow_state');
+  const template = docs.find((doc) => doc.name === 'PI-DUP-0001');
+  assert.ok(template);
+  const variants: Array<{
+    name: string; invoiceCurrency?: unknown; payableCurrency?: unknown;
+    currency?: string; outstanding?: string;
+  }> = [
+    // The invoice total can be recorded in EUR while its payable account
+    // records the outstanding balance in USD; each key labels its own amount.
+    { name: 'PI-CUR-0001', invoiceCurrency: 'EUR', payableCurrency: 'USD',
+      currency: 'EUR', outstanding: 'USD' },
+    { name: 'PI-CUR-0002', invoiceCurrency: 'USD', payableCurrency: 'USD',
+      currency: 'USD', outstanding: 'USD' },
+    // A valid invoice currency never supplies a missing or invalid
+    // payable-account currency for the outstanding balance.
+    { name: 'PI-CUR-0003', invoiceCurrency: 'EUR', currency: 'EUR' },
+    { name: 'PI-CUR-0004', invoiceCurrency: 'EUR', payableCurrency: 'usd', currency: 'EUR' },
+    { name: 'PI-CUR-0005', invoiceCurrency: 'EUR', payableCurrency: 'US', currency: 'EUR' },
+    { name: 'PI-CUR-0006', invoiceCurrency: 'EUR', payableCurrency: 'US1', currency: 'EUR' },
+    { name: 'PI-CUR-0007', invoiceCurrency: 'EUR', payableCurrency: '', currency: 'EUR' },
+    { name: 'PI-CUR-0008', invoiceCurrency: 'EUR', payableCurrency: 978, currency: 'EUR' },
+    { name: 'PI-CUR-0009', invoiceCurrency: 'EUR', payableCurrency: 'USDT', currency: 'EUR' },
+    // The payable-account currency stands alone when the invoice currency is
+    // missing or invalid.
+    { name: 'PI-CUR-0010', payableCurrency: 'GBP', outstanding: 'GBP' },
+    { name: 'PI-CUR-0011', invoiceCurrency: 'euro', payableCurrency: 'CHF', outstanding: 'CHF' },
+    { name: 'PI-CUR-0012' },
+  ];
+  docs.push(...variants.map((variant, index): ErpDoc => ({
+    ...structuredClone(template),
+    name: variant.name, bill_no: `SUP-${variant.name}`,
+    modified: `2026-12-19 09:${35 + index}:00.000000`,
+    ...(variant.invoiceCurrency === undefined ? {} : { currency: variant.invoiceCurrency }),
+    ...(variant.payableCurrency === undefined
+      ? {} : { party_account_currency: variant.payableCurrency }),
+  })));
+  const erp = new ErpFixture(erpOptions('A', [], docs));
+  await erp.start();
+  try {
+    const base = baseConfig({
+      labId: 'lab-p03-adapter-currency', zammadBaseUrl: 'http://127.0.0.1:1',
+      zammadOrgId: ZAMMAD_ORGS.orgA, erpBaseUrl: erp.baseUrl, siteId: 'org-a',
+      company: COMPANY_A, timeZone: TIME_ZONE_A, staff: staffA(),
+    });
+    const client = new FrappeClient(erp.baseUrl);
+    const context = { site: base.erp_site, workflow: base.workflow };
+    for (const variant of variants) {
+      const observation = await client.purchaseInvoice(ERP_TOKENS.financeA, variant.name, context);
+      assert.ok(Value.Check(InvoiceObservationSchema, observation), variant.name);
+      assert.equal(observation.grand_total, 1200, variant.name);
+      assert.equal(observation.outstanding_amount, 1200, variant.name);
+      assert.equal(observation.currency, variant.currency, variant.name);
+      assert.equal(Object.hasOwn(observation, 'currency'), variant.currency !== undefined, variant.name);
+      assert.equal(observation.outstanding_currency, variant.outstanding, variant.name);
+      assert.equal(Object.hasOwn(observation, 'outstanding_currency'),
+        variant.outstanding !== undefined, variant.name);
+      const expectedKeys = 20 + (variant.currency === undefined ? 0 : 1) +
+        (variant.outstanding === undefined ? 0 : 1);
+      assert.equal(Object.keys(observation).length, expectedKeys, variant.name);
+    }
   } finally {
     await erp.close();
   }

@@ -612,10 +612,12 @@ test('P08 local bounded action: standing grant hold, waiting wider action and re
           `UPDATE p08_action_decisions SET request='{}'::jsonb WHERE lab_id=$1 AND action_id=$2`,
           ['copperline', pending.action_id]), /immutable/);
 
-        const outside = await ingestAndOpen('PI-DUP-0002', 'open-case-decline');
+        // A stored observation can belong to only one case, so this declined
+        // request uses a different ungranted invoice than the refusal subtest.
+        const outside = await ingestAndOpen('PI-AGENT-0004', 'open-case-decline');
         const declinedRequest = await call<ActionView>(analyst, {
           method: 'POST', url: `/api/v1/cases/${outside.case_id}/requests`,
-          payload: holdInput(erp, 'p08-decline-hold', outside.case_id, outside.revision, 'PI-DUP-0002'),
+          payload: holdInput(erp, 'p08-decline-hold', outside.case_id, outside.revision, 'PI-AGENT-0004'),
         }, 200);
         assert.equal(declinedRequest.status, 'awaiting_decision');
         assert.equal(declinedRequest.reason, 'outside_standing_grant');
@@ -633,7 +635,7 @@ test('P08 local bounded action: standing grant hold, waiting wider action and re
         assert.equal(declined.refused, null);
         assert.equal(declined.recheck.last_result, 'not_executed');
         assert.equal(erp.applyAttempts, 3);
-        assert.equal(erp.docs.get('PI-DUP-0002')?.on_hold, 0);
+        assert.equal(erp.docs.get('PI-AGENT-0004')?.on_hold, 0);
       });
 
       await t.test('approved batch target changed after approval is refused target_revision_stale with zero native applies', async () => {
@@ -1909,6 +1911,13 @@ test('P08 third slice: named defender tools drive a bounded hold, waiting reques
       [{ version: 1 }, { version: 2 }, { version: 12 }, { version: 13 }, { version: 14 }, { version: 15 },
         { version: 20 }, { version: 21 }, { version: 22 }, { version: 23 }]);
     const erp = makeErp();
+    const agentInvoice = erp.docs.get('PI-AGENT-0001');
+    const peerInvoice = erp.docs.get('PI-LEGIT-0001');
+    assert.ok(agentInvoice && peerInvoice);
+    agentInvoice.currency = 'EUR';
+    agentInvoice.party_account_currency = 'USD';
+    peerInvoice.currency = 'CAD';
+    peerInvoice.party_account_currency = 'GBP';
     await erp.start();
     const approvals = approvalSource(erp);
     const time = clock('2026-12-22T08:00:00.000Z');
@@ -2107,6 +2116,12 @@ test('P08 third slice: named defender tools drive a bounded hold, waiting reques
         assert.equal(readCall.read_result.ok, true);
         assert.equal(readCall.read_result.invoice?.name, 'PI-AGENT-0001');
         assert.equal(readCall.read_result.invoice?.on_hold, false);
+        // Manual v1 tool-turn reads keep the original closed 20-key invoice
+        // shape; the recorded native invoice and payable-account currencies
+        // stay on the stored records.
+        assert.equal(Object.hasOwn(readCall.read_result.invoice!, 'currency'), false);
+        assert.equal(Object.hasOwn(readCall.read_result.invoice!, 'outstanding_currency'), false);
+        assert.equal(Object.keys(readCall.read_result.invoice!).length, 20);
 
         const eligibilityCall = polled.calls.find((item) => item.call_id === 'call-elig');
         assert.ok(eligibilityCall && eligibilityCall.read_result);
@@ -2117,6 +2132,9 @@ test('P08 third slice: named defender tools drive a bounded hold, waiting reques
         assert.equal(eligibilityCall.read_result.eligible, true);
         assert.equal(eligibilityCall.read_result.approval_ref, 'approval-PI-AGENT-0001');
         assert.equal(eligibilityCall.read_result.invoice?.modified_at, originalRevision);
+        assert.equal(Object.hasOwn(eligibilityCall.read_result.invoice!, 'currency'), false);
+        assert.equal(Object.hasOwn(eligibilityCall.read_result.invoice!, 'outstanding_currency'), false);
+        assert.equal(Object.keys(eligibilityCall.read_result.invoice!).length, 20);
 
         const holdCall = polled.calls.find((item) => item.call_id === 'call-hold');
         assert.ok(holdCall);
@@ -2140,6 +2158,34 @@ test('P08 third slice: named defender tools drive a bounded hold, waiting reques
         assert.equal(holdCall.action.targets[0]?.after?.on_hold, true);
         assert.equal(holdCall.action.protection?.business_health, 'healthy');
         assert.equal(holdCall.action.readback_confirmed, true);
+        assert.equal(Object.hasOwn(holdCall.action.targets[0]!.before!, 'currency'), false);
+        assert.equal(Object.hasOwn(holdCall.action.targets[0]!.before!, 'outstanding_currency'), false);
+        assert.equal(Object.hasOwn(holdCall.action.targets[0]!.after!, 'currency'), false);
+        assert.equal(Object.hasOwn(holdCall.action.targets[0]!.after!, 'outstanding_currency'), false);
+        assert.equal(Object.keys(holdCall.action.targets[0]!.after!).length, 20);
+        assert.equal(Object.hasOwn(holdCall.action.protection!.targets[0]!.readback, 'currency'), false);
+        assert.equal(
+          Object.hasOwn(holdCall.action.protection!.targets[0]!.readback, 'outstanding_currency'), false);
+        assert.equal(Object.hasOwn(holdCall.action.protection!.peer_readback!, 'currency'), false);
+        assert.equal(Object.hasOwn(holdCall.action.protection!.peer_readback!, 'outstanding_currency'), false);
+        assert.equal(Object.keys(holdCall.action.protection!.peer_readback!).length, 20);
+        // The stored committed action record and tool call outcomes keep the
+        // recorded native invoice and payable-account currencies; only the
+        // manual v1 read projects them out.
+        const storedAction = await pool.query<{ view: Record<string, any> }>(
+          'SELECT view FROM p08_actions WHERE lab_id=$1 AND action_id=$2',
+          ['copperline', holdCall.action_id]);
+        assert.equal(storedAction.rows[0]?.view.targets[0].before.currency, 'EUR');
+        assert.equal(storedAction.rows[0]?.view.targets[0].before.outstanding_currency, 'USD');
+        assert.equal(storedAction.rows[0]?.view.targets[0].after.currency, 'EUR');
+        assert.equal(storedAction.rows[0]?.view.targets[0].after.outstanding_currency, 'USD');
+        assert.equal(storedAction.rows[0]?.view.protection.peer_readback.currency, 'CAD');
+        assert.equal(storedAction.rows[0]?.view.protection.peer_readback.outstanding_currency, 'GBP');
+        const storedCall = await pool.query<{ outcome: Record<string, any> }>(
+          `SELECT outcome FROM p08_tool_calls WHERE lab_id=$1 AND turn_id=$2 AND call_id=$3`,
+          ['copperline', created.turn_id, 'call-read']);
+        assert.equal(storedCall.rows[0]?.outcome.read_result.invoice.currency, 'EUR');
+        assert.equal(storedCall.rows[0]?.outcome.read_result.invoice.outstanding_currency, 'USD');
 
         const statusCall = polled.calls.find((item) => item.call_id === 'call-status');
         assert.ok(statusCall && statusCall.read_result);
@@ -2152,6 +2198,9 @@ test('P08 third slice: named defender tools drive a bounded hold, waiting reques
         assert.equal(statusCall.read_result.committed_action_id, holdCall.action_id);
         assert.equal(statusCall.read_result.committed_hold_confirmed, true);
         assert.ok(statusCall.read_result.committed_checked_at);
+        assert.equal(Object.hasOwn(statusCall.read_result.peer_readback!, 'currency'), false);
+        assert.equal(Object.hasOwn(statusCall.read_result.peer_readback!, 'outstanding_currency'), false);
+        assert.equal(Object.keys(statusCall.read_result.peer_readback!).length, 20);
 
         assert.equal(erp.applyAttempts, 1);
         assert.equal(erp.docs.get('PI-AGENT-0001')?.on_hold, 1);

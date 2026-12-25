@@ -132,6 +132,8 @@ export function createHttpNative(erpConfig: NativeErpConfig, zammadConfig: Nativ
     if (!raw || raw.name !== name || raw.company !== erpConfig.company) throw new Error('erp_invoice_invalid');
     const state = raw[erpConfig.workflow_state_field];
     if (typeof state !== 'string' || !state) throw new Error('erp_invoice_state_missing');
+    const currency = raw.currency;
+    const outstandingCurrency = raw.party_account_currency;
     const observation: unknown = {
       site_id: erpConfig.site_id,
       name: raw.name,
@@ -150,6 +152,9 @@ export function createHttpNative(erpConfig: NativeErpConfig, zammadConfig: Nativ
       bill_no: raw.bill_no ?? '',
       grand_total: raw.grand_total,
       outstanding_amount: raw.outstanding_amount,
+      ...(typeof currency === 'string' && /^[A-Z]{3}$/.test(currency) ? { currency } : {}),
+      ...(typeof outstandingCurrency === 'string' && /^[A-Z]{3}$/.test(outstandingCurrency)
+        ? { outstanding_currency: outstandingCurrency } : {}),
       is_return: raw.is_return === 1,
       is_paid: raw.is_paid === 1,
       observed_at: nowUtc(),

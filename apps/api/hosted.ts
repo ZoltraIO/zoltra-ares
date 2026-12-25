@@ -18,7 +18,8 @@ import { LabFrameworkCoverage, LabFrameworkMappings } from '../../packages/p07/l
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
 import { ActionView, ApprovalEvidence } from '../../packages/contracts/p08.js';
 import {
-  ChatMessageView, FindingView, FindingsRead, HandoffAckInput, HandoffView, HandoffsRead,
+  CaseHandoffNextChecksRead, ChatMessageView, FindingView, FindingsRead, HandoffAckInput,
+  HandoffView, HandoffsRead,
 } from '../../packages/contracts/p10.js';
 import {
   HoldReceipt, RecheckReceipt, ReplyReceipt, WorkBeginInput,
@@ -2417,7 +2418,29 @@ export async function createHostedApp(options: HostedAppOptions) {
       v: string; case: { owner: string; evidence_refs: string[]; scope: { org_id: string; source: string; native_invoice_id: string } };
       changes: Array<{ principal_id: string }>;
     }>();
-    const labels = await labelsFor(actor.labId, [body.case.owner, ...body.changes.map((item) => item.principal_id)]);
+    // Hosted case history links only handoffs whose stored next check names
+    // this exact case, under the same member read role as the handoff routes.
+    let linked: CaseHandoffNextChecksRead;
+    try {
+      linked = await intervene.handoffNextChecksForCase(
+        { labId: actor.labId, principalId: actor.principalId }, req.params.id);
+    } catch (error) {
+      if (error instanceof Rejection) return rejectionReply(reply, error);
+      return reply.code(500).send({ error: 'manual_operation_failed' });
+    }
+    if (!Value.Check(CaseHandoffNextChecksRead, linked)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    const labels = await labelsFor(actor.labId, [
+      body.case.owner,
+      ...body.changes.map((item) => item.principal_id),
+      ...linked.handoff_next_checks.flatMap((item) => [
+        item.created_by,
+        item.receiver_principal_id,
+        item.next_check.owner_principal_id,
+        ...(item.acknowledgement ? [item.acknowledgement.acknowledged_by] : []),
+      ]),
+    ]);
     return reply.send({
       ...body,
       labels,
@@ -2425,6 +2448,14 @@ export async function createHostedApp(options: HostedAppOptions) {
       changes: body.changes.map((item) => ({
         ...item,
         principal_label: labels[item.principal_id] ?? fallbackMemberLabel(item.principal_id),
+      })),
+      handoff_next_checks: linked.handoff_next_checks.map((item) => ({
+        ...item,
+        created_by_label: labels[item.created_by] ?? fallbackMemberLabel(item.created_by),
+        receiver_label: labels[item.receiver_principal_id]
+          ?? fallbackMemberLabel(item.receiver_principal_id),
+        next_check_owner_label: labels[item.next_check.owner_principal_id]
+          ?? fallbackMemberLabel(item.next_check.owner_principal_id),
       })),
     });
   });

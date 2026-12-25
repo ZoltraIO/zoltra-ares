@@ -8,7 +8,8 @@ import {
   ActionView, PauseRecord, PauseStateView, StandingGrant,
 } from '../contracts/p08.js';
 import {
-  ActionStateView, CaseStateView, ChatMessageInput, ChatMessageView, ConversationQuery,
+  ActionStateView, CaseHandoffNextCheck, CaseHandoffNextChecksRead, CaseStateView,
+  ChatMessageInput, ChatMessageView, ConversationQuery,
   ConversationRead, DraftBody, DraftInput, DraftsQuery, DraftsRead, DraftView, FindingInput,
   FindingView, FindingsRead, FreshnessConfig, GrantHistoryRead, HandoffAckInput, HandoffInput,
   HandoffOpenCase, HandoffReconciliation, HandoffView, HandoffWaitingDecision, HandoffsRead,
@@ -1632,6 +1633,65 @@ export class Intervene {
       });
       const view: HandoffsRead = { v: '1.0', lab_id: actor.labId, handoffs };
       if (!Value.Check(HandoffsRead, view)) throw new Error('invalid_handoffs_read');
+      return view;
+    });
+  }
+
+  // Read-side case linkage for handoffs whose recorded next_checks explicitly
+  // name this exact case. Uses the same member read role as listHandoffs and
+  // returns only the matched case's check with citation metadata; snapshot
+  // membership, notes and other cases' checks never create a link.
+  async handoffNextChecksForCase(
+    actor: Member, caseId: string,
+  ): Promise<CaseHandoffNextChecksRead> {
+    if (typeof caseId !== 'string' || !ID_PATTERN.test(caseId))
+      throw new Rejection(422, 'invalid_case_id');
+    return this.tx(async (db) => {
+      await this.role(db, actor);
+      const current = await this.caseFor(db, actor.labId, caseId);
+      if (!current) throw new Rejection(404, 'case_not_found');
+      const { rows } = await db.query<{
+        handoff_id: string; result: HandoffView; acknowledged_by: string | null;
+        acknowledged_at: Date | null;
+      }>(`
+        SELECT h.handoff_id, h.result, a.principal_id AS acknowledged_by, a.acknowledged_at
+        FROM p10_handoffs h
+        LEFT JOIN p10_handoff_acks a ON a.lab_id=h.lab_id AND a.handoff_id=h.handoff_id
+        WHERE h.lab_id=$1 AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(h.result->'next_checks') = 'array'
+                 THEN h.result->'next_checks' ELSE '[]'::jsonb END
+          ) AS check_item
+          WHERE check_item->>'case_id' = $2
+        )
+        ORDER BY h.recorded_at DESC, h.handoff_id LIMIT 100`, [actor.labId, caseId]);
+      const handoff_next_checks: CaseHandoffNextCheck[] = [];
+      for (const row of rows) {
+        if (!Value.Check(HandoffView, row.result)) throw new Error('invalid_handoff_view');
+        const handoff = this.buildHandoffView(row.result,
+          row.acknowledged_by && row.acknowledged_at
+            ? { principal_id: row.acknowledged_by, acknowledged_at: row.acknowledged_at }
+            : null);
+        const nextCheck = (handoff.next_checks ?? []).find((item) => item.case_id === caseId);
+        if (!nextCheck) continue;
+        const link: CaseHandoffNextCheck = {
+          handoff_id: handoff.handoff_id,
+          created_by: handoff.created_by,
+          receiver_principal_id: handoff.receiver_principal_id,
+          created_at: handoff.created_at,
+          acknowledged: handoff.acknowledged,
+          acknowledgement: handoff.acknowledgement,
+          next_check: nextCheck,
+        };
+        if (!Value.Check(CaseHandoffNextCheck, link)) throw new Error('invalid_case_handoff_next_check');
+        handoff_next_checks.push(link);
+      }
+      const view: CaseHandoffNextChecksRead = {
+        v: '1.0', lab_id: actor.labId, case_id: caseId, handoff_next_checks,
+      };
+      if (!Value.Check(CaseHandoffNextChecksRead, view))
+        throw new Error('invalid_case_handoff_next_checks_read');
       return view;
     });
   }

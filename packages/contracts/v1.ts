@@ -94,8 +94,15 @@ export const ConnectorAck = Type.Object({
 }, Closed);
 export const ConnectorPoll = Type.Object({ v: Version }, Closed);
 export const ConnectorIdle = Type.Object({ v: Version, work: Type.Null() }, Closed);
+// A connector confirms the source bound to its own scoped bearer token was read
+// successfully. The server stamps read_at; the request never names a source.
+export const ConnectorSourceRead = Type.Object({ v: Version }, Closed);
+export const ConnectorSourceReadAck = Type.Object({
+  v: Version, source: Id, read_at: Time,
+}, Closed);
 export type ConnectorUpload = Static<typeof ConnectorUpload>;
 export type ConnectorAck = Static<typeof ConnectorAck>;
+export type ConnectorSourceReadAck = Static<typeof ConnectorSourceReadAck>;
 
 export const EvidenceQuery = Type.Object({
   ...Subject.properties,

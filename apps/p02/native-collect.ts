@@ -7,7 +7,7 @@ import { configuredHttpsConnector } from '../connector/local.js';
 import {
   collectNativeSource, loadNativeConfig, NATIVE_SOURCES, type NativeSourceName,
 } from '../connector/native-sources.js';
-import { syncNativeStream } from '../connector/native-sensors.js';
+import { syncAndReportRead } from '../connector/native-sensors.js';
 
 function report(payload: object) {
   console.log(JSON.stringify(payload));
@@ -64,11 +64,12 @@ async function main() {
       }
       const client = await configuredHttpsConnector(
         config.origin, sourceConfig.state_dir, sourceConfig.token);
-      const result = await syncNativeStream(client, sourceConfig.state_dir, stream);
+      const { result, read } = await syncAndReportRead(client, sourceConfig.state_dir, stream);
       report({
         status: 'uploaded', source, ...counts,
         uploaded: result.uploaded, skipped: result.skipped,
         changed_known: result.changed_known, cursor: result.cursor, total: result.total,
+        source_read_at: read.read_at,
       });
     } catch (error) {
       failed = true;

@@ -11,12 +11,15 @@ import { join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import {
   NativeObservationRecord as NativeObservationSchema, isUtc,
-  type ConnectorAck, type ConnectorUpload, type NativeObservationRecord,
+  type ConnectorAck, type ConnectorSourceReadAck, type ConnectorUpload, type NativeObservationRecord,
 } from '../../packages/contracts/v1.js';
 import { naiveLocalToUtc } from '../../packages/p03/time.js';
 import { readCheckpoint } from './local.js';
 
 export type NativeUploadClient = { upload(input: ConnectorUpload): Promise<ConnectorAck> };
+export type NativeReadClient = NativeUploadClient & {
+  reportRead(source: string): Promise<ConnectorSourceReadAck>;
+};
 export type NativeStream = {
   orgId: string; source: string; records: NativeObservationRecord[];
   // Source limitations acknowledged per run: current snapshot only, excluded
@@ -1125,4 +1128,15 @@ export async function syncNativeStream(
     uploaded += 1;
   }
   return { uploaded, skipped, changed_known: changed, cursor: ledger.cursor, total: stream.records.length };
+}
+
+// A confirmed source read is reported only after the collected stream syncs
+// successfully, including an empty stream. A failed collection run never gets
+// here, and a failed upload throws before the read report is sent.
+export async function syncAndReportRead(
+  client: NativeReadClient, stateDirectory: string, stream: NativeStream,
+) {
+  const result = await syncNativeStream(client, stateDirectory, stream);
+  const read = await client.reportRead(stream.source);
+  return { result, read };
 }

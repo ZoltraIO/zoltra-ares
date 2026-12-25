@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readdir, rmdir, unlink } from 'node:fs/promises';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { connectorSocketName, listenConnector, observationPath, workClaimPath } from '../../apps/api/connector.js';
+import { sourceReadPath } from '../../apps/connector/boundary.js';
 import { localConnector, readCheckpoint } from '../../apps/connector/local.js';
 import { connector, disposableLab, invoice, operator } from '../../apps/api/synthetic.js';
 import { Store } from '../../packages/core/store.js';
@@ -140,6 +141,52 @@ test('private connector authenticates, survives a lost acknowledgment, and never
       await rmdir(socketDir);
     }
   });
+});
+
+test('connector reports a confirmed source read for its bound token', async () => {
+  const directory = await mkdtemp('/tmp/ares-p02-read-');
+  const state = await mkdtemp('/tmp/ares-p02-read-state-');
+  const requests: Array<{ method?: string; url?: string; authorization?: string; body: unknown }> = [];
+  let replySource = 'erp';
+  let replyReadAt = '2026-12-23T01:02:03.000Z';
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      requests.push({
+        method: req.method, url: req.url, authorization: req.headers.authorization,
+        body: JSON.parse(raw),
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ v: '1.0', source: replySource, read_at: replyReadAt }));
+    });
+  });
+  try {
+    await new Promise<void>((resolve) => server.listen(join(directory, connectorSocketName), resolve));
+    const client = await localConnector(directory, state, fixtureToken);
+    const ack = await client.reportRead('erp');
+    assert.deepEqual(ack, { v: '1.0', source: 'erp', read_at: replyReadAt });
+    assert.deepEqual(requests, [{
+      method: 'POST', url: sourceReadPath, authorization: `Bearer ${fixtureToken}`, body: { v: '1.0' },
+    }]);
+    await assert.rejects(client.reportRead('bad source'), { message: 'Invalid source identifier' });
+    assert.equal(requests.length, 1);
+    replySource = 'mail';
+    await assert.rejects(client.reportRead('erp'), { message: 'Invalid source read acknowledgment' });
+    assert.equal(requests.length, 2);
+    replySource = 'erp';
+    replyReadAt = 'not-a-time';
+    await assert.rejects(client.reportRead('erp'), { message: 'Invalid source read acknowledgment' });
+    assert.equal(requests.length, 3);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())));
+    for (const name of await readdir(directory)) await unlink(join(directory, name));
+    for (const name of await readdir(state)) await unlink(join(state, name));
+    await rmdir(directory);
+    await rmdir(state);
+  }
 });
 
 test('checkpoint accepts the JSON wire value for negative zero, but not a changed acknowledgment', async () => {

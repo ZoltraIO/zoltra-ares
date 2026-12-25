@@ -12,7 +12,7 @@ import {
 } from '../../apps/connector/native-sensors.js';
 import { CoverageRead } from '../../packages/contracts/p07-coverage.js';
 import {
-  CaseRead, CaseSnapshot, ConnectorAck, Observation,
+  CaseRead, CaseSnapshot, ConnectorAck, ConnectorSourceReadAck, Observation,
   type NativeObservationRecord,
 } from '../../packages/contracts/v1.js';
 
@@ -181,6 +181,34 @@ test('P11 hosted native ingress: scoped tokens upload native observations only a
       }
       const workClaim = await bearer('/api/v1/lab/work/claim', WORK_TOKEN, { v: '1.0' });
       assert.equal(workClaim.statusCode, 200, workClaim.body);
+
+      // A connector confirms a successful source read with its own scoped token.
+      // The server fixes lab and source from the token and stamps the time; the
+      // request cannot name another source or supply a timestamp.
+      assert.equal((await bearer('/api/v1/lab/source-reads', null, { v: '1.0' })).statusCode, 401);
+      assert.deepEqual((await bearer('/api/v1/lab/source-reads', 'wrong-token', { v: '1.0' })).json(),
+        { error: 'connector_auth' });
+      const invalidSourceRead = await bearer('/api/v1/lab/source-reads', TOKENS.erp, {
+        v: '1.0', source: 'mail', read_at: '2026-01-01T00:00:00.000Z',
+      });
+      assert.equal(invalidSourceRead.statusCode, 422, invalidSourceRead.body);
+      assert.deepEqual(invalidSourceRead.json(), { error: 'invalid_source_read' });
+      const erpReadResponse = await bearer('/api/v1/lab/source-reads', TOKENS.erp, { v: '1.0' });
+      assert.equal(erpReadResponse.statusCode, 200, erpReadResponse.body);
+      assert.equal(erpReadResponse.headers['cache-control'], 'no-store');
+      const erpRead = erpReadResponse.json<ConnectorSourceReadAck>();
+      assert.ok(Value.Check(ConnectorSourceReadAck, erpRead), erpReadResponse.body);
+      assert.equal(erpRead.source, 'erp');
+      assert.ok(Number.isFinite(Date.parse(erpRead.read_at)));
+      const erpReadAgainResponse = await bearer('/api/v1/lab/source-reads', TOKENS.erp, { v: '1.0' });
+      assert.equal(erpReadAgainResponse.statusCode, 200, erpReadAgainResponse.body);
+      assert.ok(Date.parse(erpReadAgainResponse.json<ConnectorSourceReadAck>().read_at) >= Date.parse(erpRead.read_at));
+      const billingReadResponse = await bearer('/api/v1/lab/source-reads', WORK_TOKEN, { v: '1.0' });
+      assert.equal(billingReadResponse.statusCode, 200, billingReadResponse.body);
+      assert.equal(billingReadResponse.json<ConnectorSourceReadAck>().source, 'billing');
+      assert.deepEqual((await pool.query<{ lab_id: string; source: string }>(
+        'SELECT lab_id, source FROM hosted_source_reads ORDER BY lab_id, source')).rows,
+      [{ lab_id: HOSTED_LAB, source: 'billing' }, { lab_id: HOSTED_LAB, source: 'erp' }]);
 
       const fixtures = nativeFixtures();
       for (const [source, record] of Object.entries(fixtures) as Array<[keyof typeof TOKENS, NativeObservationRecord]>) {

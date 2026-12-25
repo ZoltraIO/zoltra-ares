@@ -17,7 +17,9 @@ import { Inquiries, type InquiryChildAdapter } from '../../packages/p06/inquirie
 import { LabFrameworkCoverage, LabFrameworkMappings } from '../../packages/p07/lab-coverage.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
 import { ApprovalEvidence } from '../../packages/contracts/p08.js';
-import { ChatMessageView, FindingView, FindingsRead } from '../../packages/contracts/p10.js';
+import {
+  ChatMessageView, FindingView, FindingsRead, HandoffAckInput, HandoffView, HandoffsRead,
+} from '../../packages/contracts/p10.js';
 import {
   HoldReceipt, RecheckReceipt, ReplyReceipt, WorkBeginInput,
 } from '../../packages/contracts/connector-work.js';
@@ -2490,6 +2492,69 @@ export async function createHostedApp(options: HostedAppOptions) {
           : {}),
       })),
     });
+  });
+
+  // Shift handoffs keep the complete P10 snapshot and structured next checks on
+  // the hosted path. The manual v1 routes project handoffs to the original
+  // closed 14-key shape for existing exact-key clients.
+  app.get('/api/v1/handoffs', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    let body: HandoffsRead;
+    try {
+      body = await intervene.listHandoffs({ labId: actor.labId, principalId: actor.principalId });
+    } catch (error) {
+      if (error instanceof Rejection) return rejectionReply(reply, error);
+      return reply.code(500).send({ error: 'manual_operation_failed' });
+    }
+    if (!Value.Check(HandoffsRead, body)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    return reply.send(body);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/handoffs/:id', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (!Value.Check(Id, req.params.id)) {
+      return reply.code(422).send({ error: 'invalid_contract' });
+    }
+    let body: HandoffView;
+    try {
+      body = await intervene.getHandoff(
+        { labId: actor.labId, principalId: actor.principalId }, req.params.id);
+    } catch (error) {
+      if (error instanceof Rejection) return rejectionReply(reply, error);
+      return reply.code(500).send({ error: 'manual_operation_failed' });
+    }
+    if (!Value.Check(HandoffView, body)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    return reply.send(body);
+  });
+
+  app.post<{ Params: { id: string } }>('/api/v1/handoffs/:id/acknowledgements', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (actor.role === 'viewer') return reply.code(403).send({ error: 'membership_required' });
+    if (!Value.Check(Id, req.params.id) || !Value.Check(HandoffAckInput, req.body)) {
+      return reply.code(422).send({ error: 'invalid_contract' });
+    }
+    let body: HandoffView;
+    try {
+      body = await intervene.acknowledgeHandoff(
+        { labId: actor.labId, principalId: actor.principalId }, req.params.id, req.body);
+    } catch (error) {
+      if (error instanceof Rejection) return rejectionReply(reply, error);
+      return reply.code(500).send({ error: 'manual_operation_failed' });
+    }
+    if (!Value.Check(HandoffView, body)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    return reply.send(body);
   });
 
   // Defender observe turns whose packets cover this case's evidence record or

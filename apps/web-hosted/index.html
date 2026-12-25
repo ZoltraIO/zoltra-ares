@@ -39,10 +39,19 @@
         <a href="#/profile" data-nav="profile">Profile</a>
         <p id="rail-note" class="rail-note"></p>
       </nav>
+      <div class="work">
+      <div id="strip" class="strip" aria-label="Page status">
+        <span id="loaded" class="strip-state" role="status">Loading</span>
+        <button id="arrivals" class="strip-button arrivals" type="button" aria-expanded="false" aria-controls="arrivals-panel" aria-keyshortcuts="F8">Checking for new items</button>
+        <span id="arrivals-live" class="sr-only" role="status"></span>
+        <button id="refresh" class="strip-button" type="button">Refresh</button>
+        <section id="arrivals-panel" class="arrivals-panel" aria-label="New items" hidden></section>
+      </div>
       <main id="main" tabindex="-1" class="main">
         <p id="notice" class="notice" role="status" hidden></p>
         <div id="view" class="view"></div>
       </main>
+      </div>
     </div>
   </div>
   <noscript><p class="page">Enable JavaScript to use the ARES console.</p></noscript>

@@ -17,7 +17,7 @@ import { Inquiries, type InquiryChildAdapter } from '../../packages/p06/inquirie
 import { LabFrameworkCoverage, LabFrameworkMappings } from '../../packages/p07/lab-coverage.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
 import { ApprovalEvidence } from '../../packages/contracts/p08.js';
-import { ChatMessageView } from '../../packages/contracts/p10.js';
+import { ChatMessageView, FindingView, FindingsRead } from '../../packages/contracts/p10.js';
 import {
   HoldReceipt, RecheckReceipt, ReplyReceipt, WorkBeginInput,
 } from '../../packages/contracts/connector-work.js';
@@ -2406,6 +2406,70 @@ export async function createHostedApp(options: HostedAppOptions) {
       changes: body.changes.map((item) => ({
         ...item,
         principal_label: labels[item.principal_id] ?? fallbackMemberLabel(item.principal_id),
+      })),
+    });
+  });
+
+  // Analyst findings are case records authored through the existing P10 writer.
+  // Hosted read/write keep the session and role boundary and add server-resolved
+  // author labels without changing the stored finding or its contract fields.
+  app.post<{ Params: { id: string } }>('/api/v1/cases/:id/findings', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (actor.role === 'viewer') return reply.code(403).send({ error: 'membership_required' });
+    const headers: Record<string, string> = {};
+    if (req.headers['content-type']) headers['content-type'] = String(req.headers['content-type']);
+    const payload = req.body === undefined || req.body === null ? undefined
+      : typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+    const response = await actorApi(actor).inject({
+      method: 'POST', url: `/api/v1/cases/${encodeURIComponent(req.params.id)}/findings`,
+      headers, payload,
+    });
+    if (response.statusCode !== 200) {
+      reply.code(response.statusCode);
+      for (const [key, value] of Object.entries(response.headers)) {
+        if (key.toLowerCase() === 'set-cookie' || value === undefined) continue;
+        reply.header(key, value as string | string[]);
+      }
+      return reply.send(response.rawPayload);
+    }
+    const finding = response.json<unknown>();
+    if (!Value.Check(FindingView, finding)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    const labels = await labelsFor(actor.labId, [finding.authored_by]);
+    return reply.send({
+      ...finding,
+      authored_by_label: labels[finding.authored_by] ?? fallbackMemberLabel(finding.authored_by),
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/findings', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    const response = await actorApi(actor).inject({
+      method: 'GET', url: `/api/v1/cases/${encodeURIComponent(req.params.id)}/findings`,
+    });
+    reply.code(response.statusCode).header('Cache-Control', 'no-store');
+    if (response.statusCode !== 200) {
+      for (const [key, value] of Object.entries(response.headers)) {
+        if (key.toLowerCase() === 'set-cookie' || value === undefined) continue;
+        reply.header(key, value as string | string[]);
+      }
+      return reply.send(response.rawPayload);
+    }
+    const body = response.json<unknown>();
+    if (!Value.Check(FindingsRead, body)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    const labels = await labelsFor(actor.labId, body.findings.map((finding) => finding.authored_by));
+    return reply.send({
+      ...body,
+      labels,
+      findings: body.findings.map((finding) => ({
+        ...finding,
+        authored_by_label: labels[finding.authored_by] ?? fallbackMemberLabel(finding.authored_by),
       })),
     });
   });

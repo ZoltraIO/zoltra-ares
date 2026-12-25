@@ -47,6 +47,11 @@ function createManualClient() {
   const isTakeover = (value) => closed(value, 'v', 'request_id', 'expected_revision', 'kind', 'reason')
     && value.v === '1.0' && isId(value.request_id) && isCount(value.expected_revision) && value.kind === 'takeover'
     && isReason(value.reason);
+  const isAttach = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every((key) => ['v', 'request_id', 'expected_revision', 'kind', 'evidence_ref', 'note'].includes(key))
+    && ['v', 'request_id', 'expected_revision', 'kind', 'evidence_ref'].every((key) => Object.hasOwn(value, key))
+    && value.v === '1.0' && isId(value.request_id) && isCount(value.expected_revision) && value.kind === 'attach'
+    && isId(value.evidence_ref) && (!Object.hasOwn(value, 'note') || isReason(value.note));
 
   // The case and its history come from one snapshot, so they have to agree with each other.
   const isCaseRead = (value) => closed(value, 'v', 'case', 'changes') && value.v === '1.0' && isCase(value.case)
@@ -54,7 +59,8 @@ function createManualClient() {
     && value.changes.every((item, index) => closed(item, 'revision', 'principal_id', 'change', 'recorded_at')
       && item.revision === index && isId(item.principal_id) && isUtc(item.recorded_at) && closed(item.change, 'target', 'input')
       && (index === 0 ? item.change.target === null && isOpening(item.change.input)
-        : item.change.target === value.case.case_id && (isDecision(item.change.input) || isTakeover(item.change.input))))
+        : item.change.target === value.case.case_id
+          && (isDecision(item.change.input) || isTakeover(item.change.input) || isAttach(item.change.input))))
     && (value.case.status === 'resolved') ===
       (value.changes.length > 1 && isDecision(value.changes[value.changes.length - 1].change.input));
 
@@ -558,6 +564,11 @@ function createManualClient() {
         isObservation(data) && data.ref === ref && sameSubject(data.subject, scope));
       return reply.ok ? { ok: true, value: normalize(reply.value) } : reply;
     },
+
+    // Any stored record, for naming one that was added to a case. It may be about another item.
+    readRecord: (ref, signal) => read(`/api/v1/observations/${ref}`, signal, (data) => data !== null && typeof data === 'object'
+      && data.ref === ref && isSubject(data.subject) && isId(data.native_id) && isUtc(data.occurred_at)
+      && typeof data.operation === 'string'),
 
     async findEvidence(query, signal) {
       const exact = new URLSearchParams(subjectKeys.map((key) => [key, query[key]]));

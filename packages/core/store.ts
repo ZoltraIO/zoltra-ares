@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Pool, PoolClient } from 'pg';
 import { Value } from '@sinclair/typebox/value';
-import { isInvoiceObservation, isNativeObservation, isUtc, SourceRecord, type ConnectorUpload, type ConnectorAck, type CaseRead, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
+import { isInvoiceObservation, isNativeObservation, isUtc, SourceRecord, type AttachEvidence, type ConnectorUpload, type ConnectorAck, type CaseRead, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
   type ResolveCase } from '../contracts/v1.js';
 
 export class Rejection extends Error {
@@ -64,10 +64,10 @@ type CaseHistoryRow = CaseRow & (
   { change_revision: null } |
   { change_revision: number; principal_id: string; change: CaseRead['changes'][number]['change']; recorded_at: Date }
 );
-const snapshot = (row: CaseRow): CaseSnapshot => ({
+const snapshot = (row: CaseRow, attached: string[] = []): CaseSnapshot => ({
   case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
   scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
-  evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
+  evidence_refs: [...new Set([row.evidence_ref, ...attached])], outstanding_action_ids: [],
 });
 
 export type ConnectorScope = Connector & { orgId: string; source: string };
@@ -231,11 +231,28 @@ export class Store {
         revision: row.change_revision, principal_id: row.principal_id,
         change: row.change, recorded_at: row.recorded_at.toISOString(),
       }]);
-      return { v: '1.0', case: snapshot(rows[0]), changes };
+      const attached = rows.flatMap((row) => {
+        if (row.change_revision === null) return [];
+        const input = row.change.input;
+        return 'kind' in input && input.kind === 'attach' ? [input.evidence_ref] : [];
+      });
+      return { v: '1.0', case: snapshot(rows[0], attached), changes };
     });
   }
 
-  async changeCase(actor: Member, body: OpenCase | ResolveCase, caseId?: string) {
+  // Attached evidence refs are derived from the append-only case_changes audit
+  // rows, so the original cases.evidence_ref stays immutable and there is one
+  // source of truth for both the current snapshot and its history.
+  private async attachedRefs(db: PoolClient, labId: string, caseId: string): Promise<string[]> {
+    const { rows } = await db.query<{ ref: string }>(`
+      SELECT change->'input'->>'evidence_ref' AS ref
+      FROM case_changes
+      WHERE lab_id=$1 AND case_id=$2::uuid AND change->'input'->>'kind'='attach'
+      ORDER BY revision`, [labId, caseId]);
+    return rows.map((row) => row.ref);
+  }
+
+  async changeCase(actor: Member, body: OpenCase | ResolveCase | AttachEvidence, caseId?: string) {
     return transaction(this.pool, async (db) => {
       await this.role(db, actor, true);
       // Serialize mutation receipts for this lab, so concurrent replay sees a committed receipt.
@@ -251,13 +268,25 @@ export class Store {
       }
 
       let row: CaseRow;
-      if ('evidence_ref' in body) {
-        // The lab row lock above serializes opens, so this sees any committed
-        // case for the record before inserting a new one.
+      let attached: string[] = [];
+      if (!('kind' in body)) {
+        // The lab row lock above serializes opens and attaches, so this sees
+        // any committed case whose original evidence is this record or whose
+        // audit trail already attached it.
         const { rows: [existing] } = await db.query<CaseRow>(
-          'SELECT * FROM cases WHERE lab_id=$1 AND evidence_ref::text=$2 ORDER BY case_id LIMIT 1',
+          `SELECT c.* FROM cases c
+           WHERE c.lab_id=$1 AND (
+             c.evidence_ref::text=$2 OR EXISTS (
+               SELECT 1 FROM case_changes h
+               WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id
+                 AND h.change->'input'->>'kind'='attach'
+                 AND h.change->'input'->>'evidence_ref'=$2
+             )
+           )
+           ORDER BY c.case_id LIMIT 1`,
           [actor.labId, body.evidence_ref]);
-        if (existing) throw new ExistingCase(snapshot(existing));
+        if (existing) throw new ExistingCase(snapshot(existing,
+          await this.attachedRefs(db, actor.labId, existing.case_id)));
         const { rows: [created] } = await db.query<CaseRow>(`
           INSERT INTO cases(lab_id,case_id,org_id,source,native_invoice_id,evidence_ref,owner)
           SELECT lab_id,$3,org_id,source,native_invoice_id,ref,$4 FROM observations
@@ -265,18 +294,36 @@ export class Store {
         [actor.labId, body.evidence_ref, randomUUID(), actor.principalId]);
         if (!created) throw new Rejection(404, 'observation_not_found');
         row = created;
+      } else if (body.kind === 'attach') {
+        const { rows: [current] } = await db.query<CaseRow>(
+          'SELECT * FROM cases WHERE lab_id=$1 AND case_id::text=$2 FOR UPDATE', [actor.labId, caseId]);
+        if (!current) throw new Rejection(404, 'case_not_found');
+        const observed = await db.query(
+          'SELECT 1 FROM observations WHERE lab_id=$1 AND ref::text=$2', [actor.labId, body.evidence_ref]);
+        if (!observed.rowCount) throw new Rejection(404, 'observation_not_found');
+        attached = await this.attachedRefs(db, actor.labId, current.case_id);
+        if (current.revision !== body.expected_revision || current.status !== 'open')
+          throw new StaleDecision(snapshot(current, attached));
+        if (current.evidence_ref === body.evidence_ref || attached.includes(body.evidence_ref))
+          throw new Rejection(409, 'evidence_already_attached');
+        if (1 + attached.length >= 20) throw new Rejection(409, 'evidence_limit_reached');
+        const result = await db.query<CaseRow>(`UPDATE cases SET revision=revision+1
+          WHERE lab_id=$1 AND case_id=$2 RETURNING *`, [actor.labId, current.case_id]);
+        row = result.rows[0];
+        attached = [...attached, body.evidence_ref];
       } else {
         const { rows: [current] } = await db.query<CaseRow>(
           'SELECT * FROM cases WHERE lab_id=$1 AND case_id::text=$2 FOR UPDATE', [actor.labId, caseId]);
         if (!current) throw new Rejection(404, 'case_not_found');
         if (current.owner !== actor.principalId) throw new Rejection(403, 'case_owner_required');
+        attached = await this.attachedRefs(db, actor.labId, current.case_id);
         if (current.revision !== body.expected_revision || current.status !== 'open')
-          throw new StaleDecision(snapshot(current));
+          throw new StaleDecision(snapshot(current, attached));
         const result = await db.query<CaseRow>(`UPDATE cases SET revision=revision+1,status='resolved'
           WHERE lab_id=$1 AND case_id=$2 RETURNING *`, [actor.labId, caseId]);
         row = result.rows[0];
       }
-      const view = snapshot(row);
+      const view = snapshot(row, attached);
       await db.query(`INSERT INTO case_changes(lab_id,principal_id,request_id,case_id,revision,change,snapshot)
         VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...key, row.case_id, row.revision, record, view]);
       return view;

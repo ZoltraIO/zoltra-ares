@@ -216,6 +216,20 @@ async function insertCase(
   [lab, requestId, caseId, changedAt]);
 }
 
+async function insertAttachChange(
+  pool: Pool, lab: string, caseId: string, evidenceRef: string, revision: number,
+  requestId: string, note?: string,
+) {
+  const input: Record<string, unknown> = {
+    v: '1.0', request_id: requestId, expected_revision: revision - 1, kind: 'attach', evidence_ref: evidenceRef,
+  };
+  if (note !== undefined) input.note = note;
+  await pool.query(`
+    INSERT INTO case_changes (lab_id, principal_id, request_id, case_id, revision, change, snapshot, recorded_at)
+    VALUES ($1,'analyst',$2,$3,$4,$5::jsonb,'{}'::jsonb,clock_timestamp())`,
+  [lab, requestId, caseId, revision, JSON.stringify({ target: caseId, input })]);
+}
+
 async function dbInstant(pool: Pool, offset = '0 seconds'): Promise<string> {
   const { rows: [row] } = await pool.query<{ at: string }>(`
     SELECT to_char((clock_timestamp() + $1::interval) AT TIME ZONE 'UTC',
@@ -1409,6 +1423,472 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         const recoveredFreshness = await expectSearch(hosted, cookie, { q: 'FINV' });
         assert.equal(recoveredFreshness.totals.observations.count, 8);
         assert.equal(recoveredFreshness.source_freshness.sources.some((entry) => entry.source === 'billing'), true);
+      });
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+type EvidenceSpec = {
+  org: string; source: string; nativeId: string; invoiceId: string; actor: string;
+  operation: string; result: string; occurredAt: string; receivedAt: string;
+  facts?: Record<string, string | number>;
+};
+
+function evidenceSpec(spec: EvidenceSpec): FilterRowSpec {
+  return {
+    n: 1, org: spec.org, source: spec.source, nativeId: spec.nativeId, invoiceId: spec.invoiceId,
+    actor: spec.actor, actorKind: 'human', operation: spec.operation, result: spec.result,
+    occurredAt: spec.occurredAt, receivedAt: spec.receivedAt,
+    facts: spec.facts ?? { invoice_number: spec.invoiceId, currency: 'USD' },
+  };
+}
+
+test('P16B hosted search: attached evidence finds the case, counts once and keeps totals, bars and windows consistent', async (t) => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: false,
+    });
+    try {
+      const cookie = await signIn(hosted, provider, {
+        subject: 'zoltra-search-attach-1', email: 'rina.attach.search@zoltra.test', email_verified: true,
+        givenName: 'Rina', familyName: 'K',
+      });
+
+      const attachCase = refFor('c1000000', 1);
+      const multiCase = refFor('c2000000', 1);
+      const foreignCase = refFor('c3000000', 1);
+      const pinCase = refFor('c4000000', 1);
+      const origARef = refFor('a1000000', 1);
+      const attARef = refFor('a1000000', 2);
+      const origBRef = refFor('a2000000', 1);
+      const attB1Ref = refFor('a2000000', 2);
+      const attB2Ref = refFor('a2000000', 3);
+      const foreignRef = refFor('a3000000', 1);
+      const pinOrigRef = refFor('a4000000', 1);
+      const pinLateRef = refFor('a4000000', 2);
+      const pinLate2Ref = refFor('a4000000', 3);
+
+      const origA = evidenceSpec({
+        org: 'org-attach', source: 'tickets', nativeId: 'evt-orig-a', invoiceId: 'ATT-INV-1',
+        actor: 'alice', operation: 'invoice.dispute.recorded', result: 'recorded',
+        occurredAt: '2026-12-10T08:00:00.000Z', receivedAt: '2026-12-11T08:00:00.000Z',
+        facts: { invoice_number: 'ATT-INV-1', currency: 'USD', batch: 'A' },
+      });
+      const attA = evidenceSpec({
+        org: 'org-attach', source: 'mail', nativeId: 'evt-7', invoiceId: 'ATT-INV-2',
+        actor: 'bob', operation: 'invoice.reply.recorded', result: 'recorded',
+        occurredAt: '2026-12-10T12:00:00.000Z', receivedAt: '2026-12-11T12:00:00.000Z',
+        facts: { invoice_number: 'ATT-INV-2', currency: 'USD', batch: 'B' },
+      });
+      const origB = evidenceSpec({
+        org: 'org-multi', source: 'tickets', nativeId: 'multi-1', invoiceId: 'MULTI-INV-1',
+        actor: 'alice', operation: 'multi.open', result: 'held',
+        occurredAt: '2026-12-09T08:00:00.000Z', receivedAt: '2026-12-11T09:00:00.000Z',
+        facts: { batch: 'A' },
+      });
+      const attB1 = evidenceSpec({
+        org: 'org-multi', source: 'mail', nativeId: 'multi-2', invoiceId: 'MULTI-INV-1',
+        actor: 'alice', operation: 'multi.reply', result: 'recorded',
+        occurredAt: '2026-12-10T15:00:00.000Z', receivedAt: '2026-12-11T15:00:00.000Z',
+        facts: { batch: 'B' },
+      });
+      const attB2 = evidenceSpec({
+        org: 'org-multi', source: 'mail', nativeId: 'multi-3', invoiceId: 'MULTI-INV-1',
+        actor: 'bob', operation: 'multi.hold', result: 'held',
+        occurredAt: '2026-12-10T16:00:00.000Z', receivedAt: '2026-12-11T16:00:00.000Z',
+        facts: { batch: 'B' },
+      });
+      const foreignSpec = evidenceSpec({
+        org: 'org-foreign', source: 'mail', nativeId: 'foreign-evt-1', invoiceId: 'FOREIGNVOICE-1',
+        actor: 'mallory', operation: 'foreign.event', result: 'recorded',
+        occurredAt: '2026-12-10T10:00:00.000Z', receivedAt: '2026-12-11T10:00:00.000Z',
+      });
+      const pinOrigSpec = evidenceSpec({
+        org: 'org-pin', source: 'pinsrc', nativeId: 'pin-match-orig', invoiceId: 'PINVOICE-A',
+        actor: 'pin-actor', operation: 'pin.event', result: 'recorded',
+        occurredAt: '2026-12-10T09:00:00.000Z', receivedAt: '2026-12-11T09:00:00.000Z',
+      });
+      const pinLateSpec = evidenceSpec({
+        org: 'org-pin', source: 'pinsrc', nativeId: 'pin-match-late', invoiceId: 'PINVOICE-B',
+        actor: 'pin-actor', operation: 'pin.event', result: 'recorded',
+        occurredAt: '2026-12-10T10:00:00.000Z', receivedAt: '2026-12-25T00:00:00.000Z',
+      });
+      const pinLate2Spec = evidenceSpec({
+        org: 'org-pin', source: 'pinsrc', nativeId: 'pin-match-late-2', invoiceId: 'PINVOICE-C',
+        actor: 'pin-actor', operation: 'pin.event', result: 'recorded',
+        occurredAt: '2026-12-10T11:00:00.000Z', receivedAt: '2026-12-25T00:00:01.000Z',
+      });
+
+      await insertObservation(pool, HOSTED_LAB, origARef, origA, origA.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, attARef, attA, attA.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, origBRef, origB, origB.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, attB1Ref, attB1, attB1.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, attB2Ref, attB2, attB2.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, pinOrigRef, pinOrigSpec, pinOrigSpec.receivedAt);
+      await insertObservation(pool, 'other-lab', foreignRef, foreignSpec, foreignSpec.receivedAt);
+      await insertCase(pool, HOSTED_LAB, attachCase, origA, origARef, 'case-attach-open', '2026-12-20T00:00:00.000Z');
+      await insertAttachChange(pool, HOSTED_LAB, attachCase, attARef, 1, 'attach-a-1', 'Later reply.');
+      await insertCase(pool, HOSTED_LAB, multiCase, origB, origBRef, 'case-multi-open', '2026-12-20T00:00:00.000Z');
+      await insertAttachChange(pool, HOSTED_LAB, multiCase, attB1Ref, 1, 'attach-b-1');
+      await insertAttachChange(pool, HOSTED_LAB, multiCase, attB2Ref, 2, 'attach-b-2');
+      await insertCase(pool, HOSTED_LAB, pinCase, pinOrigSpec, pinOrigRef, 'case-pin-open', '2026-12-20T00:00:00.000Z');
+      await pool.query(`
+        INSERT INTO cases (lab_id, case_id, org_id, source, native_invoice_id, evidence_ref, owner, revision, status)
+        VALUES ('other-lab',$1,$2,$3,$4,$5,'outsider',0,'open')`,
+      [foreignCase, foreignSpec.org, foreignSpec.source, foreignSpec.invoiceId, foreignRef]);
+      await pool.query(`
+        INSERT INTO case_changes (lab_id, principal_id, request_id, case_id, revision, change, snapshot, recorded_at)
+        VALUES ('other-lab','outsider','foreign-case-open',$1,0,'{}'::jsonb,'{}'::jsonb,clock_timestamp())`,
+      [foreignCase]);
+      // A foreign case audit row that names this lab's record must never pull
+      // that case into our lab's search results.
+      await pool.query(`
+        INSERT INTO case_changes (lab_id, principal_id, request_id, case_id, revision, change, snapshot, recorded_at)
+        VALUES ('other-lab','outsider','foreign-attach-our',$1,1,$2::jsonb,'{}'::jsonb,clock_timestamp())`,
+      [foreignCase, JSON.stringify({
+        target: foreignCase,
+        input: {
+          v: '1.0', request_id: 'foreign-attach-our', expected_revision: 0, kind: 'attach', evidence_ref: attARef,
+        },
+      })]);
+
+      await t.test('a case is found through its attached evidence without changing original-record matches', async () => {
+        const attachedOnly = await expectSearch(hosted, cookie, { q: 'evt-7', by: 'occurred', bucket: '60' });
+        assert.deepEqual(refs(attachedOnly), [attARef]);
+        assert.deepEqual(attachedOnly.cases.map((item) => item.case_id), [attachCase]);
+        assert.deepEqual(attachedOnly.cases[0]?.evidence_refs, [origARef, attARef]);
+        assert.equal(attachedOnly.cases[0]?.scope.native_invoice_id, 'ATT-INV-1');
+        assert.deepEqual(attachedOnly.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(attachedOnly.totals.cases, { count: 1, exact: true });
+        assert.ok(attachedOnly.buckets);
+        assert.deepEqual(attachedOnly.buckets.observations.map((bucket) => bucket.count), [1]);
+        assert.deepEqual(attachedOnly.buckets.cases.map((bucket) => bucket.count), [1]);
+        assert.equal(attachedOnly.buckets.cases[0]?.from, '2026-12-10T12:00:00.000Z');
+        assert.equal(attachedOnly.buckets.cases[0]?.to, '2026-12-10T13:00:00.000Z');
+
+        const attachedItem = await expectSearch(hosted, cookie, { item: 'ATT-INV-2' });
+        assert.deepEqual(refs(attachedItem), [attARef]);
+        assert.deepEqual(attachedItem.cases.map((item) => item.case_id), [attachCase]);
+        assert.deepEqual(attachedItem.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(attachedItem.totals.cases, { count: 1, exact: true });
+        assert.equal(attachedItem.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+
+        const originalOnly = await expectSearch(hosted, cookie, { q: 'evt-orig-a' });
+        assert.deepEqual(refs(originalOnly), [origARef]);
+        assert.deepEqual(originalOnly.cases.map((item) => item.case_id), [attachCase]);
+        assert.deepEqual(originalOnly.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(originalOnly.totals.cases, { count: 1, exact: true });
+
+        const attachedWindow = await expectSearch(hosted, cookie, {
+          q: 'evt-7', by: 'occurred', from: '2026-12-10T11:00:00.000Z', to: '2026-12-10T13:00:00.000Z',
+          bucket: '60',
+        });
+        assert.deepEqual(refs(attachedWindow), [attARef]);
+        assert.deepEqual(attachedWindow.cases.map((item) => item.case_id), [attachCase]);
+        assert.equal(attachedWindow.window.from, '2026-12-10T11:00:00.000Z');
+        assert.equal(attachedWindow.window.to, '2026-12-10T13:00:00.000Z');
+        assert.deepEqual(attachedWindow.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(attachedWindow.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(attachedWindow.buckets?.observations.map((bucket) => bucket.count), [0, 1]);
+        assert.deepEqual(attachedWindow.buckets?.cases.map((bucket) => bucket.count), [0, 1]);
+
+        const byCaseId = await expectSearch(hosted, cookie, { q: attachCase, by: 'occurred', bucket: '60' });
+        assert.deepEqual(refs(byCaseId), []);
+        assert.deepEqual(byCaseId.cases.map((item) => item.case_id), [attachCase]);
+        assert.deepEqual(byCaseId.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(byCaseId.buckets?.cases.map((bucket) => bucket.from), ['2026-12-10T12:00:00.000Z']);
+      });
+
+      await t.test('a case matched through several evidence records is listed, counted and bucketed once', async () => {
+        const multi = await expectSearch(hosted, cookie, { q: 'multi', by: 'received', bucket: '60' });
+        assert.deepEqual(refs(multi), [attB2Ref, attB1Ref, origBRef]);
+        assert.deepEqual(multi.cases.map((item) => item.case_id), [multiCase]);
+        assert.deepEqual(multi.cases[0]?.evidence_refs, [origBRef, attB1Ref, attB2Ref]);
+        assert.deepEqual(multi.totals.observations, { count: 3, exact: true });
+        assert.deepEqual(multi.totals.cases, { count: 1, exact: true });
+        assert.equal(multi.totals.newer_cases.count, 0);
+        assert.ok(multi.buckets);
+        assert.deepEqual(multi.buckets.observations.map((bucket) => bucket.count), [1, 0, 0, 0, 0, 0, 1, 1]);
+        assert.deepEqual(multi.buckets.cases.map((bucket) => bucket.count), [0, 0, 0, 0, 0, 0, 0, 1]);
+        assert.equal(multi.buckets.cases[7]?.from, '2026-12-11T16:00:00.000Z');
+        assert.equal(multi.buckets.cases[7]?.to, '2026-12-11T17:00:00.000Z');
+
+        const bothCases = await expectSearch(hosted, cookie, { q: 'INV-1', by: 'received', bucket: '60' });
+        assert.deepEqual(refs(bothCases), [attB2Ref, attB1Ref, origBRef, origARef]);
+        assert.deepEqual(bothCases.cases.map((item) => item.case_id), [multiCase, attachCase]);
+        assert.deepEqual(bothCases.totals.observations, { count: 4, exact: true });
+        assert.deepEqual(bothCases.totals.cases, { count: 2, exact: true });
+        assert.ok(bothCases.buckets);
+        assert.deepEqual(bothCases.buckets.observations.map((bucket) => bucket.count), [1, 1, 0, 0, 0, 0, 0, 1, 1]);
+        assert.deepEqual(bothCases.buckets.cases.map((bucket) => bucket.count), [1, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+        const occurredMulti = await expectSearch(hosted, cookie, { q: 'multi', by: 'occurred', bucket: '60' });
+        assert.deepEqual(occurredMulti.cases.map((item) => item.case_id), [multiCase]);
+        assert.deepEqual(occurredMulti.totals.cases, { count: 1, exact: true });
+        assert.equal(occurredMulti.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+        const caseSlice = occurredMulti.buckets?.cases.find((bucket) => bucket.count > 0);
+        assert.ok(caseSlice);
+        assert.equal(caseSlice.count, 1);
+        assert.equal(caseSlice.from, '2026-12-10T16:00:00.000Z');
+      });
+
+      await t.test('filters apply to one evidence observation at a time before counting the case', async () => {
+        const splitFilter = await expectSearch(hosted, cookie, {
+          q: 'multi', only: ['actor:bob', 'result:recorded'],
+        });
+        assert.deepEqual(refs(splitFilter), []);
+        assert.deepEqual(splitFilter.cases, []);
+        assert.deepEqual(splitFilter.totals.observations, { count: 0, exact: true });
+        assert.deepEqual(splitFilter.totals.cases, { count: 0, exact: true });
+        assert.equal(splitFilter.buckets, null);
+
+        const bobHeld = await expectSearch(hosted, cookie, {
+          q: 'multi', only: ['actor:bob', 'result:held'], bucket: '60',
+        });
+        assert.deepEqual(refs(bobHeld), [attB2Ref]);
+        assert.deepEqual(bobHeld.cases.map((item) => item.case_id), [multiCase]);
+        assert.deepEqual(bobHeld.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(bobHeld.totals.cases, { count: 1, exact: true });
+        assert.equal(bobHeld.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+
+        const withoutBob = await expectSearch(hosted, cookie, {
+          q: 'multi', not: ['actor:bob'], bucket: '60',
+        });
+        assert.deepEqual(refs(withoutBob), [attB1Ref, origBRef]);
+        assert.deepEqual(withoutBob.cases.map((item) => item.case_id), [multiCase]);
+        assert.deepEqual(withoutBob.totals.observations, { count: 2, exact: true });
+        assert.deepEqual(withoutBob.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(withoutBob.buckets?.observations.map((bucket) => bucket.count), [1, 0, 0, 0, 0, 0, 1]);
+        assert.deepEqual(withoutBob.buckets?.cases.map((bucket) => bucket.count), [0, 0, 0, 0, 0, 0, 1]);
+      });
+
+      await t.test('attached evidence and cases never cross labs', async () => {
+        const foreignQuery = await expectSearch(hosted, cookie, { q: 'foreign-evt-1' });
+        assert.deepEqual(refs(foreignQuery), []);
+        assert.deepEqual(foreignQuery.cases, []);
+        assert.deepEqual(foreignQuery.totals.observations, { count: 0, exact: true });
+        assert.deepEqual(foreignQuery.totals.cases, { count: 0, exact: true });
+        assert.equal(foreignQuery.buckets, null);
+
+        const attachedVisible = await expectSearch(hosted, cookie, { q: 'evt-7', by: 'occurred' });
+        assert.deepEqual(attachedVisible.cases.map((item) => item.case_id), [attachCase]);
+        assert.deepEqual(attachedVisible.totals.cases, { count: 1, exact: true });
+      });
+
+      await t.test('pinned scope stays fixed while newer attached matches count the case once', async () => {
+        const pinAt = await dbInstant(pool);
+        const firstPin = await expectSearch(hosted, cookie, { source: 'pinsrc', pin: pinAt });
+        assert.equal(firstPin.pinned_at, pinAt);
+        assert.deepEqual(refs(firstPin), [pinOrigRef]);
+        assert.deepEqual(firstPin.cases.map((item) => item.case_id), [pinCase]);
+        assert.deepEqual(firstPin.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(firstPin.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(firstPin.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(firstPin.totals.newer_cases, { count: 0, exact: true });
+        assert.ok(firstPin.buckets);
+
+        await insertObservation(pool, HOSTED_LAB, pinLateRef, pinLateSpec, await dbInstant(pool));
+        await insertAttachChange(pool, HOSTED_LAB, pinCase, pinLateRef, 1, 'attach-pin-1');
+        await insertObservation(pool, HOSTED_LAB, pinLate2Ref, pinLate2Spec, await dbInstant(pool));
+        await insertAttachChange(pool, HOSTED_LAB, pinCase, pinLate2Ref, 2, 'attach-pin-2');
+
+        const pinnedAgain = await expectSearch(hosted, cookie, { source: 'pinsrc', pin: pinAt });
+        assert.deepEqual(refs(pinnedAgain), [pinOrigRef]);
+        assert.deepEqual(pinnedAgain.cases.map((item) => item.case_id), [pinCase]);
+        assert.deepEqual(pinnedAgain.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer, { count: 2, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer_cases, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.buckets, firstPin.buckets);
+
+        const pinnedNewOnly = await expectSearch(hosted, cookie, {
+          source: 'pinsrc', item: 'PINVOICE-B', pin: pinAt,
+        });
+        assert.deepEqual(refs(pinnedNewOnly), []);
+        assert.deepEqual(pinnedNewOnly.cases, []);
+        assert.deepEqual(pinnedNewOnly.totals.observations, { count: 0, exact: true });
+        assert.deepEqual(pinnedNewOnly.totals.cases, { count: 0, exact: true });
+        assert.deepEqual(pinnedNewOnly.totals.newer, { count: 1, exact: true });
+        assert.deepEqual(pinnedNewOnly.totals.newer_cases, { count: 1, exact: true });
+        assert.equal(pinnedNewOnly.buckets, null);
+
+        const fresh = await expectSearch(hosted, cookie, { source: 'pinsrc' });
+        assert.deepEqual(refs(fresh), [pinLate2Ref, pinLateRef, pinOrigRef]);
+        assert.deepEqual(fresh.cases.map((item) => item.case_id), [pinCase]);
+        assert.deepEqual(fresh.cases[0]?.evidence_refs, [pinOrigRef, pinLateRef, pinLate2Ref]);
+        assert.deepEqual(fresh.totals.observations, { count: 3, exact: true });
+        assert.deepEqual(fresh.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(fresh.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(fresh.totals.newer_cases, { count: 0, exact: true });
+        assert.equal(fresh.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 3);
+        assert.equal(fresh.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+
+        const rolling = await expectSearch(hosted, cookie, { source: 'pinsrc', last: '60' });
+        assert.deepEqual(refs(rolling), [pinLate2Ref, pinLateRef]);
+        assert.deepEqual(rolling.cases.map((item) => item.case_id), [pinCase]);
+        assert.deepEqual(rolling.totals.observations, { count: 2, exact: true });
+        assert.deepEqual(rolling.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(rolling.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(rolling.totals.newer_cases, { count: 0, exact: true });
+        assert.equal(rolling.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 2);
+        assert.equal(rolling.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+      });
+
+      await t.test('a post-pin attachment leaves the same pinned case results, totals and bars unchanged', async () => {
+        const storedRef = refFor('a5000000', 1);
+        const origRef = refFor('a5000000', 2);
+        const storedSpec = evidenceSpec({
+          org: 'org-stored-pin', source: 'storedpin', nativeId: 'stored-pin-target',
+          invoiceId: 'STOREDPIN-INV-1', actor: 'stored-actor', operation: 'storedpin.event',
+          result: 'recorded', occurredAt: '2026-12-10T09:00:00.000Z',
+          receivedAt: '2026-12-11T09:00:00.000Z',
+        });
+        const origSpec = evidenceSpec({
+          org: 'org-stored-pin', source: 'storedpin', nativeId: 'stored-pin-orig',
+          invoiceId: 'STOREDPIN-ORIG-1', actor: 'stored-actor', operation: 'storedpin.open',
+          result: 'recorded', occurredAt: '2026-12-10T08:00:00.000Z',
+          receivedAt: '2026-12-11T08:00:00.000Z',
+        });
+        await insertObservation(pool, HOSTED_LAB, storedRef, storedSpec, storedSpec.receivedAt);
+        await insertObservation(pool, HOSTED_LAB, origRef, origSpec, origSpec.receivedAt);
+
+        // The matching observation is already stored, but no case cites it yet.
+        const opened = await hosted.inject({
+          method: 'POST', url: '/api/v1/cases', headers: { cookie },
+          payload: { v: '1.0', request_id: 'stored-pin-open-1', evidence_ref: origRef },
+        });
+        assert.equal(opened.statusCode, 201, opened.body);
+        const storedCaseId = opened.json<{ case_id: string }>().case_id;
+
+        const baseline = await expectSearch(hosted, cookie, {
+          item: 'STOREDPIN-INV-1', by: 'occurred', bucket: '60',
+        });
+        assert.deepEqual(refs(baseline), [storedRef]);
+        assert.deepEqual(baseline.cases, []);
+        assert.deepEqual(baseline.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(baseline.totals.cases, { count: 0, exact: true });
+        assert.deepEqual(baseline.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(baseline.totals.newer_cases, { count: 0, exact: true });
+        assert.equal(baseline.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+        assert.equal(baseline.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 0);
+        const pinnedAt = baseline.pinned_at;
+
+        // The analyst attaches the stored record through the real change route
+        // after the pin was taken.
+        const attached = await hosted.inject({
+          method: 'POST', url: `/api/v1/cases/${storedCaseId}/changes`, headers: { cookie },
+          payload: {
+            v: '1.0', request_id: 'stored-pin-attach-1', expected_revision: 0,
+            kind: 'attach', evidence_ref: storedRef,
+          },
+        });
+        assert.equal(attached.statusCode, 200, attached.body);
+        assert.deepEqual(
+          attached.json<{ evidence_refs: string[] }>().evidence_refs, [origRef, storedRef]);
+
+        const pinnedAgain = await expectSearch(hosted, cookie, {
+          item: 'STOREDPIN-INV-1', by: 'occurred', bucket: '60', pin: pinnedAt,
+        });
+        assert.equal(pinnedAgain.pinned_at, pinnedAt);
+        assert.deepEqual(refs(pinnedAgain), [storedRef]);
+        assert.deepEqual(pinnedAgain.cases, []);
+        assert.deepEqual(pinnedAgain.totals, baseline.totals);
+        assert.deepEqual(pinnedAgain.buckets, baseline.buckets);
+        assert.deepEqual(pinnedAgain.window, baseline.window);
+
+        const fresh = await expectSearch(hosted, cookie, {
+          item: 'STOREDPIN-INV-1', by: 'occurred', bucket: '60',
+        });
+        assert.ok(fresh.pinned_at > pinnedAt);
+        assert.deepEqual(refs(fresh), [storedRef]);
+        assert.deepEqual(fresh.cases.map((item) => item.case_id), [storedCaseId]);
+        assert.deepEqual(fresh.cases[0]?.evidence_refs, [origRef, storedRef]);
+        assert.deepEqual(fresh.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(fresh.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(fresh.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(fresh.totals.newer_cases, { count: 0, exact: true });
+        assert.equal(fresh.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+        assert.equal(fresh.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+      });
+
+      await t.test('a post-pin attachment does not move an already matched pinned case time bar', async () => {
+        const earlyRef = refFor('a5000000', 3);
+        const laterRef = refFor('a5000000', 4);
+        const earlySpec = evidenceSpec({
+          org: 'org-bucket-pin', source: 'bucketpin', nativeId: 'bucket-pin-early',
+          invoiceId: 'BUCKETPIN-INV-1', actor: 'bucket-actor', operation: 'bucketpin.event',
+          result: 'recorded', occurredAt: '2026-12-10T08:00:00.000Z',
+          receivedAt: '2026-12-11T10:00:00.000Z',
+        });
+        const laterSpec = evidenceSpec({
+          org: 'org-bucket-pin', source: 'bucketpin', nativeId: 'bucket-pin-later',
+          invoiceId: 'BUCKETPIN-INV-1', actor: 'bucket-actor', operation: 'bucketpin.event',
+          result: 'recorded', occurredAt: '2026-12-10T12:00:00.000Z',
+          receivedAt: '2026-12-11T12:00:00.000Z',
+        });
+        await insertObservation(pool, HOSTED_LAB, earlyRef, earlySpec, earlySpec.receivedAt);
+        await insertObservation(pool, HOSTED_LAB, laterRef, laterSpec, laterSpec.receivedAt);
+
+        const opened = await hosted.inject({
+          method: 'POST', url: '/api/v1/cases', headers: { cookie },
+          payload: { v: '1.0', request_id: 'bucket-pin-open-1', evidence_ref: earlyRef },
+        });
+        assert.equal(opened.statusCode, 201, opened.body);
+        const bucketCaseId = opened.json<{ case_id: string }>().case_id;
+
+        const baseline = await expectSearch(hosted, cookie, {
+          item: 'BUCKETPIN-INV-1', by: 'occurred', bucket: '60',
+        });
+        assert.deepEqual(refs(baseline), [laterRef, earlyRef]);
+        assert.deepEqual(baseline.cases.map((item) => item.case_id), [bucketCaseId]);
+        assert.deepEqual(baseline.totals.observations, { count: 2, exact: true });
+        assert.deepEqual(baseline.totals.cases, { count: 1, exact: true });
+        assert.equal(baseline.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 2);
+        assert.equal(baseline.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+        assert.equal(
+          baseline.buckets?.cases.find((bucket) => bucket.count > 0)?.from,
+          '2026-12-10T08:00:00.000Z');
+        const pinnedAt = baseline.pinned_at;
+
+        const attached = await hosted.inject({
+          method: 'POST', url: `/api/v1/cases/${bucketCaseId}/changes`, headers: { cookie },
+          payload: {
+            v: '1.0', request_id: 'bucket-pin-attach-1', expected_revision: 0,
+            kind: 'attach', evidence_ref: laterRef,
+          },
+        });
+        assert.equal(attached.statusCode, 200, attached.body);
+        assert.deepEqual(
+          attached.json<{ evidence_refs: string[] }>().evidence_refs, [earlyRef, laterRef]);
+
+        const pinnedAgain = await expectSearch(hosted, cookie, {
+          item: 'BUCKETPIN-INV-1', by: 'occurred', bucket: '60', pin: pinnedAt,
+        });
+        assert.deepEqual(refs(pinnedAgain), [laterRef, earlyRef]);
+        assert.deepEqual(pinnedAgain.cases.map((item) => item.case_id), [bucketCaseId]);
+        assert.deepEqual(pinnedAgain.totals, baseline.totals);
+        assert.deepEqual(pinnedAgain.buckets, baseline.buckets);
+        assert.equal(
+          pinnedAgain.buckets?.cases.find((bucket) => bucket.count > 0)?.from,
+          '2026-12-10T08:00:00.000Z');
+
+        const fresh = await expectSearch(hosted, cookie, {
+          item: 'BUCKETPIN-INV-1', by: 'occurred', bucket: '60',
+        });
+        assert.deepEqual(refs(fresh), [laterRef, earlyRef]);
+        assert.deepEqual(fresh.cases.map((item) => item.case_id), [bucketCaseId]);
+        assert.deepEqual(fresh.cases[0]?.evidence_refs, [earlyRef, laterRef]);
+        assert.deepEqual(fresh.totals.observations, { count: 2, exact: true });
+        assert.deepEqual(fresh.totals.cases, { count: 1, exact: true });
+        assert.equal(fresh.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 2);
+        assert.equal(fresh.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+        assert.equal(
+          fresh.buckets?.cases.find((bucket) => bucket.count > 0)?.from,
+          '2026-12-10T12:00:00.000Z');
       });
     } finally {
       await hosted.close();

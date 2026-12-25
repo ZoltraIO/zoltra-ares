@@ -4,7 +4,7 @@ import { Value } from '@sinclair/typebox/value';
 import { manualApi } from '../../apps/api/manual.js';
 import { connector, disposableLab, invoice, operator, viewer } from '../../apps/api/synthetic.js';
 import { ExampleDefender, samplePacket } from '../../packages/contracts/fixture.js';
-import { CaseDecisionConflict, CaseExistsConflict, CaseOpenConflict, CaseRevisionConflict, CaseSnapshot,
+import { CaseDecisionConflict, CaseExistsConflict, CaseOpenConflict, CaseRead, CaseRevisionConflict, CaseSnapshot,
   TurnDocument, type Observation } from '../../packages/contracts/v1.js';
 import { migrate, Store } from '../../packages/core/store.js';
 
@@ -289,6 +289,192 @@ test('P01 disposable PostgreSQL vertical', async (t) => disposableLab(async (sto
         }
       }
       assert.deepEqual((await reader.inject(existingCaseUrl)).json(), before);
+    });
+
+    await t.test('attach links an exact stored observation to an open case with revision, request ID and audit', async () => {
+      const { rows: [caseB] } = await pool.query<{ case_id: string }>(
+        `SELECT case_id::text AS case_id FROM cases WHERE lab_id='copperline' AND org_id='org-b'`);
+      const { rows: [originalB] } = await pool.query<{ ref: string }>(
+        `SELECT ref::text AS ref FROM observations WHERE lab_id='copperline' AND org_id='org-b' AND native_id='ticket-42'`);
+      const { rows: [followup0] } = await pool.query<{ ref: string }>(
+        `SELECT ref::text AS ref FROM observations WHERE lab_id='copperline' AND native_id='followup-0'`);
+      const { rows: [followup1] } = await pool.query<{ ref: string }>(
+        `SELECT ref::text AS ref FROM observations WHERE lab_id='copperline' AND native_id='followup-1'`);
+      assert.ok(caseB && originalB && followup0 && followup1);
+      const url = `/api/v1/cases/${caseB.case_id}/changes`;
+      const admin = manualApi(store, { labId: 'copperline', principalId: 'admin' });
+      try {
+        const attachOne = {
+          v: '1.0', request_id: 'attach-p01-1', expected_revision: 0, kind: 'attach',
+          evidence_ref: followup0.ref, note: 'Second billing ticket for the same invoice.',
+        };
+        for (const [client, status, error] of [
+          [reader, 403, 'membership_required'], [noMembership, 403, 'membership_required'],
+          [outsider, 404, 'case_not_found'],
+        ] as const) {
+          const denied = await client.inject({ method: 'POST', url, payload: attachOne });
+          assert.equal(denied.statusCode, status);
+          assert.deepEqual(denied.json(), { error });
+        }
+        assert.equal((await api.inject({
+          method: 'POST', url, payload: { ...attachOne, note: '   ' },
+        })).statusCode, 422);
+        assert.equal((await api.inject({
+          method: 'POST', url, payload: { ...attachOne, expected_revision: '0' },
+        })).statusCode, 422);
+        const duplicateOriginal = await admin.inject({ method: 'POST', url, payload: {
+          v: '1.0', request_id: 'attach-p01-orig', expected_revision: 0, kind: 'attach', evidence_ref: originalB.ref,
+        } });
+        assert.equal(duplicateOriginal.statusCode, 409);
+        assert.deepEqual(duplicateOriginal.json(), { error: 'evidence_already_attached' });
+        const missing = await admin.inject({ method: 'POST', url, payload: {
+          v: '1.0', request_id: 'attach-p01-missing', expected_revision: 0, kind: 'attach',
+          evidence_ref: '00000000-0000-4000-8000-000000000000',
+        } });
+        assert.equal(missing.statusCode, 404);
+        assert.deepEqual(missing.json(), { error: 'observation_not_found' });
+
+        const observationBefore = (await reader.inject(`/api/v1/observations/${followup0.ref}`)).body;
+        const first = await admin.inject({ method: 'POST', url, payload: attachOne });
+        assert.equal(first.statusCode, 200, first.body);
+        const snapshotOne = first.json<CaseSnapshot>();
+        assert.equal(snapshotOne.revision, 1);
+        assert.equal(snapshotOne.owner, 'analyst');
+        assert.deepEqual(snapshotOne.scope, b.subject);
+        assert.deepEqual(snapshotOne.evidence_refs, [originalB.ref, followup0.ref]);
+        assert.deepEqual((await admin.inject({ method: 'POST', url, payload: attachOne })).json(), snapshotOne);
+        const conflict = await admin.inject({
+          method: 'POST', url, payload: { ...attachOne, note: 'Changed note.' },
+        });
+        assert.equal(conflict.statusCode, 409);
+        assert.deepEqual(conflict.json(), { error: 'request_conflict' });
+        const stale = await admin.inject({ method: 'POST', url, payload: {
+          v: '1.0', request_id: 'attach-p01-stale', expected_revision: 0, kind: 'attach', evidence_ref: followup1.ref,
+        } });
+        assert.equal(stale.statusCode, 409);
+        assert.ok(Value.Check(CaseRevisionConflict, stale.json()));
+        assert.deepEqual(stale.json(), { error: 'case_revision_conflict', current: snapshotOne });
+
+        const read = await reader.inject(`/api/v1/cases/${caseB.case_id}`);
+        assert.equal(read.statusCode, 200);
+        assert.ok(Value.Check(CaseRead, read.json()));
+        const view = read.json<{
+          case: CaseSnapshot;
+          changes: Array<{ revision: number; principal_id: string; change: { target: string | null; input: Record<string, unknown> } }>;
+        }>();
+        assert.deepEqual(view.case, snapshotOne);
+        assert.deepEqual(view.changes.map((row) => row.revision), [0, 1]);
+        assert.equal(view.changes[1]?.principal_id, 'admin');
+        assert.deepEqual(view.changes[1]?.change, { target: caseB.case_id, input: attachOne });
+        assert.equal((await reader.inject(`/api/v1/observations/${followup0.ref}`)).body, observationBefore);
+
+        const second = await admin.inject({ method: 'POST', url, payload: {
+          v: '1.0', request_id: 'attach-p01-2', expected_revision: 1, kind: 'attach', evidence_ref: followup1.ref,
+        } });
+        assert.equal(second.statusCode, 200, second.body);
+        assert.deepEqual(second.json<CaseSnapshot>().evidence_refs, [originalB.ref, followup0.ref, followup1.ref]);
+        const resolved = await api.inject({ method: 'POST', url, payload: {
+          v: '1.0', request_id: 'attach-p01-resolve', expected_revision: 2, kind: 'resolve',
+          disposition: 'routine_dispute', reason: 'Closed with all three linked records.',
+        } });
+        assert.equal(resolved.statusCode, 200, resolved.body);
+        assert.equal(resolved.json<CaseSnapshot>().status, 'resolved');
+        assert.deepEqual(resolved.json<CaseSnapshot>().evidence_refs, [originalB.ref, followup0.ref, followup1.ref]);
+      } finally {
+        await admin.close();
+      }
+    });
+
+    await t.test('attached records count as existing cases for simultaneous and later opens', async () => {
+      const admin = manualApi(store, { labId: 'copperline', principalId: 'admin' });
+      try {
+        const original = await store.ingest(connector, {
+          ...invoice('org-a', 55000), native_id: 'attach-unique-orig-1',
+          subject: { org_id: 'org-a', source: 'billing', native_invoice_id: 'INV-ATTACH-UNIQUE-1' },
+        });
+        const attachedRef = await store.ingest(connector, {
+          ...invoice('org-a', 55001), native_id: 'attach-unique-attached-1',
+          subject: { org_id: 'org-a', source: 'billing', native_invoice_id: 'INV-ATTACH-UNIQUE-1' },
+        });
+        const opened = await api.inject(open(original.ref, 'attach-unique-open'));
+        assert.equal(opened.statusCode, 201, opened.body);
+        const base = opened.json<CaseSnapshot>();
+        const attachBody = {
+          v: '1.0' as const, request_id: 'attach-unique-attach', expected_revision: 0,
+          kind: 'attach' as const, evidence_ref: attachedRef.ref,
+          note: 'Same invoice, attached for the duplicate check.',
+        };
+        const attachUrl = `/api/v1/cases/${base.case_id}/changes`;
+        const attached = await admin.inject({ method: 'POST', url: attachUrl, payload: attachBody });
+        assert.equal(attached.statusCode, 200, attached.body);
+        const withAttached = attached.json<CaseSnapshot>();
+        assert.deepEqual(withAttached.evidence_refs, [original.ref, attachedRef.ref]);
+        assert.deepEqual((await admin.inject({
+          method: 'POST', url: attachUrl, payload: attachBody,
+        })).json(), withAttached);
+        assert.deepEqual((await admin.inject({
+          method: 'POST', url: attachUrl, payload: { ...attachBody, note: 'Changed note.' },
+        })).json(), { error: 'request_conflict' });
+        assert.deepEqual((await admin.inject({
+          method: 'POST', url: attachUrl,
+          payload: {
+            ...attachBody, request_id: 'attach-unique-orig-dup', evidence_ref: original.ref,
+            expected_revision: withAttached.revision,
+          },
+        })).json(), { error: 'evidence_already_attached' });
+        assert.deepEqual((await admin.inject({
+          method: 'POST', url: attachUrl,
+          payload: {
+            ...attachBody, request_id: 'attach-unique-attached-dup',
+            expected_revision: withAttached.revision,
+          },
+        })).json(), { error: 'evidence_already_attached' });
+
+        const count = async (table: 'cases' | 'case_changes') =>
+          (await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM ${table} WHERE lab_id=$1`, ['copperline'])).rows[0]!.n;
+        const casesBefore = await count('cases');
+        const changesBefore = await count('case_changes');
+
+        const [first, second] = await Promise.all([
+          api.inject(open(attachedRef.ref, 'attach-unique-open-1')),
+          admin.inject(open(attachedRef.ref, 'attach-unique-open-2')),
+        ]);
+        for (const response of [first, second]) {
+          assert.equal(response.statusCode, 409, response.body);
+          assert.ok(Value.Check(CaseExistsConflict, response.json()));
+          assert.deepEqual(response.json(), { error: 'case_exists_for_evidence', current: withAttached });
+        }
+        const later = await api.inject(open(attachedRef.ref, 'attach-unique-open-late'));
+        assert.equal(later.statusCode, 409);
+        assert.deepEqual(later.json(), { error: 'case_exists_for_evidence', current: withAttached });
+        assert.equal(await count('cases'), casesBefore);
+        assert.equal(await count('case_changes'), changesBefore);
+        assert.equal((await pool.query(
+          'SELECT 1 FROM case_changes WHERE lab_id=$1 AND principal_id=$2 AND request_id=$3',
+          ['copperline', 'analyst', 'attach-unique-open-1'])).rowCount, 0);
+
+        const resolved = await api.inject({
+          method: 'POST', url: attachUrl, payload: {
+            v: '1.0', request_id: 'attach-unique-resolve', expected_revision: 1, kind: 'resolve',
+            disposition: 'routine_dispute', reason: 'Closed to check attach-aware uniqueness.',
+          },
+        });
+        assert.equal(resolved.statusCode, 200, resolved.body);
+        const closed = resolved.json<CaseSnapshot>();
+        assert.equal(closed.status, 'resolved');
+        assert.deepEqual(closed.evidence_refs, [original.ref, attachedRef.ref]);
+        const afterResolve = await admin.inject(open(attachedRef.ref, 'attach-unique-open-after-resolve'));
+        assert.equal(afterResolve.statusCode, 409);
+        assert.ok(Value.Check(CaseExistsConflict, afterResolve.json()));
+        assert.deepEqual(afterResolve.json(), { error: 'case_exists_for_evidence', current: closed });
+        assert.deepEqual((await reader.inject(`/api/v1/cases/${base.case_id}`)).json().case, closed);
+        assert.deepEqual((await admin.inject({
+          method: 'POST', url: attachUrl, payload: attachBody,
+        })).json(), withAttached);
+      } finally {
+        await admin.close();
+      }
     });
   } finally {
     await Promise.all([api.close(), reader.close(), outsider.close(), noMembership.close(), nonOwner.close()]);

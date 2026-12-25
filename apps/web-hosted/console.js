@@ -22,6 +22,7 @@ const state = {
   huntSources: new Set(),
   huntTimes: null,
   huntSaving: null,
+  attach: { open: new Map(), said: new Map(), sent: new Map(), busy: new Set() },
   huntMore: false,
   huntPages: null,
   caseEvidence: null,
@@ -51,6 +52,8 @@ const ERRORS = {
   case_not_found: 'That case was not found in your lab.',
   case_owner_required: 'Only the case owner can resolve this case.',
   case_revision_conflict: 'This case changed. Reload it and try again.',
+  evidence_already_attached: 'That record is already in this case.',
+  evidence_limit_reached: 'That case already has 20 records, the most it can hold. Pick another case.',
   request_conflict: 'This request conflicts with an earlier one. Reload and try again.',
   invalid_contract: 'Some of the information is missing or invalid. Check it and try again.',
   invalid_request: 'The request could not be processed. Check it and try again.',
@@ -98,6 +101,7 @@ function el(tag, props, ...children) {
 
 function setNotice(message, kind = 'info') {
   const notice = document.getElementById('notice');
+  delete notice.dataset.about;
   if (!message) {
     notice.hidden = true;
     notice.textContent = '';
@@ -390,7 +394,7 @@ function draftsFor(scope) {
   return draftKeys().filter((key) => key.startsWith(owner)).map((key) => {
     const [caseId, kind, ref] = key.slice(owner.length).split('|').map(decodeURIComponent);
     return { scope: caseId, kind, ref, ...readKey(key) };
-  }).filter((entry) => entry.text && entry.kind !== HANDOFF_RECEIVER.kind && (!scope || entry.scope === scope));
+  }).filter((entry) => entry.text && ![HANDOFF_RECEIVER.kind, 'attach case'].includes(entry.kind) && (!scope || entry.scope === scope));
 }
 
 // Text whose form is not on this page, for example because a colleague took
@@ -1002,16 +1006,61 @@ function row(main, actions) {
 function changeSummary(change) {
   const input = change && typeof change === 'object' ? change.input : null;
   if (!input || typeof input !== 'object') return 'recorded a change';
-  if ('evidence_ref' in input) return 'opened the case from evidence';
+  if (input.kind === 'attach') return 'added evidence to the case';
+  if (!('kind' in input) && 'evidence_ref' in input) return 'opened the case from evidence';
   if (input.kind === 'resolve') return 'resolved the case';
   if (input.kind === 'takeover') return 'took over the case';
   return 'recorded a case change';
 }
 
+// Stored records never change, so each one is read once.
+const storedRecords = new Map();
+const recordReads = new Map();
+
+function readStored(ref) {
+  // One read per drawing of the page, so Refresh tries again after a stuck one.
+  const key = `${state.renderToken}|${ref}`;
+  if (!recordReads.has(key)) {
+    recordReads.set(key, api(`/api/v1/observations/${encodeURIComponent(ref)}`, { quiet: true })
+      .then((result) => { if (result.ok && result.data && result.data.subject) storedRecords.set(ref, result.data); })
+      .catch(() => { /* Shown by its ID instead. */ })
+      .finally(() => recordReads.delete(key)));
+  }
+  return recordReads.get(key);
+}
+
+function attachInput(entry) {
+  const input = entry && entry.change ? entry.change.input : null;
+  return input && input.kind === 'attach' ? input : null;
+}
+
+// Names one exact stored record and links to it. The page doesn't wait for the
+// details: they are filled in place, so a slow lookup can't hold up a case.
+function recordLine(ref, spot) {
+  const link = el('a', { id: `record-in-${spot}`, class: 'state-link' });
+  const about = el('p', { class: 'row-sub' });
+  const fill = (missing) => {
+    const record = storedRecords.get(ref);
+    const name = record ? record.subject.native_invoice_id : undefined;
+    link.setAttribute('href', searchHash({ q: name, record: ref }));
+    link.textContent = `Record ${record ? record.native_id : ref}`;
+    about.textContent = record ? `${name} · ${record.subject.org_id} / ${record.subject.source} · ${recordAction(record)} · ${record.occurred_at ? `happened ${formatTime(record.occurred_at)}` : 'time not recorded'}` : missing;
+  };
+  fill('Loading its details.');
+  if (!storedRecords.has(ref)) void readStored(ref).then(() => fill("Its details couldn't be loaded."));
+  return [el('p', {}, link), about];
+}
+
+function attachNoteLine(input) {
+  return input.note ? el('blockquote', { class: 'note-text', text: input.note }) : null;
+}
+
 // Someone else, or another tab, opened this record's case first.
-async function showExistingCase(kase, page) {
+async function showExistingCase(kase, page, ref) {
   await rerender();
-  setNotice(`A case was already opened from the record for ${kase.scope.native_invoice_id}, so no new one was opened. `, 'info');
+  const added = kase.evidence_refs.includes(ref) && kase.evidence_refs[0] !== ref;
+  setNotice(added ? `That record is already in the case for ${kase.scope.native_invoice_id}, so no new case was opened. `
+    : `A case was already opened from the record for ${kase.scope.native_invoice_id}, so no new one was opened. `, 'info');
   const link = el('a', { id: 'notice-case', class: 'link', href: `#/cases/${encodeURIComponent(kase.case_id)}`, text: 'Open that case' });
   const notice = document.getElementById('notice');
   notice.append(link);
@@ -1028,7 +1077,7 @@ async function claimObservation(ref, page) {
     body: { v: '1.0', request_id: requestId(), evidence_ref: ref },
   });
   if (result.status === 409 && result.data && result.data.error === 'case_exists_for_evidence') {
-    await showExistingCase(result.data.current, page);
+    await showExistingCase(result.data.current, page, ref);
     return;
   }
   if (!result.ok) {
@@ -1314,6 +1363,7 @@ function shiftContent(data, pauses) {
       [
         el('p', { class: 'row-title', text: `${item.principal_label} ${changeSummary(item.change)}` }),
         el('p', { class: 'row-sub', text: `Revision ${item.revision} · ${formatTime(item.recorded_at)}` }),
+        ...(attachInput(item) ? [recordLine(attachInput(item).evidence_ref, `recent-${item.change.target || ''}-${item.revision}`), attachNoteLine(attachInput(item))].flat() : []),
       ],
       item.change && item.change.target
         ? [el('a', { class: 'ghost', href: `#/cases/${encodeURIComponent(item.change.target)}`, text: 'Open case' })]
@@ -2916,12 +2966,22 @@ function renderCase(data, ctx) {
     el('dt', { text: 'Case ID' }), el('dd', { class: 'mono', text: item.case_id }),
   );
 
+  const attached = new Map(changes.filter(attachInput).map((change) => [attachInput(change).evidence_ref, change]));
+  const who = (change) => change.principal_label || labels[change.principal_id] || 'Lab member';
+  const several = evidenceRef && item.evidence_refs.length > 1;
   const evidenceSection = section('Evidence', evidenceRef ? `${item.evidence_refs.length} linked` : 'None linked',
     evidenceRef
       ? [
+        ...item.evidence_refs.map((ref, index) => {
+          const change = attached.get(ref);
+          return row([...recordLine(ref, `evidence-${index}`),
+            el('p', { class: 'row-sub', text: index === 0 ? 'The case was opened from this record.'
+              : change ? `Added by ${who(change)}, ${formatTime(change.recorded_at)}.` : 'Added later.' }),
+            change ? attachNoteLine(attachInput(change)) : null]);
+        }),
         el('div', { class: 'inline-form' },
           el('button', {
-            class: 'button secondary', type: 'button', text: observation ? 'Hide evidence' : 'Show evidence',
+            class: 'button secondary', type: 'button', text: `${observation ? 'Hide' : 'Show'} ${several ? 'original record' : 'evidence'}`,
             onclick: () => {
               if (observation) {
                 state.caseEvidence = null;
@@ -2941,8 +3001,9 @@ function renderCase(data, ctx) {
 
   const historyBody = changes.length
     ? changes.map((change) => row([
-      el('p', { class: 'row-title', text: `${change.principal_label || labels[change.principal_id] || 'Lab member'} ${changeSummary(change.change)}` }),
+      el('p', { class: 'row-title', text: `${who(change)} ${changeSummary(change.change)}` }),
       el('p', { class: 'row-sub', text: `Revision ${change.revision} · ${formatTime(change.recorded_at)}` }),
+      ...(attachInput(change) ? [recordLine(attachInput(change).evidence_ref, `history-${change.revision}`), attachNoteLine(attachInput(change))].flat() : []),
     ]))
     : el('p', { class: 'empty', text: 'No changes yet.' });
 
@@ -4037,7 +4098,10 @@ function recordPreview(detail) {
   }
   const { record, entity } = detail;
   const { org_id: org, source, native_invoice_id: name } = record.subject;
-  const { own, related } = entity ? casesForRecord(record, entity.cases) : { own: [], related: [] };
+  const known = entity ? knownCases(record, entity.cases) : [];
+  const { own, related } = casesForRecord(record, known);
+  const added = own.filter((item) => item.evidence_refs[0] !== record.ref);
+  const listed = Boolean(state.hunt && state.hunt.cases);
   const others = entity ? entity.observations.filter((other) => other.ref !== record.ref) : [];
   const claim = entity && !own.length && state.me.can_write
     ? el('button', {
@@ -4052,14 +4116,16 @@ function recordPreview(detail) {
       own.length === 1 ? el('a', { class: 'button', href: `#/cases/${encodeURIComponent(own[0].case_id)}`, text: 'Open case' }) : null),
     el('section', { class: `state-block${entity ? '' : ' warn'}`, 'aria-label': 'Case' },
       el('p', { class: 'state-text', text: !entity ? "Unknown. ARES couldn't check for cases."
-        : own.length ? (own.length === 1 ? 'A case was opened from this record.' : `${own.length} cases were opened from this record.`)
-          : 'No case has been opened from this record.' }),
+        : own.length ? (added.length ? (own.length === 1 ? 'This record was added to a case.' : `This record is in ${own.length} cases.`)
+          : own.length === 1 ? 'A case was opened from this record.' : `${own.length} cases were opened from this record.`)
+          : listed ? 'No case has been opened from this record.' : "No case on this item uses this record. ARES couldn't check the other cases." }),
       own.length ? el('ul', { class: 'p-list' }, own.map(caseLine)) : null,
       related.length ? el('p', { class: 'p-note', text: `${related.length === 1 ? 'A case' : `${related.length} cases`} opened from other records about the same item:` }) : null,
       related.length ? el('ul', { class: 'p-list' }, related.map(caseLine)) : null,
       claim ? el('div', { class: 'p-actions' }, claim, el('span', { class: 'hint', text: 'You become the owner.' }))
         : !entity ? el('p', { class: 'p-note', text: 'Refresh before opening a case, so you don\'t open a second one.' })
-          : !own.length ? el('p', { class: 'p-note', text: 'Your role is read only, so you can\'t open a case.' }) : null),
+          : !own.length ? el('p', { class: 'p-note', text: 'Your role is read only, so you can\'t open a case.' }) : null,
+      entity && state.me.can_write ? attachPart(record, own, related) : null),
     el('section', { class: 'p-part' }, el('h3', { text: 'Source record' }), fieldInspector(record)),
     el('section', { class: 'p-part' }, el('h3', { text: 'Other records about this item' }),
       !entity ? el('p', { class: 'row-sub', text: "Unknown. These couldn't be loaded." })
@@ -4072,6 +4138,275 @@ function recordPreview(detail) {
   ];
 }
 
+// ---------- Add a record to an existing case ----------
+// A record can sit in a case about another item, so the full case list is used too.
+function knownCases(record, cases) {
+  const more = state.hunt && state.hunt.cases ? state.hunt.cases : [];
+  return [...cases, ...more.filter((item) => (item.evidence_refs || []).includes(record.ref) && !cases.some((known) => known.case_id === item.case_id))];
+}
+
+const attachNoteDraft = (ref) => ({ scope: 'lab', kind: 'attach note', ref });
+const attachCaseDraft = (ref) => ({ scope: 'lab', kind: 'attach case', ref });
+
+// The last add sent for a record, until its answer is known. It outlives a
+// reload, so a lost answer can still be matched to the case history.
+const attachSentDraft = (ref) => ({ scope: 'lab', kind: 'attach case', ref: `sent ${ref}` });
+
+function lastSent(ref) {
+  const { sent } = state.attach;
+  const kept = sent.has(ref) ? null : readDraft(attachSentDraft(ref));
+  if (kept) try { sent.set(ref, JSON.parse(kept.text)); } catch { /* Treated as never sent. */ }
+  return sent.get(ref);
+}
+
+function keepSent(ref, entry) {
+  if (entry) state.attach.sent.set(ref, entry); else state.attach.sent.delete(ref);
+  storeKey(draftKey(attachSentDraft(ref)), entry ? { text: JSON.stringify(entry) } : null);
+}
+
+// Results for records that are no longer on screen. Each keeps its own line, so
+// one can't hide another, and they stay in view until closed.
+function noteResult(ref, text, tone) {
+  const notice = document.getElementById('notice');
+  if (!notice.querySelector('[data-record]')) {
+    // Something already said here, such as a link to a case, stays above the result.
+    const focused = notice.contains(document.activeElement) ? document.activeElement : null;
+    const earlier = notice.hidden ? [] : [...notice.childNodes];
+    const tone0 = notice.classList.contains('error') ? 'warn' : 'ok';
+    notice.hidden = false;
+    notice.replaceChildren(...(earlier.length ? [el('span', { class: 'result', 'data-record': notice.dataset.about || '', 'data-tone': tone0 }, earlier)] : []), el('button', {
+      id: 'notice-close', class: 'link', type: 'button', text: 'Close',
+      onclick: () => {
+        setNotice(null);
+        const row = document.querySelector('#hunt-rows .q-row.selected');
+        if (row) row.focus({ preventScroll: true });
+      },
+    }));
+    if (focused) focused.focus({ preventScroll: true });
+  }
+  for (const line of notice.querySelectorAll('[data-record]')) if (line.dataset.record === ref) line.remove();
+  notice.insertBefore(el('span', { class: 'result', 'data-record': ref, 'data-tone': tone, text }), document.getElementById('notice-close'));
+  markResults();
+}
+
+function markResults() {
+  const notice = document.getElementById('notice');
+  notice.className = `notice results ${notice.querySelector('[data-tone="warn"]') ? 'warn' : 'ok'}`;
+  // On a phone the results stay on top, so a focused row must stop below them.
+  document.getElementById('main').style.setProperty('--results', `${notice.offsetHeight}px`);
+}
+
+// A newer answer replaces that record's earlier result. Other results stay.
+function dropResult(ref) {
+  const lines = [...document.querySelectorAll('#notice [data-record]')];
+  const old = lines.filter((line) => line.dataset.record === ref);
+  if (!old.length) return;
+  if (old.length === lines.length) { setNotice(null); return; }
+  for (const line of old) line.remove();
+  markResults();
+}
+
+const hasResults = () => Boolean(document.querySelector('#notice [data-record]'));
+
+// The revision is the one on screen when the case was picked. The server
+// refuses the change if the case has moved since.
+function pickCase(ref, item) {
+  clearDraft(attachCaseDraft(ref));
+  if (item) writeDraft({ ...attachCaseDraft(ref), base: item.revision }, item.case_id);
+}
+
+function caseTag(item) {
+  return `${item.scope.native_invoice_id}, case ${item.case_id.slice(0, 8)}`;
+}
+
+function attachPart(record, own, related) {
+  const { ref } = record;
+  const { open, said, busy } = state.attach;
+  const cases = state.hunt ? state.hunt.cases : null;
+  const picked = readDraft(attachCaseDraft(ref));
+  const free = (cases || []).filter((item) => item.status === 'open' && !own.some((mine) => mine.case_id === item.case_id))
+    .sort((a, b) => a.scope.native_invoice_id.localeCompare(b.scope.native_invoice_id) || String(a.opened_at).localeCompare(String(b.opened_at)));
+  if (cases && picked && !free.some((item) => item.case_id === picked.text)) {
+    // It was resolved, or it already has this record. The note stays.
+    clearDraft(attachCaseDraft(ref));
+    picked.gone = true;
+    const kept = readDraft(attachNoteDraft(ref)) ? ' Your note is kept.' : '';
+    const holder = own.find((mine) => mine.case_id === picked.text);
+    said.set(ref, { text: holder ? `This record is now in the case for ${caseTag(holder)}.${kept}` : `The case you picked is no longer open.${kept} Choose another case.`, tone: 'warn', caseId: picked.text });
+  }
+  const lost = busy.has(ref) ? null : lastSent(ref);
+  const landed = lost && own.find((item) => item.case_id === lost.caseId);
+  if (landed && !lost.checking) {
+    said.set(ref, { text: `This record is now in the case for ${caseTag(landed)}. Checking whether that was your add.`, tone: 'warn', caseId: landed.case_id });
+    void settleLost(ref, lost, landed);
+  }
+  const said0 = said.get(ref);
+  const message = said0 ? el('div', { id: 'attach-said', class: `attach-said ${said0.tone}`, role: 'status', tabindex: '-1' },
+    el('p', { text: said0.text }),
+    said0.caseId ? el('a', { class: 'state-link', href: `#/cases/${encodeURIComponent(said0.caseId)}`, text: 'Open that case' }) : null) : null;
+  if (!cases) return el('div', { class: 'attach' }, message, el('p', { class: 'p-note', text: "The case list couldn't be loaded, so you can't add this to a case. Refresh to try again." }));
+  const showing = open.has(ref) ? open.get(ref) : Boolean((picked && !picked.gone) || readDraft(attachNoteDraft(ref)));
+  const toggle = el('button', {
+    id: 'record-attach', class: `button${own.length || !related.length || showing ? ' secondary' : ''}`, type: 'button', 'aria-expanded': String(showing),
+    text: showing ? 'Close' : own.length ? 'Add to another case' : 'Add to a case', disabled: busy.has(ref) ? 'disabled' : undefined,
+    onclick: () => { open.set(ref, !showing); repaintRecord(ref, showing ? 'record-attach' : 'attach-case'); },
+  });
+  const head = el('div', { class: 'p-actions' }, toggle, showing ? el('span', { class: 'hint', text: 'Closing keeps your note.' }) : null);
+  if (!showing) return el('div', { class: 'attach' }, message, head);
+  const near = free.filter((item) => related.some((other) => other.case_id === item.case_id));
+  const far = free.filter((item) => !near.includes(item));
+  const option = (item) => el('option', {
+    value: item.case_id, selected: picked && !picked.gone && picked.text === item.case_id ? 'selected' : undefined,
+    text: `${item.scope.native_invoice_id} · ${item.case_id.slice(0, 8)} · ${item.owner_display_name} · opened ${shortTime(item.opened_at)}`,
+  });
+  const select = el('select', {
+    id: 'attach-case', name: 'case', required: 'required', disabled: busy.has(ref) ? 'disabled' : undefined,
+    onchange: (event) => { pickCase(ref, free.find((item) => item.case_id === event.currentTarget.value)); said.delete(ref); repaintRecord(ref, 'attach-case'); },
+  }, el('option', { value: '', text: free.length ? 'Choose an open case' : 'No other open cases' }),
+  near.length ? el('optgroup', { label: 'About the same item' }, near.map(option)) : null,
+  far.length ? el('optgroup', { label: near.length ? 'Other open cases' : 'Open cases' }, far.map(option)) : null);
+  const note = draftField(el('textarea', { id: 'attach-note', name: 'note', maxlength: '400', placeholder: 'Why does this record belong in that case?', disabled: busy.has(ref) ? 'disabled' : undefined }), attachNoteDraft(ref));
+  return el('div', { class: 'attach' }, message, head,
+    el('form', {
+      class: 'form', onsubmit: (event) => { event.preventDefault(); void attachRecord(record, own); },
+    },
+    el('label', { for: 'attach-case', text: 'Case' }), select,
+    el('label', { for: 'attach-note', text: 'Note (optional)' }), note,
+    el('div', { class: 'actions' },
+      el('button', { id: 'attach-send', class: 'button', type: 'submit', text: busy.has(ref) ? 'Adding...' : 'Add record', disabled: busy.has(ref) ? 'disabled' : undefined }),
+      el('span', { class: 'hint', text: "The case keeps its owner. Your name and note go in its history." }))));
+}
+
+// An add whose answer was lost has turned up in the case. The case history says
+// whether it was this add, by its request ID, or a separate one.
+async function settleLost(ref, lost, kase) {
+  const { attach } = state;
+  lost.checking = true;
+  let changes = null;
+  try {
+    const result = await api(`/api/v1/cases/${encodeURIComponent(kase.case_id)}`, { quiet: true });
+    if (result.ok && result.data && Array.isArray(result.data.changes)) changes = result.data.changes;
+  } catch { /* Can't tell yet. */ }
+  lost.checking = false;
+  if (!state.me || attach.sent.get(ref) !== lost || attach.busy.has(ref)) return;
+  lost.checking = true;
+  const mine = changes && changes.some((change) => attachInput(change) && attachInput(change).request_id === lost.id);
+  if (mine) clearDraft(attachNoteDraft(ref), lost.note);
+  const left = readDraft(attachNoteDraft(ref));
+  const text = !changes ? `This record is in the case for ${caseTag(kase)}. ARES couldn't check whether your add went through.${left ? ' Your note is kept.' : ''} Refresh to check again.`
+    : mine ? `Added to the case for ${caseTag(kase)}.${lost.note ? ` ${left ? 'The note you sent first' : 'Your note'} is in its history.` : ''}${left ? " Your newer text is kept here, but it isn't in the case." : ''}`
+      : `This record was added to the case for ${caseTag(kase)} separately, so your add wasn't needed.${left ? ' Your note is kept, but it isn\'t in the case.' : ''}`;
+  attach.said.set(ref, { text, tone: mine ? 'ok' : 'warn', caseId: kase.case_id });
+  if (changes) { keepSent(ref, null); dropResult(ref); }
+  if (mine && !left) attach.open.delete(ref);
+  repaintRecord(ref);
+  lost.checking = false;
+}
+
+// Redraws only the open record, so the list, its scroll and the page stay put.
+function repaintRecord(ref, focus) {
+  const { hunt } = state;
+  const pane = document.getElementById('hunt-preview');
+  if (!hunt || !pane || hunt.selected !== ref || !hunt.details.has(ref)) return false;
+  const top = pane.scrollTop;
+  const stored = pane.querySelector('details');
+  const wasOpen = stored && stored.open ? pane.querySelector('pre').scrollTop : null;
+  const active = pane.contains(document.activeElement) ? document.activeElement : null;
+  const key = active && (focusKey(active) || active.tagName.toLowerCase());
+  const caret = active && active.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd] : null;
+  paintRecord(hunt.details.get(ref));
+  if (wasOpen !== null && pane.querySelector('details')) {
+    pane.querySelector('details').open = true;
+    pane.querySelector('pre').scrollTop = wasOpen;
+  }
+  pane.scrollTop = top;
+  const node = focus && document.getElementById(focus);
+  if (node) { node.focus({ preventScroll: true }); node.scrollIntoView({ block: 'nearest' }); } else if (key) {
+    const again = pane.querySelector(key);
+    if (again) again.focus({ preventScroll: true });
+    if (again && caret) again.setSelectionRange(...caret);
+  }
+  return true;
+}
+
+// Every case, read again. Null means the page can't tell.
+async function readCases() {
+  const lists = await Promise.all(['open', 'resolved'].map((view) => api(`/api/v1/queue?view=${view}`).catch(() => ({ ok: false }))));
+  return lists.every((list) => list.ok && list.data && Array.isArray(list.data.items)) ? lists.flatMap((list) => list.data.items) : null;
+}
+
+async function attachRecord(record, shownIn) {
+  const { ref } = record;
+  const { attach } = state;
+  if (attach.busy.has(ref)) return;
+  const picked = readDraft(attachCaseDraft(ref));
+  const note = ((readDraft(attachNoteDraft(ref)) || {}).text || '').trim();
+  const typed = note ? ' Your note is kept.' : '';
+  const name = `Record ${record.native_id}`;
+  // The answer belongs to this record. If the analyst has moved on, say it at the top instead.
+  const tell = async (text, tone, { caseId = null, reload = true } = {}) => {
+    attach.busy.delete(ref);
+    attach.said.set(ref, { text, tone, caseId });
+    // On a phone the record is hidden while the list is showing.
+    const here = () => parseHash().name === 'search' && state.hunt && state.hunt.selected === ref && state.hunt.view !== 'cases'
+      && scopeKey(state.hunt) === scopeKey(parseHash()) && Boolean(document.getElementById('hunt-preview')?.offsetParent);
+    // Someone who has started doing something else keeps their focus.
+    const idle = () => document.activeElement === document.body || document.activeElement.closest('.attach');
+    const mine = idle();
+    if (reload && parseHash().name === 'search') await rerender();
+    // Always redrawn, so its button works again even when the answer goes to the top.
+    const shown = here();
+    if (repaintRecord(ref, shown && mine && idle() ? 'attach-said' : null) && shown) return;
+    if (state.me) noteResult(ref, `${name}: ${text}`, tone);
+  };
+  if (!picked) { attach.said.set(ref, { text: 'Choose a case first.', tone: 'warn' }); repaintRecord(ref, 'attach-case'); return; }
+  // A failed search is still true while this sends.
+  if (hasResults()) dropResult(ref); else if (document.getElementById('notice').dataset.about !== 'search') setNotice(null);
+  attach.busy.add(ref);
+  attach.said.delete(ref);
+  repaintRecord(ref);
+  const body = { v: '1.0', expected_revision: picked.base, kind: 'attach', evidence_ref: ref, ...(note ? { note } : {}) };
+  const same = JSON.stringify([picked.text, body]);
+  const before = lastSent(ref);
+  // After a dropped connection the same request goes out with the same ID, so it can't be recorded twice.
+  const again = before && before.same === same ? before.id : null;
+  if (!again) {
+    const latest = await readCases();
+    if (!latest) { await tell(`ARES couldn't check this record's cases, so nothing was added.${typed} Try again.`, 'warn', { reload: false }); return; }
+    const other = latest.find((item) => item.evidence_refs.includes(ref) && !shownIn.some((known) => known.case_id === item.case_id));
+    if (other) {
+      await tell(`This record is now in the case for ${caseTag(other)}. That happened after this page loaded, so nothing more was added.${typed}`, 'warn', { caseId: other.case_id });
+      return;
+    }
+  }
+  const id = again || requestId();
+  keepSent(ref, { same, id, caseId: picked.text, note });
+  let result = null;
+  try { result = await api(`/api/v1/cases/${encodeURIComponent(picked.text)}/changes`, { method: 'POST', body: { ...body, request_id: id } }); } catch { /* No answer. */ }
+  // A cut-off reply is no answer either: the add may have been saved.
+  if (!result || result.status >= 500 || (result.ok && !(result.data && result.data.case_id))) {
+    await tell(`The connection dropped, so ARES can't tell whether this was added.${typed} Select Add record again. It won't be added twice.`, 'warn', { reload: false });
+    return;
+  }
+  keepSent(ref, null);
+  const error = result.data && result.data.error;
+  if (result.ok) {
+    clearDraft(attachNoteDraft(ref), note);
+    clearDraft(attachCaseDraft(ref));
+    attach.open.delete(ref);
+    await tell(`Added to the case for ${caseTag(result.data)}.${note ? ' Your note is in its history.' : ''}`, 'ok', { caseId: result.data.case_id });
+  } else if (error === 'case_revision_conflict' && result.data.current) {
+    const now = result.data.current;
+    if (now.status === 'resolved') {
+      clearDraft(attachCaseDraft(ref));
+      await tell(`The case for ${caseTag(now)} has been resolved, so nothing was added.${typed} Choose another case.`, 'warn', { caseId: now.case_id });
+    } else {
+      pickCase(ref, now);
+      await tell(`The case for ${caseTag(now)} changed after you picked it. It was at revision ${picked.base} and is now at revision ${now.revision}. Nothing was added.${typed} Check the case, then select Add record again.`, 'warn', { caseId: now.case_id });
+    }
+  } else await tell(`${errorMessage(result, "The record couldn't be added.")} Nothing was added.${typed}`, 'warn', { caseId: error === 'evidence_already_attached' ? picked.text : null });
+}
+
 // A case may have been opened since this page loaded.
 async function claimRecord(record, button) {
   button.disabled = true;
@@ -4082,7 +4417,7 @@ async function claimRecord(record, button) {
     if (!entity) setNotice("ARES couldn't check for existing cases, so no case was opened. Try again.", 'error');
     else if (casesForRecord(record, entity.cases).own.length) {
       const { own } = casesForRecord(record, entity.cases);
-      await showExistingCase(own.find((item) => item.status === 'open') || own[0], page);
+      await showExistingCase(own.find((item) => item.status === 'open') || own[0], page, record.ref);
     } else await claimObservation(record.ref, page);
   } catch {
     setNotice("The connection dropped, so ARES can't tell whether the case was opened. Refresh before you try again.", 'error');
@@ -4204,7 +4539,7 @@ function searchScope(hunt) {
   if (!(view === 'cases' ? foundCases : found).length) return `No matching ${view === 'cases' ? 'cases' : 'records'}. ${at}`;
   if (view === 'cases') {
     const more = !caseTotal.exact || caseTotal.count > foundCases.length;
-    return `${more ? `The first ${foundCases.length} of ${things(caseTotal, 'matching case')}. Narrow the search to see the rest.` : `${things(caseTotal, 'matching case')}.`} A case matches on its ID or the record it was opened from. ${at}`;
+    return `${more ? `The first ${foundCases.length} of ${things(caseTotal, 'matching case')}. Narrow the search to see the rest.` : `${things(caseTotal, 'matching case')}.`} A case matches on its ID, the record it was opened from or a record added to it. ${at}`;
   }
   if (view === 'nocase') {
     return !cases ? "The case list couldn't be loaded, so ARES can't tell which records have no case."
@@ -4295,8 +4630,10 @@ function searchEmpty(hunt) {
   if (hunt.view === 'nocase' && hunt.found.length) return [hunt.next ? `Each of the ${hunt.found.length} records loaded so far has a case.` : 'Every matching record has a case.'];
   const what = hunt.view === 'cases' ? 'case' : 'record';
   const where = hunt.source ? ` from ${hunt.source}` : '';
-  if (hasFilter(hunt)) return [`No stored ${what}${where} matches this search and its filters. Remove a filter to see more. ${emptyMeans(hunt)}`];
-  return [`No stored ${what} matches. ${emptyMeans(hunt)}`];
+  // Changing tabs keeps the search as it was, so a case can be missing here.
+  const later = hunt.view === 'cases' ? el('p', { id: 'hunt-later', text: `Records added to a case after ${searchedAt(hunt)} aren't included here. Select Search to run it again.` }) : null;
+  if (hasFilter(hunt)) return [`No stored ${what}${where} matches this search and its filters. Remove a filter to see more. ${emptyMeans(hunt)}`, later];
+  return [`No stored ${what} matches. ${emptyMeans(hunt)}`, later];
 }
 
 // Runs the search on screen from the start, so newer records can come in.
@@ -5596,7 +5933,8 @@ async function rerender() {
     const listY = again ? 0 : same && !newSearch && !recovering && list && here.listY !== 0 ? list.scrollTop : here.listY || 0;
     view.replaceChildren(node.node || node);
     showSwitching(null);
-    if (newSearch) setNotice(null);
+    dropResult('search');
+    if (newSearch && !hasResults()) setNotice(null);
     showedNews(route, opened);
     if (view.querySelector('.q-rows')) view.querySelector('.q-rows').scrollTop = listY;
     if (node.after) node.after();
@@ -5619,8 +5957,13 @@ async function rerender() {
       if (state.queue) savePlace({}, queueHash(state.queue.view, state.queue.selected));
       if (state.hunt) {
         // A failed search keeps its address, so Refresh tries it again.
-        if (newSearch) setNotice(`That search didn't load. You're still looking at ${state.hunt.q === route.q ? 'the list from before that change' : state.hunt.q ? `results for "${state.hunt.q}"` : 'the newest records'}. Refresh to try again.`, 'error');
-        else {
+        if (newSearch) {
+          const text = `That search didn't load. You're still looking at ${state.hunt.q === route.q ? 'the list from before that change' : state.hunt.q ? `results for "${state.hunt.q}"` : 'the newest records'}. Refresh to try again.`;
+          if (hasResults()) noteResult('search', text, 'warn'); else {
+            setNotice(text, 'error');
+            document.getElementById('notice').dataset.about = 'search';
+          }
+        } else {
           const rows = view.querySelector('.q-rows');
           savePlace(state.hunt.resuming ? {} : { y: window.scrollY, listY: rows ? rows.scrollTop : 0 }, searchHash(state.hunt));
           keepPages(state.hunt);

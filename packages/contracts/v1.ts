@@ -126,6 +126,13 @@ export const TakeoverCase = Type.Object({
   v: Version, request_id: Id, expected_revision: Revision, kind: Type.Literal('takeover'),
   reason: Reason,
 }, Closed);
+// Attach one exact stored observation to an existing open case. The case keeps
+// its original evidence_ref and scope; the attached ref joins evidence_refs and
+// the change is recorded in case_changes with the caller's request_id.
+export const AttachEvidence = Type.Object({
+  v: Version, request_id: Id, expected_revision: Revision, kind: Type.Literal('attach'),
+  evidence_ref: Id, note: Type.Optional(Reason),
+}, Closed);
 export const ManualProfile = Type.Object({
   v: Version, lab_id: Id, principal_id: Id,
   role: Type.Union([Type.Literal('viewer'), Type.Literal('operator'), Type.Literal('owner')]),
@@ -139,6 +146,7 @@ export const CaseRead = Type.Object({
       Type.Object({ target: Type.Null(), input: OpenCase }, Closed),
       Type.Object({ target: Id, input: ResolveCase }, Closed),
       Type.Object({ target: Id, input: TakeoverCase }, Closed),
+      Type.Object({ target: Id, input: AttachEvidence }, Closed),
     ]),
   }, Closed)),
 }, Closed);
@@ -149,6 +157,8 @@ export const CaseRevisionConflict = Type.Object({
 export const CaseDecisionConflict = Type.Union([
   CaseRevisionConflict,
   Type.Object({ error: Type.Literal('request_conflict') }, Closed),
+  Type.Object({ error: Type.Literal('evidence_already_attached') }, Closed),
+  Type.Object({ error: Type.Literal('evidence_limit_reached') }, Closed),
 ]);
 export const CaseExistsConflict = Type.Object({
   error: Type.Literal('case_exists_for_evidence'),
@@ -245,6 +255,7 @@ export type CaseSnapshot = Static<typeof CaseSnapshot>;
 export type OpenCase = Static<typeof OpenCase>;
 export type ResolveCase = Static<typeof ResolveCase>;
 export type TakeoverCase = Static<typeof TakeoverCase>;
+export type AttachEvidence = Static<typeof AttachEvidence>;
 export type CaseRead = Static<typeof CaseRead>;
 export type CaseRevisionConflict = Static<typeof CaseRevisionConflict>;
 export type CaseExistsConflict = Static<typeof CaseExistsConflict>;

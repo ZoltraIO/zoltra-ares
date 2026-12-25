@@ -77,6 +77,8 @@ const ERRORS = {
   grant_not_active: 'That grant is already revoked.',
   invalid_handoff: 'Enter handoff notes before recording the handoff.',
   invalid_receiver: 'Choose another active lab member.',
+  invalid_next_check: 'A next check has a due time that is not valid, or two checks name the same case.',
+  invalid_next_check_case: 'A next check names a case that is not open now.',
   handoff_not_found: 'That handoff is no longer available.',
   finding_not_found: 'The finding you are correcting was not found in your lab.',
   invalid_evidence_ref: 'One of the records is no longer available. Pick the records again.',
@@ -281,7 +283,6 @@ const DRAFT_PREFIX = 'ares.unsaved.v1|';
 const STALE_DRAFT = 'Something changed after you wrote this. Review the change, then keep or discard your text.';
 const HANDOFF_DRAFT = { scope: 'lab', kind: 'handoff notes', ref: 'shift' };
 const NOT_LOADED = "Unknown. Couldn't be loaded.";
-const HANDOFF_RECEIVER = { scope: 'lab', kind: 'handoff receiver', ref: 'shift' };
 const memoryDrafts = new Map();
 
 function draftOwner() {
@@ -402,7 +403,8 @@ function draftsFor(scope) {
   return draftKeys().filter((key) => key.startsWith(owner)).map((key) => {
     const [caseId, kind, ref] = key.slice(owner.length).split('|').map(decodeURIComponent);
     return { scope: caseId, kind, ref, ...readKey(key) };
-  }).filter((entry) => entry.text && ![HANDOFF_RECEIVER.kind, 'attach case'].includes(entry.kind) && (!scope || entry.scope === scope));
+  }).filter((entry) => entry.text && !['handoff receiver', 'attach case'].includes(entry.kind) && (!scope || entry.scope === scope)
+    && (entry.kind !== HANDOFF_DRAFT.kind || parseHandoff(entry.text).notes || parseHandoff(entry.text).checks.length));
 }
 
 // Text whose form is not on this page, for example because a colleague took
@@ -1010,7 +1012,7 @@ function parseHash(hash = window.location.hash) {
   }
   if (parts[0] === 'coverage') return { name: 'coverage' };
   if (parts[0] === 'authority') return { name: 'authority' };
-  if (parts[0] === 'handoffs') return { name: 'handoffs' };
+  if (parts[0] === 'handoffs') return { name: 'handoffs', caseId: new URLSearchParams(queryPart).get('case') || null };
   if (parts[0] === 'members') return { name: 'members' };
   if (parts[0] === 'profile') return { name: 'profile' };
   return { name: 'shift' };
@@ -4359,7 +4361,7 @@ function renderCase(data, ctx) {
           onclick: (event) => { openConversationOverlay(item.case_id, event.currentTarget); },
         }),
         el('a', { class: 'button secondary', href: `#/cases/${encodeURIComponent(item.case_id)}/conversation`, text: 'Full-screen conversation' }),
-        el('a', { class: 'button secondary', href: '#/handoffs', text: 'Hand off shift' }),
+        el('a', { class: 'button secondary', href: `#/handoffs?case=${encodeURIComponent(item.case_id)}`, text: 'Hand off shift' }),
       ),
     ),
     section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState, { owner })),
@@ -6195,16 +6197,322 @@ async function renderSearchView(token) {
   } };
 }
 
+// ---------- Shift handoffs ----------
+// One draft holds the receiver, the notes and every next check, so none of it is
+// lost by opening a case, going back, reloading or a failed save. The request ID
+// stays with the draft until the server confirms the save, so sending the same
+// handoff again after a lost reply can't record it twice.
+const CHECK_LIMIT = 20;
+// The server's handoff snapshot holds this many open cases, oldest first.
+const SNAPSHOT_CASES = 100;
+// Refusals the server only gives after looking for an earlier save of the same request.
+const AFTER_LOOKUP = ['invalid_receiver', 'invalid_next_check', 'invalid_next_check_case', 'invalid_owner'];
+const handoffForm = { ctx: null, busy: false, said: null };
+const handoffAt = (part) => `handoff-${part}`;
+
+function parseHandoff(text) {
+  const blank = { receiver: '', notes: '', checks: [] };
+  if (!text) return blank;
+  try {
+    const value = JSON.parse(text);
+    if (value && Array.isArray(value.checks)) return { ...blank, ...value };
+  } catch { /* Plain notes, kept before next checks could be added. */ }
+  return { ...blank, notes: text };
+}
+
+const keptHandoff = () => parseHandoff((readDraft(HANDOFF_DRAFT) || {}).text);
+
+function keepHandoff(model) {
+  writeDraft(HANDOFF_DRAFT, model.receiver || model.notes || model.checks.length || model.sent ? JSON.stringify(model) : '');
+}
+
+// Without lists, only what was typed is checked.
+function handoffInput(model, id, lists) {
+  const problems = [];
+  const need = (part, text) => { problems.push({ part, text }); };
+  const { members, cases } = lists || {};
+  const active = (who) => !members || members.some((member) => member.active && member.principal_id === who);
+  const notes = model.notes.trim();
+  if (!model.receiver) need('receiver', 'Choose who receives this handoff.');
+  else if (!active(model.receiver)) need('receiver', 'This person is no longer an active lab member. Choose someone else.');
+  if (!notes) need('notes', 'Write what the next analyst should know.');
+  const used = new Map();
+  const checks = model.checks.map((check, index) => {
+    const part = (name) => `check-${index}-${name}`;
+    const summary = check.summary.trim();
+    const due = check.due.trim() ? storedTime(check.due) : null;
+    const spot = cases ? cases.findIndex((item) => item.case_id === check.case) : 0;
+    if (!check.case) need(part('case'), 'Choose a case, or remove this check.');
+    else if (used.has(check.case)) need(part('case'), `Check ${used.get(check.case) + 1} is already about this case. Choose another case, or remove one of the two.`);
+    else if (spot < 0) need(part('case'), 'This case is no longer open. Choose another case, or remove this check.');
+    else if (spot >= SNAPSHOT_CASES) need(part('case'), `A handoff can only include the ${SNAPSHOT_CASES} oldest open cases, and this one is newer. Put it in the shift notes instead, and remove this check.`);
+    if (check.case && !used.has(check.case)) used.set(check.case, index);
+    if (!summary) need(part('summary'), 'Say what to check.');
+    if (!check.owner) need(part('owner'), 'Choose who owns this check.');
+    else if (!active(check.owner)) need(part('owner'), 'This person is no longer an active lab member. Choose someone else.');
+    if (!check.due.trim()) need(part('due'), "Add when it's due.");
+    else if (!due) need(part('due'), 'Write this time like 2026-12-02 10:00.');
+    return { case_id: check.case, summary, owner_principal_id: check.owner, due_at: due };
+  });
+  const input = { v: '1.0', request_id: id, receiver_principal_id: model.receiver, notes, ...(checks.length ? { next_checks: checks } : {}) };
+  return { input, problems };
+}
+
+// Null means a list couldn't be loaded, which is not the same as empty.
+async function handoffLists() {
+  const read = async (path, key) => {
+    try {
+      const result = await api(path, { quiet: true });
+      return result.ok && result.data && Array.isArray(result.data[key]) ? result.data[key] : null;
+    } catch { return null; }
+  };
+  const [members, cases] = await Promise.all([read('/api/v1/members', 'members'), read('/api/v1/queue?view=open', 'items')]);
+  return { members, cases };
+}
+
+// A typed due time read back, so a time meant for another time zone stands out.
+function dueWords(text) {
+  const time = storedTime(text);
+  if (!time) return '';
+  const date = new Date(time);
+  const local = date.getTimezoneOffset() ? `, which is ${date.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} on this computer's clock` : '';
+  return `${formatTime(time)}${local}.${date.getTime() < serverNow() ? ' That time has already passed.' : ''}`;
+}
+
+// Draws the form again from what is kept, without loading the page again.
+function drawHandoffForm(focus) {
+  const spot = document.getElementById('handoff-form');
+  if (!spot || !state.me) return;
+  const view = document.getElementById('view');
+  const typing = typingPlace(view);
+  spot.replaceChildren(handoffFormNode());
+  const node = focus && document.getElementById(handoffAt(focus));
+  if (node) { node.focus({ preventScroll: true }); node.scrollIntoView({ block: 'nearest' }); } else restoreFocus(view, typing);
+}
+
+function handoffFormNode() {
+  const { members, cases } = handoffForm.ctx;
+  const { busy } = handoffForm;
+  const model = keptHandoff();
+  const said = handoffForm.said || (model.lost && !busy
+    ? { kind: 'warn', text: "We don't know if this handoff was saved. Select Record handoff again to find out. It won't be saved twice." } : null);
+  const wrong = (part) => ((said && said.problems) || []).filter((problem) => problem.part === part);
+  const wrongText = (part) => wrong(part).map((problem) => el('p', { id: handoffAt(`${part}-wrong`), class: 'field-wrong', text: problem.text }));
+  const marks = (part, ...about) => ({
+    id: handoffAt(part), 'aria-required': 'true', 'aria-invalid': wrong(part).length ? 'true' : undefined,
+    'aria-describedby': [...about, wrong(part).length ? `${part}-wrong` : null].filter(Boolean).map(handoffAt).join(' ') || undefined,
+  });
+  // A change can fix a problem here or in another check. Fixed ones go away.
+  // New ones are only shown on Record handoff.
+  const changed = (part) => {
+    keepHandoff(model);
+    if (!said || !said.problems) return;
+    const left = handoffInput(model, 'check', handoffForm.ctx).problems;
+    const gone = said.problems.filter((problem) => problem.part === part || !left.some((entry) => entry.part === problem.part && entry.text === problem.text));
+    said.problems = said.problems.filter((problem) => !gone.includes(problem));
+    for (const problem of gone) {
+      const field = document.getElementById(handoffAt(problem.part));
+      if (field) field.removeAttribute('aria-invalid');
+      document.querySelectorAll(`#${handoffAt(`${problem.part}-wrong`)}, [data-fix="${problem.part}"]`).forEach((node) => node.remove());
+    }
+    if (said.problems.length) return;
+    handoffForm.said = null;
+    const line = document.getElementById(handoffAt('said'));
+    if (line) { line.replaceChildren(); line.className = 'finding-said'; }
+  };
+  const person = (part, holder, name, label, none, choices, ...about) => {
+    const known = choices.some((member) => member.principal_id === holder[name]);
+    const old = !known && holder[name] ? (members || []).find((member) => member.principal_id === holder[name]) : null;
+    const node = el('select', { ...marks(part, ...about), onchange: (event) => { holder[name] = event.target.value; changed(part); } },
+      el('option', { value: '', text: none }),
+      choices.map((member) => el('option', { value: member.principal_id, text: `${member.display_name} (${member.principal_id === state.me.principal_id ? 'you' : roleLabel(member.role)})` })),
+      holder[name] && !known ? el('option', { value: holder[name], text: `${old ? old.display_name : 'The person you chose'}${members ? ' (not an active member)' : ''}` }) : null);
+    node.value = holder[name];
+    return [el('label', { for: handoffAt(part), text: label }), node, wrongText(part)];
+  };
+  const active = (members || []).filter((member) => member.active);
+  const add = (item) => {
+    model.checks.push({ case: item ? item.case_id : '', name: item ? caseTag(item) : '', summary: '', owner: '', due: '' });
+    keepHandoff(model);
+    drawHandoffForm(`check-${model.checks.length - 1}-${item ? 'summary' : 'case'}`);
+  };
+
+  const checkFields = (check, index) => {
+    const part = (name) => `check-${index}-${name}`;
+    const known = (cases || []).some((item) => item.case_id === check.case);
+    const pick = el('select', {
+      ...marks(part('case')),
+      onchange: (event) => {
+        const item = (cases || []).find((entry) => entry.case_id === event.target.value);
+        if (item || !event.target.value) { check.case = item ? item.case_id : ''; check.name = item ? caseTag(item) : ''; }
+        changed(part('case'));
+        drawHandoffForm(part('case'));
+      },
+    },
+    el('option', { value: '', text: cases && !cases.length ? 'No open cases' : 'Choose an open case' }),
+    (cases || []).map((item) => el('option', { value: item.case_id, text: `${item.scope.native_invoice_id} · ${item.case_id.slice(0, 8)} · opened ${shortTime(item.opened_at)}` })),
+    check.case && !known ? el('option', { value: check.case, text: `${check.name}${cases ? ' (no longer open)' : ''}` }) : null);
+    pick.value = check.case;
+    const echo = el('p', { id: handoffAt(part('due-read')), class: 'hint', text: dueWords(check.due) });
+    return el('div', { class: 'finding-entry', role: 'group', 'aria-label': `Check ${index + 1}` },
+      el('p', { class: 'row-title', text: `Check ${index + 1}` }),
+      el('label', { for: handoffAt(part('case')), text: 'Case' }), pick, wrongText(part('case')),
+      check.case ? el('p', {}, el('a', { id: handoffAt(part('open')), class: 'state-link', href: `#/cases/${encodeURIComponent(check.case)}`, text: 'Open this case', 'aria-label': `Open the case for check ${index + 1}` }), el('span', { class: 'hint', text: ' Your handoff stays here.' })) : null,
+      el('label', { for: handoffAt(part('summary')), text: 'What to check' }),
+      el('textarea', { ...marks(part('summary')), maxlength: '400', value: check.summary, oninput: (event) => { check.summary = event.target.value; changed(part('summary')); } }),
+      wrongText(part('summary')),
+      person(part('owner'), check, 'owner', 'Who owns this check', 'Choose an owner', active),
+      el('label', { for: handoffAt(part('due')), text: 'Due (UTC)' }),
+      el('input', {
+        ...marks(part('due'), part('due-hint'), part('due-read')), maxlength: '40', autocomplete: 'off', value: check.due,
+        oninput: (event) => { check.due = event.target.value; echo.textContent = dueWords(check.due); changed(part('due')); },
+      }),
+      el('p', { id: handoffAt(part('due-hint')), class: 'hint', text: 'In UTC, like 2026-12-02 10:00.' }), echo, wrongText(part('due')),
+      el('button', {
+        id: handoffAt(part('remove')), class: 'link', type: 'button', text: 'Remove this check', 'aria-label': `Remove check ${index + 1}`,
+        // The numbers of later checks move, so earlier messages no longer fit.
+        onclick: () => { model.checks.splice(index, 1); keepHandoff(model); handoffForm.said = null; drawHandoffForm('add'); },
+      }));
+  };
+
+  // The case this page was opened from is offered, never added by itself.
+  const from = parseHash().caseId;
+  const item = from && cases ? cases.find((entry) => entry.case_id === from) : null;
+  const has = item ? model.checks.findIndex((check) => check.case === from) : -1;
+  const full = model.checks.length >= CHECK_LIMIT;
+  const offer = !from || !cases ? null
+    : !item ? el('p', { class: 'hint', text: "The case you came from is not open, so a next check can't name it." })
+      : has >= 0 ? el('p', { class: 'hint', text: `Check ${has + 1} is about the case you came from, ${caseTag(item)}.` })
+        : full ? null : el('button', { id: handoffAt('offer'), class: 'button secondary', type: 'button', text: `Add a check for ${caseTag(item)}`, onclick: () => add(item) });
+
+  const form = el('form', {
+    class: 'form finding-form', novalidate: 'novalidate',
+    // Enter in the one-line time box must not record a handoff that can't be edited.
+    onkeydown: (event) => { if (event.key === 'Enter' && event.target.tagName === 'INPUT') event.preventDefault(); },
+    onsubmit: (event) => { event.preventDefault(); void sendHandoff(); },
+  },
+  members ? null : el('p', { class: 'field-wrong', text: "Lab members couldn't be loaded. Refresh to choose people. What you wrote is kept." }),
+  person('receiver', model, 'receiver', 'Receiver', 'Choose a receiver', active.filter((member) => member.principal_id !== state.me.principal_id)),
+  el('label', { for: 'handoff-notes', text: 'Shift notes' }),
+  el('textarea', { ...marks('notes'), maxlength: '2000', placeholder: 'What should the next analyst know?', value: model.notes, oninput: (event) => { model.notes = event.target.value; changed('notes'); } }),
+  wrongText('notes'),
+  el('fieldset', { class: 'fieldset' },
+    el('legend', { text: 'Next checks (optional)' }),
+    el('p', { class: 'hint', text: "One per open case. Choose each owner yourself. It doesn't have to be the receiver." }),
+    cases ? null : el('p', { class: 'field-wrong', text: "Open cases couldn't be loaded. Refresh to choose one. What you wrote is kept." }),
+    offer,
+    model.checks.map(checkFields),
+    full ? el('p', { id: handoffAt('add'), class: 'hint', tabindex: '-1', text: `A handoff holds up to ${CHECK_LIMIT} checks.` })
+      : el('button', { id: handoffAt('add'), class: 'button secondary', type: 'button', text: item && has < 0 ? 'Add a check for another case' : 'Add a next check', onclick: () => add(null) })),
+  el('div', { id: handoffAt('said'), class: `finding-said ${said ? said.kind : ''}`, role: 'alert', tabindex: '-1' }, said ? [el('p', { text: said.text }),
+    said.problems && said.problems.length ? el('ul', {}, said.problems.map((problem) => el('li', { 'data-fix': problem.part }, el('button', {
+      class: 'link', type: 'button', text: `${/^check-/.test(problem.part) ? `Check ${Number(problem.part.split('-')[1]) + 1}: ` : ''}${problem.text}`,
+      onclick: () => { const node = document.getElementById(handoffAt(problem.part)); if (node) { node.scrollIntoView({ block: 'center' }); node.focus({ preventScroll: true }); } },
+    })))) : null] : null),
+  el('div', { class: 'actions' },
+    el('button', { id: handoffAt('save'), class: 'button', type: 'submit', text: busy ? 'Recording...' : 'Record handoff' }),
+    el('span', { class: 'hint', text: "Once recorded, it can't be edited." })));
+  // While a save is out, the form can't drift from what was sent.
+  if (busy) for (const node of form.querySelectorAll('input, select, textarea, button')) node.disabled = true;
+  return form;
+}
+
+async function sendHandoff() {
+  if (handoffForm.busy) return;
+  const here = () => parseHash().name === 'handoffs';
+  // An answer must not take the cursor from someone who has moved on.
+  const idle = () => { const node = document.activeElement; return !node || node === document.body || node.id === handoffAt('save'); };
+  const say = (kind, text, problems) => {
+    handoffForm.said = { kind, text, problems };
+    if (!state.me) return;
+    if (!here()) { setNotice(`About your shift handoff: ${text} Open Handoffs to see it.`, 'error'); return; }
+    drawHandoffForm(idle() ? 'said' : null);
+  };
+  const model = keptHandoff();
+  // An unanswered save may already be recorded. Asking again is safe even if a
+  // case has closed since, so only the typed fields are checked here.
+  const again = Boolean(model.lost);
+  const { problems } = handoffInput(model, 'check', again ? null : handoffForm.ctx);
+  if (problems.length) { say('error', 'Not recorded yet. Fix these first:', problems); return; }
+  model.sent = model.sent || requestId();
+  // True until an answer says otherwise, so a reload during the save knows.
+  model.lost = true;
+  keepHandoff(model);
+  const { input } = handoffInput(model, model.sent, null);
+  handoffForm.busy = true;
+  handoffForm.said = null;
+  setNotice(null);
+  drawHandoffForm();
+  let result = null;
+  try { result = await api('/api/v1/handoffs', { method: 'POST', body: input }); } catch { /* No answer. It may or may not be saved. */ }
+  const data = result && result.data && typeof result.data === 'object' ? result.data : {};
+  // A cut-off reply is no answer either, so the receipt must match what was sent.
+  if (result && result.ok && typeof data.handoff_id === 'string' && data.receiver_principal_id === input.receiver_principal_id
+    && (data.next_checks || []).length === model.checks.length) {
+    handoffForm.busy = false;
+    clearDraft(HANDOFF_DRAFT);
+    setNotice(`Handoff recorded${model.checks.length ? ` with ${model.checks.length === 1 ? '1 next check' : `${model.checks.length} next checks`}` : ''}. It is waiting for the receiver to acknowledge it.`, 'ok');
+    if (!here()) return;
+    drawHandoffForm();
+    await rerender();
+    const entry = document.getElementById(`recorded-${data.handoff_id}`);
+    if (entry && here() && idle()) showEntry(entry);
+    return;
+  }
+  const lost = !result || result.ok || result.status >= 500 || result.status === 408 || result.status === 429;
+  const conflict = !lost && data.error === 'request_conflict';
+  if (conflict) { delete model.sent; delete model.lost; } else if (!lost) model.lost = again && !AFTER_LOOKUP.includes(data.error);
+  keepHandoff(model);
+  let fixes = [];
+  if (!lost && AFTER_LOOKUP.includes(data.error)) {
+    // Read again, because these lists changed after the page loaded.
+    const fresh = await handoffLists();
+    const { ctx } = handoffForm;
+    handoffForm.ctx = { members: fresh.members || ctx.members, cases: fresh.cases || ctx.cases };
+    fixes = handoffInput(model, 'check', handoffForm.ctx).problems;
+  }
+  handoffForm.busy = false;
+  if (lost) say('error', "We don't know if this handoff was saved. Everything you wrote is still here. Select Record handoff again to find out. It won't be saved twice.");
+  else if (conflict) {
+    say('error', "An earlier version of this handoff was already saved. Look for it under Recorded handoffs. What you changed since is still here and isn't saved. Recording it now adds a second handoff.");
+    if (here()) await rerender();
+  } else if (fixes.length) say('error', 'Not recorded. Everything you wrote is still here. Fix these first:', fixes);
+  else say('error', `${errorMessage(result, 'This handoff was refused.')} Everything you wrote is still here.${model.lost ? " We still don't know if your earlier try was saved." : ''}`);
+}
+
+// The receiver, a check's owner and an acknowledgement are separate facts, and
+// none of them shows that a check was done.
+function savedChecks(handoff, nameOf) {
+  const checks = handoff.next_checks || [];
+  if (!checks.length) return el('p', { class: 'row-sub', text: 'No next checks were recorded.' });
+  const cases = new Map(handoff.open_cases.map((item) => [item.case_id, item]));
+  return el('div', { class: 'handoff-checks' },
+    checks.map((check, index) => {
+      const item = cases.get(check.case_id);
+      const owner = nameOf(check.owner_principal_id);
+      return el('div', { class: 'handoff-check' },
+        el('p', { class: 'row-title', text: checks.length === 1 ? 'Next check' : `Next check ${index + 1} of ${checks.length}` }),
+        statement([
+          ['What to check', check.summary],
+          ['Case', el('a', { id: `check-${handoff.handoff_id}-${index}`, class: 'state-link', href: `#/cases/${encodeURIComponent(check.case_id)}`, text: item ? `${item.native_invoice_id}, case ${check.case_id.slice(0, 8)}` : `Case ${check.case_id.slice(0, 8)}` })],
+          ['Who owns it', `${owner}${check.owner_principal_id === state.me.principal_id ? ' (you)' : ''}`],
+          ['Due', `${formatTime(check.due_at)}.${Date.parse(check.due_at) < serverNow() ? ' That time has passed.' : ''}`]]));
+    }),
+    el('p', { class: 'row-sub', text: `ARES doesn't record whether ${checks.length === 1 ? 'this check was' : 'these checks were'} done.` }));
+}
+
 async function renderHandoffsView(token) {
-  const [handoffsResult, membersResult] = await Promise.all([api('/api/v1/handoffs'), api('/api/v1/members')]);
+  const [handoffsResult, lists] = await Promise.all([api('/api/v1/handoffs'), handoffLists()]);
   if (token !== state.renderToken) return null;
   if (!handoffsResult.ok) throw new Error(errorMessage(handoffsResult, 'Handoffs could not be loaded.'));
-  const members = membersResult.ok && Array.isArray(membersResult.data.members) ? membersResult.data.members : [];
-  const memberNames = new Map(members.map((member) => [member.principal_id, member.display_name]));
+  const memberNames = new Map((lists.members || []).map((member) => [member.principal_id, member.display_name]));
+  const nameOf = (id) => memberNames.get(id) || 'Lab member';
   const handoffs = Array.isArray(handoffsResult.data.handoffs) ? handoffsResult.data.handoffs : [];
+  handoffForm.ctx = lists;
+  // The server lists the newest first.
   const listBody = handoffs.length
-    ? handoffs.slice().reverse().map((handoff) => {
-      const receiver = memberNames.get(handoff.receiver_principal_id) || 'Lab member';
+    ? handoffs.map((handoff) => {
+      const receiver = nameOf(handoff.receiver_principal_id);
       const canAck = state.me.can_write && !handoff.acknowledged
         && handoff.receiver_principal_id === state.me.principal_id;
       const actions = [];
@@ -6221,12 +6529,13 @@ async function renderHandoffsView(token) {
       } else {
         actions.push(el('span', { class: 'pill warn', text: `Waiting for ${receiver}` }));
       }
-      return row([
+      const node = row([
         el('p', { class: 'row-title', text: handoff.notes }),
         el('p', {
           class: 'row-sub',
-          text: `${memberNames.get(handoff.created_by) || 'Lab member'} to ${receiver} · ${handoff.open_cases.length} open cases · ${handoff.waiting_decisions.length} waiting decisions · ${formatTime(handoff.created_at)}${handoff.acknowledged && handoff.acknowledgement ? ` · acknowledged ${formatTime(handoff.acknowledgement.acknowledged_at)}` : ''}`,
+          text: `${nameOf(handoff.created_by)} to ${receiver} · ${handoff.open_cases.length} open cases · ${handoff.waiting_decisions.length} waiting decisions · ${formatTime(handoff.created_at)}${handoff.acknowledged && handoff.acknowledgement ? ` · acknowledged ${formatTime(handoff.acknowledgement.acknowledged_at)}` : ''}`,
         }),
+        savedChecks(handoff, nameOf),
         (handoff.waiting_decisions || []).length
           ? el('p', { class: 'row-sub', text: `Waiting decisions: ${handoff.waiting_decisions.map((item) => `${actionLabel({ request: { capability: item.capability } })} ${item.action_id}`).join(', ')}` })
           : null,
@@ -6234,61 +6543,26 @@ async function renderHandoffsView(token) {
           ? el('p', { class: 'row-sub', text: `Pauses: lab ${handoff.pauses.global ? 'paused' : 'running'}; paused cases ${(handoff.pauses.cases || []).map((item) => item.case_id).join(', ') || 'none'}` })
           : null,
       ], actions);
+      node.classList.add('handoff-row');
+      node.id = `recorded-${handoff.handoff_id}`;
+      node.tabIndex = -1;
+      return node;
     })
     : el('p', { class: 'empty', text: 'No handoffs recorded.' });
 
   const creator = state.me.can_write
-    ? el('form', {
-      class: 'form',
-      onsubmit: (event) => {
-        event.preventDefault();
-        const receiver = event.currentTarget.elements.receiver_principal_id.value;
-        const notes = event.currentTarget.elements.notes.value.trim();
-        if (!receiver || !notes) {
-          setNotice('Choose a receiver and enter handoff notes.', 'error');
-          return;
-        }
-        void createHandoff(receiver, notes);
-      },
-    },
-    el('label', { for: 'handoff-receiver', text: 'Receiver' }),
-    draftField(el('select', { id: 'handoff-receiver', name: 'receiver_principal_id', required: 'required' },
-      el('option', { value: '', text: 'Choose a receiver' }),
-      members.filter((member) => member.active && member.principal_id !== state.me.principal_id).map((member) => el('option', {
-        value: member.principal_id, text: `${member.display_name} (${roleLabel(member.role)})`,
-      })),
-    ), HANDOFF_RECEIVER),
-    el('label', { for: 'handoff-notes', text: 'Shift notes' }),
-    draftField(el('textarea', { id: 'handoff-notes', name: 'notes', maxlength: '2000', required: 'required', placeholder: 'What should the next analyst know?' }), HANDOFF_DRAFT),
-    el('div', { class: 'actions' }, el('button', { class: 'button', type: 'submit', text: 'Record handoff' })),
-    )
+    ? el('div', { id: 'handoff-form' }, handoffFormNode())
     : el('p', { class: 'empty', text: 'Your role is read only. An operator or owner can record a handoff.' });
 
   return el('div', { class: 'stack' },
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Handoffs' }),
       el('h1', { text: 'Shift handoffs' }),
-      el('p', { text: 'Pass open cases and pending decisions to the next analyst.' }),
+      el('p', { text: 'Pass open cases, next checks and pending decisions to the next analyst.' }),
     ),
     section('Record a handoff', state.me.can_write ? 'Operator or owner' : 'Read only', creator),
-    section('Recorded handoffs', `${handoffs.length} total`, listBody),
+    section('Recorded handoffs', `${handoffs.length} total, newest first`, listBody),
   );
-}
-
-async function createHandoff(receiverPrincipalId, notes) {
-  setNotice(null);
-  const result = await api('/api/v1/handoffs', {
-    method: 'POST',
-    body: { v: '1.0', request_id: requestId(), receiver_principal_id: receiverPrincipalId, notes },
-  });
-  if (!result.ok) {
-    setNotice(errorMessage(result, 'The handoff could not be recorded.'), 'error');
-    return;
-  }
-  clearDraft(HANDOFF_DRAFT, notes);
-  clearDraft(HANDOFF_RECEIVER);
-  setNotice('Handoff recorded. It is waiting for the receiver to acknowledge it.', 'ok');
-  await rerender();
 }
 
 async function acknowledgeHandoff(handoffId) {

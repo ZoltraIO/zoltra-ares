@@ -588,6 +588,11 @@ h1:focus, h2:focus { outline: none; }
 .finding-said.warn { border-left-color: var(--caution); }
 .finding-said ul { margin: 6px 0 0; padding-left: 18px; }
 .finding-part + .finding-part { margin-top: 8px; }
+.handoff-checks { display: flex; flex-direction: column; gap: 10px; margin: 8px 0; padding-left: 10px; border-left: 2px solid var(--edge); }
+.handoff-check .state-link { margin-top: 0; }
+.handoff-row { align-items: flex-start; }
+#handoff-form .button { align-self: flex-start; }
+.row.landed, .row:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
 
 @media (max-width: 1100px) {
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
@@ -635,6 +640,7 @@ h1:focus, h2:focus { outline: none; }
   .timeline-notes .link, .event .link, .event .state-link, .event summary, .section #ask-defender, .section #record-finding, .finding-form .button, .finding-form .link, .finding-form .check, .finding-form summary { min-height: 44px; }
   .timeline-notes .link, .event .link, .event .state-link { display: inline-flex; align-items: center; }
   .event summary { padding: 13px 0; }
+  .finding-form .state-link, .handoff-check .state-link { display: inline-flex; align-items: center; min-height: 44px; }
 }
 @media (max-width: 600px) {
   .top { padding: 8px 12px; gap: 8px; }
@@ -662,6 +668,7 @@ h1:focus, h2:focus { outline: none; }
   .facts { grid-template-columns: 108px minmax(0, 1fr); }
   .event { grid-template-columns: minmax(0, 1fr); }
   .finding-pair { grid-template-columns: minmax(0, 1fr); }
+  .handoff-row { flex-direction: column; align-items: stretch; }
   .fields th { width: 96px; }
 }
 @media (max-width: 959px) {

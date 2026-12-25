@@ -78,6 +78,13 @@ const ERRORS = {
   invalid_handoff: 'Enter handoff notes before recording the handoff.',
   invalid_receiver: 'Choose another active lab member.',
   handoff_not_found: 'That handoff is no longer available.',
+  finding_not_found: 'The finding you are correcting was not found in your lab.',
+  invalid_evidence_ref: 'One of the records is no longer available. Pick the records again.',
+  invalid_time_window: 'The start or end time is not valid. Check both.',
+  invalid_mapping: "A technique doesn't match its tactic, or isn't in the version ARES uses. Check the technique ID and tactic.",
+  invalid_action_ref: 'One of the actions is not on this case. Pick the actions again.',
+  invalid_obligation: 'A due time is not valid. Check what is still to do.',
+  invalid_owner: 'Everyone you name must be an active lab member. Pick someone else.',
 };
 
 function el(tag, props, ...children) {
@@ -363,12 +370,12 @@ function draftField(node, draft) {
   return node;
 }
 
-function draftNote(draft, thing, { savedText = '', redraw = rerender } = {}) {
+function draftNote(draft, thing, { savedText = '', baseText = '', redraw = rerender } = {}) {
   const { kept, base, protection, saved } = draftChanges(draft);
   if (!base && !protection && !saved) return null;
   return el('div', { class: 'draft-note', role: 'status' },
     protection ? el('p', { text: `Protection changed from "${kept.protection}" to "${draft.protection}" after you wrote this.` }) : null,
-    base ? el('p', { text: `This ${thing} changed after you wrote this. You wrote it at revision ${kept.base}. It is now at revision ${draft.base}.` }) : null,
+    base ? el('p', { text: baseText || `This ${thing} changed after you wrote this. You wrote it at revision ${kept.base}. It is now at revision ${draft.base}.` }) : null,
     saved ? el('p', { text: savedText ? 'You also have a different saved draft:' : 'Your saved draft was cleared from another tab.' }) : null,
     saved && savedText ? el('p', { class: 'saved-draft', text: savedText }) : null,
     el('div', { class: 'decision-actions' },
@@ -404,7 +411,8 @@ function keptDraftsSection(caseId, formsLoaded) {
   const kept = draftsFor(null).filter((entry) => (entry.scope === caseId || (entry.scope === 'lab' && entry.ref === 'global'))
     && !state.shownDrafts.has(draftKey(entry)));
   if (!kept.length) return null;
-  const why = (entry) => (formsLoaded || ['resolution reason', 'takeover reason'].includes(entry.kind)
+  const words = (entry) => (entry.kind === FINDING_KIND ? findingWords(entry.text) : entry.text);
+  const why = (entry) => (entry.kind === FINDING_KIND ? "This can't be saved from this page now. Refresh to try again, or copy anything you still need." : formsLoaded || ['resolution reason', 'takeover reason'].includes(entry.kind)
     ? "The case changed and you can't submit this now. Copy anything you still need."
     : "Part of this page couldn't be loaded. Your text is still in this tab. Refresh to try again.");
   return section('Your unsent text', 'Not recorded', kept.map((entry) => (entry.kind === 'message' ? el('div', { class: 'kept-draft' },
@@ -415,13 +423,13 @@ function keptDraftsSection(caseId, formsLoaded) {
   ) : el('div', { class: 'kept-draft' },
     el('p', { class: 'row-title', text: capitalize(entry.kind) }),
     el('p', { class: 'row-sub', text: why(entry) }),
-    el('textarea', { readonly: 'readonly', 'aria-label': `Unsent ${entry.kind}`, value: entry.text }),
+    el('textarea', { readonly: 'readonly', 'aria-label': `Unsent ${entry.kind}`, value: words(entry) }),
     el('div', { class: 'decision-actions' },
       el('button', {
         class: 'button secondary', type: 'button', text: 'Copy text',
         onclick: async (event) => {
           const box = event.currentTarget.closest('.kept-draft').querySelector('textarea');
-          try { await navigator.clipboard.writeText(entry.text); setNotice('Text copied.', 'ok'); }
+          try { await navigator.clipboard.writeText(words(entry)); setNotice('Text copied.', 'ok'); }
           catch { box.focus(); box.select(); setNotice('Select Copy from your browser menu. The text is selected.'); }
         },
       }),
@@ -2976,6 +2984,570 @@ function casePrecedentSection(item) {
   return section('Saved precedents', item.scope.org_id, [form, precedentCheckView(relevant)]);
 }
 
+// ---------- Findings written by a person ----------
+// A finding or its correction is a new entry under the writer's name. Nothing
+// here edits an earlier finding or anything Zoltra wrote. What is typed is one
+// draft per case and target, kept like other unsent text.
+const SEVERITIES = ['informational', 'low', 'medium', 'high', 'critical'];
+const FINDING_KIND = 'finding';
+const ELEVATION = {
+  impact: 'Business impact', time_window: 'Time window', affected_parties: 'Who is affected', supported_mappings: 'Techniques',
+  response: 'Response', remaining_obligations: 'Still to do', owner_principal_id: 'Owner of this finding',
+};
+const FINDING_PARTS = {
+  subject: 'Title', observed_behavior: 'What happened', why: 'Why it matters', contrary_evidence: 'What goes against it',
+  uncertainty: 'What is uncertain', severity: 'Severity', evidence_refs: 'Records used', ...ELEVATION,
+};
+const LISTED = ['affected_parties', 'supported_mappings', 'remaining_obligations'];
+const findingForms = { open: new Set(), busy: new Set(), details: new Map(), said: new Map(), sure: new Set(), ctx: null, members: null, catalog: null, loading: null };
+
+const findingKey = (caseId, ref) => `${caseId}|${ref}`;
+const findingId = (ref, part) => `finding-${ref}-${part}`;
+
+function blankFinding() {
+  return { subject: '', observed: '', why: '', against: [''], unsure: '', refs: [], severity: '',
+    impact: '', start: '', end: '', parties: [], techniques: [], response: '', actions: [], todo: [], owner: '', none: [] };
+}
+
+function findingToModel(finding) {
+  const window = finding.time_window || {};
+  const response = finding.response || {};
+  return { subject: finding.subject, observed: finding.observed_behavior, why: finding.why,
+    against: finding.contrary_evidence.length ? [...finding.contrary_evidence] : [''], unsure: finding.uncertainty,
+    refs: [...finding.evidence_refs], severity: finding.severity, impact: finding.impact || '',
+    start: window.start || '', end: window.end || '',
+    parties: (finding.affected_parties || []).map((party) => ({ name: party.name, kind: party.kind || '', detail: party.detail || '' })),
+    techniques: (finding.supported_mappings || []).map((mapping) => ({ id: mapping.technique_id, tactic: `${mapping.framework}:${mapping.tactic_id}`, why: mapping.why, refs: [...mapping.evidence_refs] })),
+    response: response.summary || '', actions: [...(response.action_ids || [])],
+    todo: (finding.remaining_obligations || []).map((entry) => ({ summary: entry.summary, owner: entry.owner_principal_id || '', due: entry.due_at || '' })),
+    owner: finding.owner_principal_id || '',
+    // Recorded as an empty list, which is not the same as not recorded.
+    none: LISTED.filter((field) => finding[field] && !finding[field].length) };
+}
+
+function readFindingText(text) {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' ? { ...blankFinding(), ...value } : null;
+  } catch { return null; }
+}
+
+// The draft as plain words, for the places that only show or copy it.
+function findingWords(text) {
+  const model = readFindingText(text);
+  if (!model) return text;
+  const lines = [['Title', model.subject], ['What happened', model.observed], ['Why it matters', model.why],
+    ...model.against.map((entry) => ['What goes against it', entry]), ['What is uncertain', model.unsure], ['Severity', capitalize(model.severity)],
+    ['Records used', model.refs.map((ref) => (storedRecords.has(ref) ? storedRecords.get(ref).native_id : ref)).join(', ')],
+    ['Business impact', model.impact], ['Started', boxTime(model.start)], ['Ended', boxTime(model.end)],
+    ...model.parties.map((party) => ['Affected', [party.name, party.kind, party.detail].filter(Boolean).join(', ')]),
+    ...model.techniques.map((entry) => ['Technique', [entry.id, entry.tactic, entry.why].filter(Boolean).join(', ')]),
+    ['Response', model.response], ...model.todo.map((entry) => ['Still to do', [entry.summary, boxTime(entry.due)].filter(Boolean).join(', due ')])];
+  return lines.filter(([, value]) => value).map(([label, value]) => `${label}: ${value}`).join('\n');
+}
+
+// Times are typed as text, in UTC. A browser's own date box forgets a
+// half-typed date whenever the form is drawn again; text is kept as it is.
+// An untouched stored time keeps its exact value.
+const boxTime = (value) => (/T.*Z$/.test(value) && storedTime(value) === value ? value.slice(0, -1).replace('T', ' ').replace(/\.0+$/, '').replace(/(:\d{2}):00$/, '$1') : value);
+
+function storedTime(value) {
+  const typed = value.trim();
+  const parts = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?(\.\d{1,3})?(Z?)$/.exec(typed);
+  if (!parts || (parts[4] && !parts[3])) return null;
+  const [, day, minute, second, fraction, zone] = parts;
+  const real = new Date(`${day}T${minute}${second || ':00'}${fraction || '.000'}Z`);
+  if (Number.isNaN(real.getTime()) || real.toISOString().slice(0, 16) !== `${day}T${minute}`) return null;
+  return second && zone && typed[10] === 'T' ? typed : real.toISOString();
+}
+
+function findingToInput(model, id) {
+  const problems = [];
+  const need = (part, text) => { problems.push({ part, text }); };
+  const when = (part, value) => {
+    if (!text(value)) return null;
+    const time = storedTime(value);
+    if (!time) need(part, 'Write this time like 2026-12-02 10:00, or clear it.');
+    return time;
+  };
+  const text = (value) => String(value || '').trim();
+  const input = { v: '1.0', request_id: id, subject: text(model.subject), observed_behavior: text(model.observed), severity: model.severity,
+    why: text(model.why), contrary_evidence: model.against.map(text).filter(Boolean), uncertainty: text(model.unsure), evidence_refs: model.refs };
+  if (!input.subject) need('subject', 'Add a title.');
+  if (!input.observed_behavior) need('observed', 'Say what happened.');
+  if (!input.why) need('why', 'Say why it matters.');
+  if (!model.refs.length) need('records', 'Pick at least one record.');
+  if (model.refs.length > 20) need('records', 'Pick 20 records or fewer.');
+  if (!input.uncertainty) need('unsure', "Say what you're not sure about.");
+  if (!model.severity) need('severity', 'Pick a severity.');
+  if (text(model.impact)) input.impact = text(model.impact);
+  const [start, end] = [when('start', model.start), when('end', model.end)];
+  if (start) {
+    input.time_window = { start, end };
+    if (end && Date.parse(end) < Date.parse(start)) need('end', 'The end is before the start.');
+  } else if (end && !text(model.start)) need('start', 'Add when it started, or clear the end.');
+  const parties = [];
+  model.parties.forEach((party, index) => {
+    const [name, kind, detail] = [party.name, party.kind, party.detail].map(text);
+    if (name) parties.push({ name, ...(kind ? { kind } : {}), ...(detail ? { detail } : {}) });
+    else if (kind || detail) need(`party-${index}-name`, 'Name who is affected, or remove that entry.');
+  });
+  if (parties.length) input.affected_parties = parties;
+  const techniques = [];
+  model.techniques.forEach((entry, index) => {
+    const [name, why] = [entry.id, entry.why].map(text);
+    const refs = entry.refs.filter((ref) => model.refs.includes(ref));
+    if (!name && !entry.tactic && !why && !refs.length) return;
+    const [framework, tactic] = [entry.tactic.slice(0, entry.tactic.indexOf(':')), entry.tactic.slice(entry.tactic.indexOf(':') + 1)];
+    const known = (findingForms.catalog || {})[framework];
+    if (!name) need(`technique-${index}-id`, 'Add the technique ID, or remove that technique.');
+    if (!entry.tactic) need(`technique-${index}-tactic`, 'Pick a tactic for the technique.');
+    else if (!known) need(`technique-${index}-tactic`, "The list of tactics couldn't be loaded. Refresh, or remove the technique.");
+    if (!why) need(`technique-${index}-why`, 'Say why the technique fits.');
+    if (!refs.length) need(`technique-${index}-records`, 'Pick a record that shows the technique.');
+    if (refs.length > 5) need(`technique-${index}-records`, 'Pick 5 records or fewer for the technique.');
+    if (known) techniques.push({ framework, release: known.release, technique_id: name, tactic_id: tactic, evidence_refs: refs, why });
+  });
+  if (techniques.length) input.supported_mappings = techniques;
+  if (text(model.response)) input.response = { summary: text(model.response), action_ids: model.actions };
+  else if (model.actions.length) need('response', 'Say what was done with the actions you picked.');
+  if (model.actions.length > 20) need('actions', 'Pick 20 actions or fewer.');
+  const todo = [];
+  model.todo.forEach((entry, index) => {
+    const summary = text(entry.summary);
+    const due = when(`todo-${index}-due`, entry.due);
+    if (summary) todo.push({ summary, owner_principal_id: entry.owner || null, due_at: due });
+    else if (entry.owner || entry.due) need(`todo-${index}-summary`, 'Say what is still to do, or remove that entry.');
+  });
+  if (todo.length) input.remaining_obligations = todo;
+  if (model.owner) input.owner_principal_id = model.owner;
+  for (const field of model.none) if (input[field] === undefined) input[field] = [];
+  return { input, problems };
+}
+
+// Lab members and the tactic names. Neither one holds up the case.
+function loadFindingLists() {
+  if (findingForms.loading) return findingForms.loading;
+  const read = async (path) => { try { const result = await api(path, { quiet: true }); return result.ok ? result.data : null; } catch { return null; } };
+  findingForms.loading = Promise.all([read('/api/v1/members'), findingForms.catalog ? null : read('/api/v1/coverage')]).then(([members, coverage]) => {
+    findingForms.loading = null;
+    findingForms.members = members && Array.isArray(members.members) ? members.members.filter((member) => member.active) : findingForms.members || false;
+    if (coverage && Array.isArray(coverage.views)) {
+      findingForms.catalog = Object.fromEntries(coverage.views.map((view) => [view.framework, {
+        name: view.catalog.name, release: view.catalog.release, tactics: view.tactics.map((entry) => entry.tactic) }]));
+    }
+  });
+  return findingForms.loading;
+}
+
+function findingDraft(caseId, ref, original, protection) {
+  // Records added to a case don't make a finding out of date. A change in
+  // protection does, and so does someone else's correction of the same finding.
+  return { scope: caseId, kind: FINDING_KIND, ref, protection, base: original ? original.correction_ids.length : undefined };
+}
+
+// True when a stored correction can only be this draft's own unanswered save:
+// it wasn't there when that save was first sent, it was recorded after that,
+// and it is by the same person with exactly the same content. Any doubt means
+// no, and the writer is asked to read it. The page's estimate of the server's
+// clock never runs ahead, so a real save isn't mistaken for an earlier one.
+function isPendingSave(finding, model) {
+  const { sent, sentWith } = model;
+  return Boolean(sent && sentWith && Array.isArray(sentWith.seen)) && !sentWith.seen.includes(finding.finding_id)
+    && Date.parse(finding.recorded_at) >= sentWith.at && finding.authored_by === state.me.principal_id && sameAsDraft(finding, model);
+}
+
+function sameAsDraft(finding, model) {
+  const { input } = findingToInput(model, 'check');
+  const plain = (value) => JSON.stringify(value, (name, entry) => (entry && typeof entry === 'object' && !Array.isArray(entry)
+    ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : 1))) : entry));
+  return Object.keys(FINDING_PARTS).every((field) => plain(input[field]) === plain(finding[field]));
+}
+
+function findingTargets(caseId) {
+  const kept = draftsFor(caseId).filter((entry) => entry.kind === FINDING_KIND).map((entry) => entry.ref);
+  const open = [...findingForms.open].filter((key) => key.startsWith(`${caseId}|`)).map((key) => key.slice(caseId.length + 1));
+  return [...new Set([...kept, ...open])].sort((a, b) => (a === 'new' ? -1 : b === 'new' ? 1 : a.localeCompare(b)));
+}
+
+function openFinding(caseId, ref) {
+  const id = findingId(ref, 'section');
+  if (!document.getElementById(id)) {
+    findingForms.open.add(findingKey(caseId, ref));
+    drawFindings();
+    needFindingLists(findingForms.ctx);
+  }
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.scrollIntoView({ block: 'start' });
+  document.getElementById(findingId(ref, 'subject')).focus({ preventScroll: true });
+}
+
+// Draws the forms again from what is stored, without loading the case again.
+function drawFindings() {
+  const { ctx } = findingForms;
+  const spot = document.getElementById('finding-forms');
+  if (!ctx || !spot || !state.me) return;
+  const view = document.getElementById('view');
+  const typing = typingPlace(view);
+  holdPlace(() => {
+    spot.replaceChildren(...findingSections(ctx));
+    if (typing.key) restoreFocus(view, typing);
+  });
+}
+
+function findingSections(ctx) {
+  if (!state.me || !state.me.can_write) return [];
+  const targets = findingTargets(ctx.item.case_id);
+  return targets.map((ref) => findingSection(ctx, ref)).filter(Boolean);
+}
+
+function findingArea(ctx) {
+  findingForms.ctx = ctx;
+  const area = el('div', { id: 'finding-forms', class: 'finding-forms' }, findingSections(ctx));
+  const needed = area.children.length || (ctx.findings || []).some((finding) => finding.supported_mappings && !findingForms.catalog);
+  if (needed) needFindingLists(ctx);
+  return area;
+}
+
+function needFindingLists(ctx) {
+  void loadFindingLists().then(() => { if (findingForms.ctx === ctx) { drawFindings(); fillTactics(); } });
+}
+
+function findingSection(ctx, ref) {
+  const { item, obligation, person, protection } = ctx;
+  const caseId = item.case_id;
+  const key = findingKey(caseId, ref);
+  const fixing = ref !== 'new';
+  const original = fixing ? (ctx.findings || []).find((finding) => finding.finding_id === ref) || null : null;
+  const draft = findingDraft(caseId, ref, original, protection);
+  const kept = readDraft(draft);
+  // Without the finding it corrects, the kept text is shown to copy instead.
+  if (fixing && !original) return null;
+  if (state.shownDrafts) state.shownDrafts.add(draftKey(draft));
+  const first = original ? findingToModel(original) : blankFinding();
+  const later = original ? (ctx.findings || []).filter((finding) => original.correction_ids.includes(finding.finding_id)) : [];
+  // A correction whose reply was lost may be stored already. The writer's own
+  // text isn't someone else's change, so it must not stand in the way of a retry.
+  const sent = kept && readFindingText(kept.text);
+  if (sent && later.some((finding) => isPendingSave(finding, sent))) draft.base -= 1;
+  const same = JSON.stringify({ ...first, sent: undefined });
+  const model = (kept && readFindingText(kept.text)) || first;
+  const at = (part) => findingId(ref, part);
+  const busy = findingForms.busy.has(key);
+  const said = findingForms.said.get(key) || null;
+  const wrong = new Set(((said && said.problems) || []).map((problem) => problem.part));
+
+  const quiet = () => {
+    findingForms.said.delete(key);
+    const node = document.getElementById(at('said'));
+    if (node) { node.replaceChildren(); node.className = 'finding-said'; }
+  };
+  const keep = () => {
+    if (findingForms.sure.delete(key)) quiet();
+    writeDraft(draft, JSON.stringify({ ...model, sent: undefined }) === same && !model.sent ? '' : JSON.stringify(model));
+    const button = document.getElementById(at('discard'));
+    if (button) button.textContent = readDraft(draft) ? 'Discard' : 'Close';
+  };
+  // A change can fix what was wrong here or in a related part. Problems that no
+  // longer apply go away. New ones are only shown on Save.
+  const settle = (changed) => {
+    if (!said || !said.problems || findingForms.said.get(key) !== said) return;
+    const left = findingToInput(model, 'check').problems;
+    said.problems = said.problems.filter((problem) => problem.part !== changed && left.some((entry) => entry.part === problem.part && entry.text === problem.text));
+    for (const part of [...wrong].filter((entry) => !said.problems.some((problem) => problem.part === entry))) {
+      wrong.delete(part);
+      document.querySelectorAll(`[id="${at(`${part}-wrong`)}"], [data-fix="${at(part)}"]`).forEach((entry) => entry.remove());
+      const field = document.getElementById(at(part));
+      if (field) field.removeAttribute('aria-invalid');
+    }
+    if (!said.problems.length) quiet();
+  };
+  const redraw = (focus) => { keep(); findingForms.open.add(key); drawFindings(); if (focus) { const node = document.getElementById(at(focus)); if (node) node.focus({ preventScroll: true }); } };
+  const describe = (part, hint) => [hint ? at(`${part}-hint`) : null, wrong.has(part) ? at(`${part}-wrong`) : null].filter(Boolean).join(' ') || undefined;
+  const wrongText = (part) => ((said && said.problems) || []).filter((problem) => problem.part === part).map((problem) => el('p', { id: at(`${part}-wrong`), class: 'field-wrong', text: problem.text }));
+  const box = (part, holder, name, label, max, { tag = 'textarea', hint, placeholder, required } = {}) => [
+    el('label', { for: at(part), text: label }),
+    hint ? el('p', { id: at(`${part}-hint`), class: 'hint', text: hint }) : null,
+    el(tag, { id: at(part), maxlength: String(max), placeholder, value: holder[name], 'aria-required': required ? 'true' : undefined,
+      'aria-invalid': wrong.has(part) ? 'true' : undefined, 'aria-describedby': describe(part, hint),
+      oninput: (event) => { holder[name] = event.target.value; settle(part); keep(); } }),
+    wrongText(part)];
+  const time = (part, holder, name, label) => el('div', {},
+    el('label', { for: at(part), text: label }),
+    el('input', { id: at(part), maxlength: '40', autocomplete: 'off', placeholder: '2026-12-02 10:00', value: boxTime(holder[name]), 'aria-invalid': wrong.has(part) ? 'true' : undefined, 'aria-describedby': describe(part),
+      oninput: (event) => { holder[name] = event.target.value; settle(part); keep(); } }),
+    wrongText(part));
+  const checks = (part, legend, choices, holder, name, { hint, empty, onpick } = {}) => el('fieldset', { id: at(part), class: 'fieldset', tabindex: '-1', 'aria-describedby': describe(part, hint) },
+    el('legend', { text: legend }),
+    hint ? el('p', { id: at(`${part}-hint`), class: 'hint', text: hint }) : null,
+    choices.length ? choices.map(({ value, text }) => el('label', { class: 'check' },
+      el('input', { id: at(`${part}-${value}`), type: 'checkbox', checked: holder[name].includes(value) ? 'checked' : undefined,
+        onchange: (event) => {
+          holder[name] = event.target.checked ? [...holder[name], value] : holder[name].filter((entry) => entry !== value);
+          settle(part);
+          if (onpick) redraw(); else keep();
+        } }), text)) : el('p', { class: 'hint', text: empty }),
+    wrongText(part));
+  const members = findingForms.members || [];
+  const people = (part, holder, name, label, none) => {
+    const unknown = holder[name] && !members.some((member) => member.principal_id === holder[name]);
+    const node = el('select', { id: at(part), onchange: (event) => { holder[name] = event.target.value; settle(part); keep(); } },
+      el('option', { value: '', text: none }),
+      members.map((member) => el('option', { value: member.principal_id, text: member.display_name })),
+      unknown ? el('option', { value: holder[name], text: `${person(holder[name])}${findingForms.members ? ' (not an active member)' : ''}` }) : null);
+    node.value = holder[name];
+    return el('div', {}, el('label', { for: at(part), text: label }), node,
+      findingForms.members === false ? el('p', { class: 'hint', text: "Lab members couldn't be loaded. Refresh to pick one." }) : null);
+  };
+  // A list whose entries can be added and removed.
+  const FIRST_BOX = { against: (index) => `against-${index}`, parties: (index) => `party-${index}-name`, techniques: (index) => `technique-${index}-id`, todo: (index) => `todo-${index}-summary` };
+  const list = (name, title, max, blank, add, one) => el('fieldset', { class: 'fieldset' },
+    el('legend', { text: title }),
+    model[name].map((entry, index) => el('div', { class: 'finding-entry' }, one(entry, index),
+      el('button', { id: at(`${name}-${index}-remove`), class: 'link', type: 'button', text: 'Remove', 'aria-label': `Remove entry ${index + 1} from ${title.toLowerCase()}`,
+        onclick: () => { model[name].splice(index, 1); findingForms.said.delete(key); redraw(`${name}-add`); } }))),
+    model[name].length < max ? el('button', { id: at(`${name}-add`), class: 'button secondary', type: 'button', text: add,
+      onclick: () => { model[name].push(blank()); redraw(FIRST_BOX[name](model[name].length - 1)); } }) : el('p', { id: at(`${name}-add`), class: 'hint', tabindex: '-1', text: `This holds up to ${max}.` }));
+
+  const refs = [...new Set([...(item.evidence_refs || []), ...first.refs, ...model.refs])];
+  const recordName = (entry) => {
+    const about = el('span', {});
+    const fill = () => {
+      const record = storedRecords.get(entry);
+      about.textContent = record ? `${record.native_id}: ${recordAction(record)}${record.occurred_at ? `, ${formatTime(record.occurred_at)}` : ''}${(item.evidence_refs || []).includes(entry) ? '' : ' (not added to this case)'}` : `Record ${entry}`;
+    };
+    fill();
+    if (!storedRecords.has(entry)) void readStored(entry).then(() => holdPlace(fill));
+    return about;
+  };
+  const cited = refs.filter((entry) => model.refs.includes(entry));
+  const catalog = findingForms.catalog || {};
+  const tacticSelect = (entry, index) => {
+    const part = `technique-${index}-tactic`;
+    const unknown = entry.tactic && !Object.entries(catalog).some(([framework, known]) => known.tactics.some((tactic) => `${framework}:${tactic.id}` === entry.tactic));
+    const node = el('select', { id: at(part), 'aria-invalid': wrong.has(part) ? 'true' : undefined, 'aria-describedby': describe(part), onchange: (event) => { entry.tactic = event.target.value; settle(part); keep(); } },
+      el('option', { value: '', text: 'Pick a tactic' }),
+      Object.entries(catalog).map(([framework, known]) => el('optgroup', { label: `${known.name} ${known.release}` },
+        known.tactics.map((tactic) => el('option', { value: `${framework}:${tactic.id}`, text: `${tactic.name} (${tactic.id})` })))),
+      unknown ? el('option', { value: entry.tactic, text: entry.tactic.replace(':', ' ') }) : null);
+    node.value = entry.tactic;
+    return [el('label', { for: at(part), text: 'Tactic' }), node, wrongText(part)];
+  };
+  const actions = ((obligation && obligation.actions) || []).filter((action) => action.request);
+  const actionChoices = [...actions.map((action) => ({ value: action.action_id, text: `${actionLabel(action)}, requested ${formatTime((action.requested || {}).at || action.created_at)}, now ${plainText(action.status)}` })),
+    ...model.actions.filter((id) => !actions.some((action) => action.action_id === id)).map((id) => ({ value: id, text: `Action ${id}` }))];
+  const severity = el('select', { id: at('severity'), 'aria-required': 'true', 'aria-invalid': wrong.has('severity') ? 'true' : undefined, 'aria-describedby': describe('severity'), onchange: (event) => { model.severity = event.target.value; settle('severity'); keep(); } },
+    el('option', { value: '', text: 'Pick one' }), SEVERITIES.map((level) => el('option', { value: level, text: capitalize(level) })));
+  severity.value = model.severity;
+
+  const extra = Boolean(model.impact || model.start || model.end || model.parties.length || model.techniques.length || model.response || model.actions.length || model.todo.length || model.owner);
+  const open = findingForms.details.has(key) ? findingForms.details.get(key) : extra;
+
+  const form = el('form', {
+    class: 'form finding-form', novalidate: 'novalidate', 'aria-labelledby': at('title'),
+    // Enter in a one-line box must not save something that can't be edited.
+    onkeydown: (event) => { if (event.key === 'Enter' && event.target.tagName === 'INPUT') event.preventDefault(); },
+    onsubmit: (event) => {
+      event.preventDefault();
+      if (findingForms.busy.has(key)) return;
+      const { problems } = findingToInput(model, 'check');
+      void saveFinding(ctx, ref, draft, model, problems);
+    },
+  },
+  el('p', { class: 'hint', text: fixing ? "This adds your correction as a new entry under your name. The finding it corrects stays as it is." : "This is saved under your name as its own entry. It doesn't change anything Zoltra wrote." }),
+  fixing ? el('p', { class: 'row-sub' }, `Correcting "${original.subject}" by ${person(original.authored_by)}, ${formatTime(original.recorded_at)}. `, jumpTo(`event-finding-${ref}`, 'Go to it', `form-${ref}`)) : null,
+  later.map((other) => el('p', { class: 'row-sub' }, `Already corrected by ${person(other.authored_by)}, ${formatTime(other.recorded_at)}. `, jumpTo(`event-finding-${other.finding_id}`, 'Go to that correction', `form-${ref}`))),
+  draftNote(draft, 'finding', { baseText: 'This finding was corrected after you started. Read that correction first.', redraw: async () => { findingForms.said.delete(key); await rerender(); } }),
+  box('subject', model, 'subject', 'Title', 300, { tag: 'input', required: true }),
+  box('observed', model, 'observed', 'What happened', 1000, { hint: 'Only what the records show.', required: true }),
+  box('why', model, 'why', 'Why it matters', 1000, { required: true }),
+  checks('records', 'Records you used', refs.map((entry) => ({ value: entry, text: recordName(entry) })), model, 'refs', {
+    hint: 'Include records that go against your finding. To use a record from another case, add it to this one from Search first.', empty: 'No record is linked to this case. Add one from Search first.', onpick: true }),
+  list('against', 'What goes against it', 10, () => '', 'Add another', (entry, index) => el('textarea', { id: at(`against-${index}`), maxlength: '500', value: entry, 'aria-label': `What goes against it, ${index + 1}`,
+    placeholder: index ? undefined : 'If you found nothing, leave this empty.', oninput: (event) => { model.against[index] = event.target.value; keep(); } })),
+  box('unsure', model, 'unsure', "What you're not sure about", 600, { required: true }),
+  el('label', { for: at('severity'), text: 'Severity' }), severity, wrongText('severity'),
+  el('details', { class: 'original finding-more', open: open || [...wrong].some((part) => /^(start|end|party|technique|response|todo)/.test(part)) ? 'open' : undefined,
+    ontoggle: (event) => { findingForms.details.set(key, event.currentTarget.open); } },
+  el('summary', { id: at('more'), text: 'Incident details' }),
+  el('div', { class: 'finding-more-body' },
+    el('p', { class: 'hint', text: 'Impact, times, who is affected, techniques, response, what is left and who owns it. Anything you leave empty is shown as not recorded.' }),
+    box('impact', model, 'impact', 'Business impact', 1000),
+    el('div', { class: 'finding-pair' }, time('start', model, 'start', 'Started (UTC)'), time('end', model, 'end', 'Ended (UTC)')),
+    el('p', { class: 'hint', text: "Write times like 2026-12-02 10:00, in UTC. If you don't know the end, leave it empty." }),
+    list('parties', 'Who is affected', 20, () => ({ name: '', kind: '', detail: '' }), 'Add someone', (entry, index) => [
+      box(`party-${index}-name`, entry, 'name', 'Name', 200, { tag: 'input' }),
+      box(`party-${index}-kind`, entry, 'kind', 'What they are', 80, { tag: 'input', placeholder: 'For example: supplier' }),
+      box(`party-${index}-detail`, entry, 'detail', 'How they are affected', 400, { tag: 'input' })]),
+    list('techniques', 'Techniques', 8, () => ({ id: '', tactic: '', why: '', refs: [] }), 'Add a technique', (entry, index) => [
+      box(`technique-${index}-id`, entry, 'id', 'Technique ID', 80, { tag: 'input', placeholder: 'For example: T1565', hint: 'From MITRE ATT&CK or ATLAS.' }),
+      tacticSelect(entry, index),
+      box(`technique-${index}-why`, entry, 'why', 'Why it fits', 400),
+      checks(`technique-${index}-records`, 'Records that show it', cited.map((value) => ({ value, text: recordName(value) })), entry, 'refs', { empty: 'Pick the records you used first, above.' })]),
+    box('response', model, 'response', 'Response so far', 1000),
+    obligation || model.actions.length ? checks('actions', 'Actions on this case', actionChoices, model, 'actions', { hint: "Picking an action here doesn't run it, and doesn't show that it worked.", empty: 'No action has been requested on this case.' })
+      : el('p', { class: 'hint', text: "Actions on this case couldn't be loaded. Refresh to pick one." }),
+    list('todo', 'Still to do', 10, () => ({ summary: '', owner: '', due: '' }), 'Add something to do', (entry, index) => [
+      box(`todo-${index}-summary`, entry, 'summary', 'What is left', 400, { tag: 'input' }),
+      people(`todo-${index}-owner`, entry, 'owner', 'Who', 'Not recorded'),
+      time(`todo-${index}-due`, entry, 'due', 'Due (UTC)')]),
+    people('owner', model, 'owner', 'Who owns this finding', 'Not recorded'))),
+  el('div', { id: at('said'), class: `finding-said ${said ? said.kind : ''}`, role: 'alert', tabindex: '-1' }, said ? [el('p', { text: said.text }),
+    said.problems && said.problems.length ? el('ul', {}, said.problems.map((problem) => el('li', { 'data-fix': at(problem.part) }, el('button', { class: 'link', type: 'button', text: problem.text,
+      onclick: () => { const node = document.getElementById(at(problem.part)); if (node) { node.scrollIntoView({ block: 'center' }); node.focus({ preventScroll: true }); } } })))) : null] : null),
+  el('div', { class: 'actions' },
+    el('button', { id: at('save'), class: 'button', type: 'submit', disabled: busy ? 'disabled' : undefined, text: busy ? 'Saving...' : fixing ? 'Save correction' : 'Save finding' }),
+    el('button', { id: at('discard'), class: 'button secondary', type: 'button', disabled: busy ? 'disabled' : undefined, text: !readDraft(draft) ? 'Close' : findingForms.sure.has(key) ? 'Discard all of it' : 'Discard',
+      onclick: () => {
+        if (readDraft(draft) && !findingForms.sure.has(key)) {
+          findingForms.sure.add(key);
+          findingForms.said.set(key, { kind: 'warn', text: 'This deletes everything you wrote here. Select Discard all of it to continue.' });
+          drawFindings();
+          return;
+        }
+        closeFinding(key, draft);
+        drawFindings();
+        const back = document.getElementById(fixing ? `correct-${ref}` : 'record-finding');
+        if (back) back.focus();
+      } }),
+    el('span', { class: 'hint', text: "Once saved, it can't be edited. You can add a correction." })));
+  const node = section(fixing ? 'Correct a finding' : 'Record a finding', 'Not saved yet', form);
+  node.id = at('section');
+  node.querySelector('h2').id = at('title');
+  return node;
+}
+
+function closeFinding(key, draft) {
+  clearDraft(draft);
+  findingForms.open.delete(key);
+  findingForms.details.delete(key);
+  findingForms.said.delete(key);
+  findingForms.sure.delete(key);
+}
+
+// A success status alone doesn't confirm a save: the reply can be cut off after
+// its headers. The receipt must be readable and name this case and target.
+function isFindingReceipt(result, caseId, ref) {
+  const data = result && result.ok ? result.data : null;
+  return Boolean(data) && typeof data === 'object' && typeof data.finding_id === 'string' && data.finding_id !== ''
+    && data.case_id === caseId && data.corrects_finding_id === (ref === 'new' ? null : ref);
+}
+
+async function saveFinding(ctx, ref, draft, model, problems) {
+  const caseId = ctx.item.case_id;
+  const key = findingKey(caseId, ref);
+  const here = () => parseHash().name === 'case' && parseHash().id === caseId;
+  // A reply must not take the cursor from someone who has moved on.
+  const idle = () => { const node = document.activeElement; return !node || node === document.body || node.id === findingId(ref, 'save'); };
+  const say = (kind, text, more) => {
+    findingForms.said.set(key, { kind, text, problems: more });
+    drawFindings();
+    if (!here()) { if (state.me) setNotice(`About your finding on another case page: ${text} Open that case to see it.`, 'error'); return; }
+    const node = document.getElementById(findingId(ref, 'said'));
+    if (node && idle()) { node.scrollIntoView({ block: 'nearest' }); node.focus({ preventScroll: true }); }
+  };
+  findingForms.open.add(key);
+  findingForms.sure.delete(key);
+  if (draftIsStale(draft)) { say('error', `${STALE_DRAFT} The change is described at the top of this form.`); return; }
+  if (problems.length) { say('error', 'Not saved yet. Fix these first:', problems); return; }
+  // One request ID stays with this text until the server says it was saved, so
+  // trying again after a lost reply can't save it twice. A refusal clears it
+  // only when nothing sent earlier is still unanswered.
+  const unanswered = Boolean(model.sent);
+  model.sent = model.sent || requestId();
+  if (!unanswered) {
+    const original = (ctx.findings || []).find((finding) => finding.finding_id === ref);
+    model.sentWith = { at: serverNow(), seen: original ? original.correction_ids : [] };
+  }
+  const { input } = findingToInput(model, model.sent);
+  const sentText = JSON.stringify(model);
+  writeDraft(draft, sentText);
+  findingForms.busy.add(key);
+  findingForms.said.delete(key);
+  // An earlier "saved" message must not look like the answer to this save.
+  setNotice(null);
+  drawFindings();
+  let result = null;
+  try {
+    result = await api(ref === 'new' ? `/api/v1/cases/${encodeURIComponent(caseId)}/findings` : `/api/v1/findings/${encodeURIComponent(ref)}/corrections`, { method: 'POST', body: input });
+  } catch { /* No reply. It may or may not be saved. */ }
+  findingForms.busy.delete(key);
+  const kept = readDraft(draft);
+  const typedSince = Boolean(kept) && kept.text !== sentText;
+  const forget = () => {
+    const now = readDraft(draft);
+    const words = now && readFindingText(now.text);
+    if (words) { delete words.sent; delete words.sentWith; writeDraft(draft, JSON.stringify(words)); }
+  };
+  if (isFindingReceipt(result, caseId, ref)) {
+    if (typedSince) {
+      forget();
+      findingForms.said.set(key, { kind: 'warn', text: 'Saved. What you typed after that is still here and is not saved.' });
+    } else closeFinding(key, draft);
+    setNotice(ref === 'new' ? 'Finding saved under your name.' : 'Correction saved under your name. The finding it corrects is unchanged.', 'ok');
+    // Drawn at once, so nothing can be typed into a form that is already saved.
+    drawFindings();
+    if (!here()) return;
+    await rerender();
+    const entry = document.getElementById(`event-finding-${result.data.finding_id}`);
+    if (entry && !typedSince && here() && idle()) showEntry(entry);
+    return;
+  }
+  const lost = !result || result.ok || result.status >= 500 || result.status === 408 || result.status === 429;
+  const conflict = !lost && result.status === 409;
+  if (conflict || (!lost && !unanswered)) forget();
+  say('error', conflict ? "An earlier version of this was already saved. Look for it in the timeline. What you changed since is still here. To change what was saved, correct that entry."
+    : lost ? "We don't know if this was saved. Your text is still here. Save again to find out. It won't be saved twice."
+      : `${errorMessage(result, 'This was not saved.')} Your text is still here.`);
+  if (conflict && here()) await rerender();
+}
+
+const tacticName = (framework, id) => {
+  const known = (findingForms.catalog || {})[framework];
+  const tactic = known && known.tactics.find((entry) => entry.id === id);
+  return tactic ? `${tactic.name} (${id})` : id;
+};
+
+function fillTactics() {
+  for (const node of document.querySelectorAll('[data-tactic]')) node.textContent = tacticName(node.dataset.framework, node.dataset.tactic);
+}
+
+// The incident part of a saved finding. A part nobody filled in is named as
+// not recorded. It is never worked out from the text or from the case.
+function elevationParts(finding, ctx, person) {
+  const { item, obligation } = ctx;
+  const spot = `finding-${finding.finding_id}`;
+  const parts = [];
+  const add = (field, value) => { if (finding[field] !== undefined) parts.push([ELEVATION[field], value(finding[field])]); };
+  const each = (field, one) => add(field, (entries) => (entries.length ? entries.map(one) : 'None listed.'));
+  add('impact', (text) => text);
+  add('time_window', ({ start, end }) => `${formatTime(start)} to ${end ? formatTime(end) : 'an end not recorded'}`);
+  each('affected_parties', (party) => el('p', { text: `${party.name}${party.kind ? ` (${party.kind})` : ''}${party.detail ? `. ${party.detail}` : ''}` }));
+  each('supported_mappings', (mapping, index) => el('div', { class: 'finding-part' },
+    el('p', {}, `${mapping.technique_id}, under `, el('span', { 'data-tactic': mapping.tactic_id, 'data-framework': mapping.framework, text: tacticName(mapping.framework, mapping.tactic_id) }), `, ${mapping.framework === 'atlas' ? 'MITRE ATLAS' : 'MITRE ATT&CK'} ${mapping.release}`),
+    el('p', { text: mapping.why }), citeLine(mapping.evidence_refs, `${spot}-technique-${index}`, item.evidence_refs)));
+  add('response', (response) => [el('p', { text: response.summary }), response.action_ids.map((id) => {
+    const action = ((obligation && obligation.actions) || []).find((entry) => entry.action_id === id);
+    return el('p', {}, action ? jumpTo(`event-asked-${id}`, `${actionLabel(action)}, requested ${formatTime((action.requested || {}).at || action.created_at)}`, spot) : `Action ${id}`);
+  }), response.action_ids.length ? el('p', { class: 'row-sub', text: "The writer listed these. Their results and checks are separate entries." }) : null]);
+  each('remaining_obligations', (entry) => el('div', { class: 'finding-part' }, el('p', { text: entry.summary }),
+    el('p', { class: 'row-sub', text: `${entry.owner_principal_id ? `For ${person(entry.owner_principal_id)}` : 'No one named'}. ${entry.due_at ? `Due ${formatTime(entry.due_at)}` : 'No due time recorded'}.` })));
+  if ((finding.remaining_obligations || []).length) parts.push(['', el('p', { class: 'row-sub', text: "ARES doesn't record when these are done." })]);
+  add('owner_principal_id', (id) => person(id));
+  const gaps = Object.keys(ELEVATION).filter((field) => finding[field] === undefined).map((field) => ELEVATION[field].toLowerCase());
+  if (gaps.length) parts.push(['Not recorded', capitalize(`${gaps.join(', ')}.`)]);
+  return parts;
+}
+
+function findingChanges(finding, before) {
+  // The order of picked records and actions means nothing.
+  const plain = (value) => JSON.stringify(value, (name, entry) => (name === 'evidence_refs' || name === 'action_ids' ? [...entry].sort() : entry));
+  const same = (field) => plain({ [field]: finding[field] }) === plain({ [field]: before[field] });
+  const changed = Object.keys(FINDING_PARTS).filter((field) => !same(field)).map((field) => FINDING_PARTS[field].toLowerCase());
+  return changed.length ? `Changed from the earlier one: ${changed.join(', ')}.` : 'The words are the same as the earlier one.';
+}
+
 // ---------- Case timeline ----------
 // One dated account of the case, built only from what the server recorded.
 // Every entry says who it comes from, so a person's note, a Zoltra statement
@@ -2984,17 +3556,20 @@ const VOICES = {
   record: 'Source record', erp: 'ERP', ares: 'ARES', check: 'ARES check', person: 'Analyst', zoltra: 'Zoltra', auto: 'Automated', reply: 'Customer reply',
 };
 
+function showEntry(node) {
+  // A long entry starts at its title, so its name and time are in view.
+  node.scrollIntoView({ block: node.offsetHeight > window.innerHeight / 2 ? 'start' : 'center' });
+  node.focus({ preventScroll: true });
+  node.classList.add('landed');
+  node.addEventListener('blur', () => node.classList.remove('landed'), { once: true });
+}
+
 function jumpTo(id, text, spot = 'to') {
   return el('button', {
     id: `go-${spot}-${id}`, class: 'link', type: 'button', text,
     onclick: () => {
       const node = document.getElementById(id);
-      if (!node) return;
-      // A long entry starts at its title, so its name and time are in view.
-      node.scrollIntoView({ block: node.offsetHeight > window.innerHeight / 2 ? 'start' : 'center' });
-      node.focus({ preventScroll: true });
-      node.classList.add('landed');
-      node.addEventListener('blur', () => node.classList.remove('landed'), { once: true });
+      if (node) showEntry(node);
     },
   });
 }
@@ -3168,7 +3743,7 @@ function changeEvents({ item, changes, labels }) {
   });
 }
 
-function findingEvents({ item, findings }, person) {
+function findingEvents({ item, findings, obligation }, person) {
   const byId = new Map((findings || []).map((finding) => [finding.finding_id, finding]));
   return (findings || []).map((finding) => {
     const id = `event-finding-${finding.finding_id}`;
@@ -3182,7 +3757,11 @@ function findingEvents({ item, findings }, person) {
           ['Saw', finding.observed_behavior], ['Why it matters', finding.why],
           ['Against it', (finding.contrary_evidence || []).length ? finding.contrary_evidence.map((text) => el('p', { text })) : 'Nothing written.'],
           ['Not sure about', finding.uncertainty], ['Severity', capitalize(plainText(finding.severity))],
-          ['Based on', citeLine(finding.evidence_refs, `finding-${finding.finding_id}`, item.evidence_refs)]])] };
+          ['Based on', citeLine(finding.evidence_refs, `finding-${finding.finding_id}`, item.evidence_refs)],
+          ...elevationParts(finding, { item, obligation }, person)]),
+        fixes && byId.has(fixes) ? el('p', { class: 'row-sub', text: findingChanges(finding, byId.get(fixes)) }) : null,
+        state.me.can_write ? el('p', {}, el('button', { id: `correct-${finding.finding_id}`, class: 'link', type: 'button', text: 'Correct this finding', 'aria-label': `Correct this finding: ${finding.subject}`,
+          onclick: () => { openFinding(item.case_id, finding.finding_id); } })) : null] };
   });
 }
 
@@ -3313,6 +3892,7 @@ function missingBlock(input, records, failed) {
     else if (payment.state !== 'linked') missing.push("Payment records couldn't be read.");
   }
   if (findings && !findings.length) missing.push('No analyst finding is recorded.');
+  if (findings && findings.length >= 100) missing.push('Only the first 100 findings are shown. There may be newer ones.');
   if (turns && !turns.some((turn) => outputsAbout(item, turn).length)) missing.push('No Zoltra statement about this item is shown.');
   if (turns && item.evidence_refs.length > 1) missing.push("Zoltra's reviews of records added later may not be shown here.");
   if (!item.evidence_refs.length) missing.push('No record is linked to this case.');
@@ -3349,9 +3929,11 @@ function holdPlace(change) {
   if (list.shifted) list.shifted(window.scrollY - started);
 }
 
+const personIn = (labels) => (id) => labels[id] || (id === state.me.principal_id ? state.me.display_name : null) || `Lab member ${String(id || '').slice(0, 8) || '(not recorded)'}`;
+
 function timelineSection(input, control) {
   const { item, obligation, labels } = input;
-  const person = (id) => labels[id] || (id === state.me.principal_id ? state.me.display_name : null) || `Lab member ${String(id || '').slice(0, 8) || '(not recorded)'}`;
+  const person = personIn(labels);
   const known = (ref) => {
     if (storedRecords.has(ref)) return storedRecords.get(ref);
     const first = obligation && obligation.observation;
@@ -3451,7 +4033,7 @@ function timelineSection(input, control) {
 function renderCase(data, ctx) {
   state.shownDrafts = new Set();
   const item = data.case;
-  const labels = { ...ownerNames(ctx.allObligations), ...(data.labels || {}) };
+  const labels = { ...ownerNames(ctx.allObligations), ...ctx.findingLabels, ...(data.labels || {}) };
   const owner = data.owner_display_name || labels[item.owner] || 'Lab member';
   const changes = Array.isArray(data.changes) ? data.changes : [];
   const canResolve = state.me.can_write && item.owner === state.me.principal_id && item.status === 'open';
@@ -3565,9 +4147,10 @@ function renderCase(data, ctx) {
     ))
     : null;
 
-  const observeControl = canWriteObserve(evidenceRef, resolving)
+  const observeControl = state.me.can_write
     ? el('div', { class: 'inline-form' },
-      el('button', {
+      el('button', { id: 'record-finding', class: 'button', type: 'button', text: 'Record a finding', onclick: () => { openFinding(item.case_id, 'new'); } }),
+      canWriteObserve(evidenceRef, resolving) && el('button', {
         id: 'ask-defender', class: 'button secondary', type: 'button', text: 'Ask defender to review',
         onclick: () => { void requestObserveTurn(evidenceRef); },
       }))
@@ -3586,6 +4169,7 @@ function renderCase(data, ctx) {
   resolutionParts.push(resolveForm);
   const stateSection = caseStateSection(item, caseState, pausesState);
   const actionSection = caseActionSection(item, obligation, approvals, drafts);
+  const findingForm = findingArea({ item, obligation, findings: ctx.findings, protection, person: personIn(labels) });
 
   return el('div', { class: 'stack' },
     backLink(),
@@ -3609,6 +4193,7 @@ function renderCase(data, ctx) {
       item, changes, labels, obligation, all: ctx.allObligations, links,
       turns: ctx.turns, findings: ctx.findings, inquiries: ctx.inquiries, caseState,
     }, observeControl),
+    findingForm,
     section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),
     section('Summary', `Revision ${item.revision}`, summary),
     stateSection,
@@ -3685,7 +4270,7 @@ async function renderCaseView(token) {
   return renderCase(result.data, {
     observation: state.caseEvidence || null,
     resolving: state.resolving === true,
-    turns: listOf(turnsResult, 'turns'), findings: listOf(findingsResult, 'findings'), inquiries: listOf(inquiriesResult, 'inquiries'),
+    turns: listOf(turnsResult, 'turns'), findings: listOf(findingsResult, 'findings'), findingLabels: (findingsResult.ok && findingsResult.data && findingsResult.data.labels) || {}, inquiries: listOf(inquiriesResult, 'inquiries'),
     obligation: obligations[0] || null, allObligations, approvals,
     caseState, pauses, drafts, formsLoaded: Boolean(allObligations && approvalsResult.ok && pauses),
     links: listOf(linksResult, 'links') ? linksResult.data : null,

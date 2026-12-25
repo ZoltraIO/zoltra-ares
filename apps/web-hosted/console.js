@@ -963,15 +963,27 @@ function changeSummary(change) {
   return 'recorded a case change';
 }
 
-async function claimObservation(ref) {
+// Someone else, or another tab, opened this record's case first.
+async function showExistingCase(kase, page) {
+  await rerender();
+  setNotice(`A case was already opened from the record for ${kase.scope.native_invoice_id}, so no new one was opened. `, 'info');
+  const link = el('a', { id: 'notice-case', class: 'link', href: `#/cases/${encodeURIComponent(kase.case_id)}`, text: 'Open that case' });
+  const notice = document.getElementById('notice');
+  notice.append(link);
+  // Don't pull someone away from a box they are typing in, or from another page.
+  if (isEditableTarget(document.activeElement) || state.overlay || document.getElementById('view').dataset.page !== page) return;
+  notice.scrollIntoView({ block: 'nearest' });
+  link.focus({ preventScroll: true });
+}
+
+async function claimObservation(ref, page) {
   setNotice(null);
   const result = await api('/api/v1/cases', {
     method: 'POST',
     body: { v: '1.0', request_id: requestId(), evidence_ref: ref },
   });
   if (result.status === 409 && result.data && result.data.error === 'case_exists_for_evidence') {
-    await rerender();
-    setNotice('A case was already opened from this record, so no new one was opened.', 'info');
+    await showExistingCase(result.data.current, page);
     return;
   }
   if (!result.ok) {
@@ -3755,7 +3767,7 @@ function huntControls(hunt) {
   const custom = Boolean(typed || (!hunt.last && (hunt.from || hunt.to)));
   const sources = [...state.huntSources].sort();
   const current = hunt.org && hunt.source ? `${hunt.org} / ${hunt.source}` : '';
-  const pickSource = (text) => { const [org = '', source = ''] = text ? text.split(' / ') : []; goHunt({ org, source }); };
+  const pickSource = (text) => { const [org = '', source = ''] = text ? text.split(' / ') : []; goHunt({ org, source, not: parseHash().not.filter((entry) => !source || entry !== `source:${source}`) }); };
   return [
     el('div', { class: 'h-controls' },
       el('label', {}, el('span', { text: 'Time' }), el('select', {
@@ -4023,13 +4035,14 @@ function recordPreview(detail) {
 async function claimRecord(record, button) {
   button.disabled = true;
   setNotice(null);
+  const { page } = document.getElementById('view').dataset;
   try {
     const { entity } = await readRecord(record.ref, record);
     if (!entity) setNotice("ARES couldn't check for existing cases, so no case was opened. Try again.", 'error');
     else if (casesForRecord(record, entity.cases).own.length) {
-      await rerender();
-      setNotice('A case was already opened from this record, so no new one was opened.', 'info');
-    } else await claimObservation(record.ref);
+      const { own } = casesForRecord(record, entity.cases);
+      await showExistingCase(own.find((item) => item.status === 'open') || own[0], page);
+    } else await claimObservation(record.ref, page);
   } catch {
     setNotice("The connection dropped, so ARES can't tell whether the case was opened. Refresh before you try again.", 'error');
   } finally { button.disabled = false; }
@@ -4188,6 +4201,7 @@ function sourceRead({ state: read, source_read_at: at }) {
 }
 
 function sourceSummary(hunt) {
+  if (!hunt.sources) return "ARES couldn't check when sources were last read.";
   const list = searchSources(hunt);
   if (!list.length) return '';
   if (list.length === 1) return `Source ${list[0].source}: ${sourceRead(list[0])}.`;
@@ -4204,7 +4218,7 @@ function paintSources(hunt, box = document.getElementById('hunt-sources')) {
   const text = hunt.problem ? '' : sourceSummary(hunt);
   box.hidden = !text;
   if (!text) { box.replaceChildren(); return; }
-  if (list.length === 1) { box.replaceChildren(el('p', { text })); return; }
+  if (list.length < 2) { box.replaceChildren(el('p', { text })); return; }
   const shown = document.querySelector('#hunt-sources details');
   const open = Boolean(shown && shown.open);
   const focused = box.contains(document.activeElement);
@@ -4219,6 +4233,7 @@ function paintSources(hunt, box = document.getElementById('hunt-sources')) {
 function emptyMeans(hunt) {
   const list = searchSources(hunt);
   const unsure = "so this doesn't show that nothing happened.";
+  if (!list.length && hunt.sources && hunt.sources.sources.length) return 'These filters leave out every source.';
   if (!list.length) return `ARES can't tell when its sources were last read, ${unsure}`;
   if (list.length === 1) {
     const [{ source, state: read, source_read_at: at }] = list;
@@ -4282,16 +4297,31 @@ function paintNewer(hunt, box = document.getElementById('hunt-newer')) {
 
 async function checkNewer() {
   const { hunt } = state;
-  if (!hunt || hunt.problem || hunt.checking || scopeKey(parseHash()) !== scopeKey(hunt)) return;
-  hunt.checking = true;
-  const result = await searchPage(hunt, { pin: hunt.pin }, { quiet: true }).catch(() => null);
-  hunt.checking = false;
-  if (hunt !== state.hunt || !result || !result.ok) return;
-  Object.assign(hunt, { newer: result.data.totals.newer, newerCases: result.data.totals.newer_cases, sources: result.data.source_freshness || null });
+  if (!hunt || hunt.problem || scopeKey(parseHash()) !== scopeKey(hunt)) return;
+  if (hunt.checking) {
+    // No answer since the last check. Say so, and ask again.
+    if (performance.now() - hunt.checking.at < ARRIVALS_EVERY_MS / 2) return;
+    hunt.checking.control.abort();
+    hunt.sources = null;
+    paintReads(hunt);
+  }
+  const run = { control: new AbortController(), at: performance.now() };
+  hunt.checking = run;
+  const result = await searchPage(hunt, { pin: hunt.pin }, { quiet: true, signal: run.control.signal }).catch(() => null);
+  if (hunt.checking !== run) return;
+  hunt.checking = null;
+  if (hunt !== state.hunt) return;
+  if (result && result.ok) Object.assign(hunt, { newer: result.data.totals.newer, newerCases: result.data.totals.newer_cases, sources: result.data.source_freshness || null });
+  else hunt.sources = null;
   paintNewer(hunt);
+  paintReads(hunt);
+}
+
+function paintReads(hunt) {
+  if (!document.getElementById('hunt-list')) return;
   paintSources(hunt);
   // What an empty result can mean changes when a source is read.
-  if (!hunt.found.length && !(hunt.view === 'cases' && hunt.foundCases.length)) document.getElementById('hunt-list').replaceChildren(emptyNote(hunt));
+  if (!(hunt.view === 'cases' ? hunt.foundCases : hunt.found).length) document.getElementById('hunt-list').replaceChildren(emptyNote(hunt));
 }
 
 function searchFoot(hunt) {

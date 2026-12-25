@@ -113,6 +113,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   max-width: 980px;
   margin-bottom: 18px;
   padding: 10px 12px;
+  /* Clears the bar that stays at the top. */
+  scroll-margin-top: 64px;
   border-radius: 8px;
   border: 1px solid var(--rule);
   background: var(--surface);
@@ -490,6 +492,7 @@ h1:focus, h2:focus { outline: none; }
 .h-newer:empty, .h-foot[hidden] { padding: 0; border: 0; }
 .h-sources { flex: none; max-height: 132px; overflow-y: auto; padding: 8px 20px; border-top: 1px solid var(--rule); color: var(--second); font-size: 13px; line-height: 18px; }
 .h-sources[hidden] { display: none; }
+.h-sources, .h-list .empty, .notice { overflow-wrap: anywhere; }
 .h-sources p { margin: 0; }
 .h-sources summary { cursor: pointer; }
 .h-sources ul { margin: 6px 0 0; padding: 0; list-style: none; }

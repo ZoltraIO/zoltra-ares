@@ -216,6 +216,31 @@ async function insertCase(
   [lab, requestId, caseId, changedAt]);
 }
 
+async function dbInstant(pool: Pool, offset = '0 seconds'): Promise<string> {
+  const { rows: [row] } = await pool.query<{ at: string }>(`
+    SELECT to_char((clock_timestamp() + $1::interval) AT TIME ZONE 'UTC',
+                   'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at`, [offset]);
+  return row!.at;
+}
+
+async function insertCasedObservation(
+  pool: Pool, lab: string, observationRef: string, caseId: string, spec: FilterRowSpec,
+  receivedAt: string, requestId: string,
+) {
+  await insertObservation(pool, lab, observationRef, spec, receivedAt);
+  await insertCase(pool, lab, caseId, spec, observationRef, requestId, '2026-12-25T00:00:00.000Z');
+}
+
+function searchSpec(
+  source: string, nativeId: string, invoiceId: string, occurredAt: string, receivedAt: string,
+): FilterRowSpec {
+  return {
+    n: 1, org: 'org-roll', source, nativeId, invoiceId,
+    actor: 'roll-actor', actorKind: 'human', operation: 'search.event', result: 'recorded',
+    occurredAt, receivedAt, facts: { invoice_number: invoiceId, currency: 'USD' },
+  };
+}
+
 function decodeCursor(cursor: string): { payload: Record<string, unknown>; mac: string } {
   const parts = cursor.split('.');
   assert.equal(parts.length, 3, 'cursor has three parts');
@@ -895,6 +920,325 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         const lateOnly = await expectSearch(hosted, cookie, { source: 'page', only: ['result:late'] });
         assert.deepEqual(refs(lateOnly), [lateRef]);
         assert.equal(lateOnly.totals.cases.count, 1);
+      });
+
+      await t.test('rolling "last" counts current-window matches for records and cases while pinned pages stay fixed', async () => {
+        const seedBaseMs = Date.parse(await dbInstant(pool));
+        const seededReceivedAt = new Date(seedBaseMs - 60_000).toISOString();
+        const rollingObsRefs = Array.from({ length: 51 }, (_, index) => refFor('a1000000', index + 1));
+        const rollingCaseIds = Array.from({ length: 51 }, (_, index) => refFor('b1000000', index + 1));
+        for (let n = 1; n <= 51; n += 1) {
+          const spec = searchSpec(
+            'rolling', `rolling-${n}`, `ROLL-${n}`,
+            new Date(seedBaseMs - n * 6 * 60_000).toISOString(), seededReceivedAt);
+          await insertCasedObservation(
+            pool, HOSTED_LAB, refFor('a1000000', n), refFor('b1000000', n), spec,
+            seededReceivedAt, `rolling-pin-${n}`);
+        }
+
+        const first = await expectSearch(hosted, cookie, { source: 'rolling', by: 'occurred', last: '1440' });
+        assert.equal(first.observations.length, 50);
+        assert.deepEqual(refs(first), rollingObsRefs.slice(0, 50));
+        assert.ok(first.next_cursor);
+        assert.deepEqual(first.totals.observations, { count: 51, exact: true });
+        assert.deepEqual(first.totals.cases, { count: 51, exact: true });
+        assert.deepEqual(first.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(first.totals.newer_cases, { count: 0, exact: true });
+        assert.equal(first.cases.length, 50);
+        assert.deepEqual(first.cases.map((item) => item.case_id), rollingCaseIds.slice(0, 50));
+        assert.ok(first.buckets);
+        assert.equal(first.window.to, first.pinned_at);
+        assert.ok(first.window.from);
+        const firstBuckets = JSON.parse(JSON.stringify(first.buckets)) as typeof first.buckets;
+        const firstCursor = first.next_cursor;
+
+        const insertedAt = await dbInstant(pool);
+        const insertedMs = Date.parse(insertedAt);
+        const newRows = [
+          {
+            ref: refFor('a1100000', 1), caseId: refFor('b1100000', 1),
+            spec: searchSpec('rolling', 'rolling-post-pin', 'ROLL-POST-PIN', insertedAt, insertedAt),
+          },
+          {
+            ref: refFor('a1100000', 2), caseId: refFor('b1100000', 2),
+            spec: searchSpec('rolling', 'rolling-late', 'ROLL-LATE',
+              new Date(insertedMs - 2 * 60 * 60_000).toISOString(), insertedAt),
+          },
+          {
+            ref: refFor('a1100000', 3), caseId: refFor('b1100000', 3),
+            spec: searchSpec('rolling', 'rolling-older-than-window', 'ROLL-OLDER',
+              new Date(insertedMs - 25 * 60 * 60_000).toISOString(), insertedAt),
+          },
+          {
+            ref: refFor('a1100000', 4), caseId: refFor('b1100000', 4),
+            spec: searchSpec('rolling-other', 'rolling-other-source', 'ROLL-OTHER',
+              new Date(insertedMs - 30 * 60_000).toISOString(), insertedAt),
+          },
+          {
+            ref: refFor('a1100000', 5), caseId: refFor('b1100000', 5),
+            spec: searchSpec('rolling', 'rolling-future-occurred', 'ROLL-FUTURE',
+              new Date(insertedMs + 60 * 60_000).toISOString(), insertedAt),
+          },
+        ];
+        for (const [index, row] of newRows.entries()) {
+          await insertCasedObservation(
+            pool, HOSTED_LAB, row.ref, row.caseId, row.spec, insertedAt, `rolling-new-${index}`);
+        }
+
+        const pinnedAgain = await expectSearch(hosted, cookie, {
+          source: 'rolling', by: 'occurred', last: '1440', pin: first.pinned_at,
+        });
+        assert.deepEqual(refs(pinnedAgain), refs(first));
+        assert.deepEqual(pinnedAgain.cases.map((item) => item.case_id), first.cases.map((item) => item.case_id));
+        assert.equal(pinnedAgain.pinned_at, first.pinned_at);
+        assert.deepEqual(pinnedAgain.window, first.window);
+        assert.equal(pinnedAgain.next_cursor, firstCursor);
+        assert.deepEqual(pinnedAgain.totals.observations, { count: 51, exact: true });
+        assert.deepEqual(pinnedAgain.totals.cases, { count: 51, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer, { count: 2, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer_cases, { count: 2, exact: true });
+        assert.deepEqual(pinnedAgain.buckets, firstBuckets);
+        assert.equal(pinnedAgain.observations.some((item) => newRows.some((row) => row.ref === item.ref)), false);
+
+        const cursorPage = await expectSearch(hosted, cookie, {
+          source: 'rolling', by: 'occurred', last: '1440', cursor: firstCursor,
+        });
+        assert.deepEqual(refs(cursorPage), rollingObsRefs.slice(50));
+        assert.equal(cursorPage.next_cursor, null);
+        assert.equal(cursorPage.pinned_at, first.pinned_at);
+        assert.deepEqual(cursorPage.window, first.window);
+        assert.deepEqual(cursorPage.totals.observations, { count: 51, exact: true });
+        assert.deepEqual(cursorPage.totals.cases, { count: 51, exact: true });
+        assert.deepEqual(cursorPage.totals.newer, { count: 2, exact: true });
+        assert.deepEqual(cursorPage.totals.newer_cases, { count: 2, exact: true });
+        assert.deepEqual(cursorPage.buckets, firstBuckets);
+        assert.deepEqual(cursorPage.cases.map((item) => item.case_id), first.cases.map((item) => item.case_id));
+
+        const fresh = await expectSearch(hosted, cookie, { source: 'rolling', by: 'occurred', last: '1440' });
+        assert.notEqual(fresh.pinned_at, first.pinned_at);
+        assert.equal(fresh.window.to, fresh.pinned_at);
+        assert.equal(fresh.observations[0]?.ref, newRows[0]!.ref, 'fresh search lists the post-pin occurrence first');
+        assert.equal(refs(fresh).includes(newRows[1]!.ref), true, 'fresh search includes the late arrival');
+        assert.equal(
+          refs(fresh).some((ref) => [newRows[2]!.ref, newRows[3]!.ref, newRows[4]!.ref].includes(ref)), false,
+          'fresh search excludes outside-window, other-source and future-dated rows');
+        assert.deepEqual(fresh.totals.observations, { count: 53, exact: true });
+        assert.deepEqual(fresh.totals.cases, { count: 53, exact: true });
+        assert.deepEqual(fresh.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(fresh.totals.newer_cases, { count: 0, exact: true });
+        const freshCaseIds = fresh.cases.map((item) => item.case_id);
+        assert.equal(freshCaseIds.includes(newRows[0]!.caseId), true);
+        assert.equal(freshCaseIds.includes(newRows[1]!.caseId), true);
+        assert.equal(
+          freshCaseIds.some((id) => [newRows[2]!.caseId, newRows[3]!.caseId, newRows[4]!.caseId].includes(id)), false);
+      });
+
+      await t.test('a rolling "last" window moves with each request for occurred searches', async () => {
+        const pinAt = await dbInstant(pool, '-2 hours');
+        const pinMs = Date.parse(pinAt);
+        const pinnedSpec = searchSpec('rollpin', 'rollpin-pinned', 'ROLLPIN-1',
+          new Date(pinMs - 2 * 60 * 60_000).toISOString(),
+          new Date(pinMs - 2.5 * 60 * 60_000).toISOString());
+        await insertCasedObservation(pool, HOSTED_LAB, refFor('a2100000', 1), refFor('b2100000', 1),
+          pinnedSpec, pinnedSpec.receivedAt, 'rollpin-pinned');
+        const first = await expectSearch(hosted, cookie, {
+          source: 'rollpin', by: 'occurred', last: '180', pin: pinAt,
+        });
+        assert.equal(first.pinned_at, pinAt);
+        assert.deepEqual(refs(first), [refFor('a2100000', 1)]);
+        assert.deepEqual(first.cases.map((item) => item.case_id), [refFor('b2100000', 1)]);
+        assert.deepEqual(first.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(first.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(first.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(first.totals.newer_cases, { count: 0, exact: true });
+        assert.equal(first.window.to, pinAt);
+        assert.ok(first.buckets);
+        const firstBuckets = JSON.parse(JSON.stringify(first.buckets)) as typeof first.buckets;
+
+        const rows = [
+          {
+            suffix: 2,
+            spec: searchSpec('rollpin', 'rollpin-late', 'ROLLPIN-LATE',
+              new Date(pinMs - 30 * 60_000).toISOString(), new Date(pinMs + 60 * 60_000).toISOString()),
+          },
+          {
+            suffix: 3,
+            spec: searchSpec('rollpin', 'rollpin-post-1', 'ROLLPIN-POST1',
+              new Date(pinMs + 90 * 60_000).toISOString(), new Date(pinMs + 90 * 60_000).toISOString()),
+          },
+          {
+            suffix: 4,
+            spec: searchSpec('rollpin', 'rollpin-post-2', 'ROLLPIN-POST2',
+              new Date(pinMs + 110 * 60_000).toISOString(), new Date(pinMs + 115 * 60_000).toISOString()),
+          },
+          {
+            suffix: 5,
+            spec: searchSpec('rollpin', 'rollpin-old-window', 'ROLLPIN-OLD',
+              new Date(pinMs - 150 * 60_000).toISOString(), new Date(pinMs + 30 * 60_000).toISOString()),
+          },
+          {
+            suffix: 6,
+            spec: searchSpec('rollpin-other', 'rollpin-other-source', 'ROLLPIN-OTHER',
+              new Date(pinMs + 100 * 60_000).toISOString(), new Date(pinMs + 100 * 60_000).toISOString()),
+          },
+          {
+            suffix: 7,
+            spec: searchSpec('rollpin', 'rollpin-future', 'ROLLPIN-FUTURE',
+              new Date(pinMs + 180 * 60_000).toISOString(), new Date(pinMs + 105 * 60_000).toISOString()),
+          },
+        ];
+        for (const row of rows) {
+          await insertCasedObservation(
+            pool, HOSTED_LAB, refFor('a2200000', row.suffix), refFor('b2200000', row.suffix),
+            row.spec, row.spec.receivedAt, `rollpin-${row.suffix}`);
+        }
+
+        const pinnedAgain = await expectSearch(hosted, cookie, {
+          source: 'rollpin', by: 'occurred', last: '180', pin: pinAt,
+        });
+        assert.deepEqual(refs(pinnedAgain), refs(first));
+        assert.deepEqual(pinnedAgain.cases.map((item) => item.case_id), [refFor('b2100000', 1)]);
+        assert.equal(pinnedAgain.pinned_at, pinAt);
+        assert.deepEqual(pinnedAgain.window, first.window);
+        assert.deepEqual(pinnedAgain.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer, { count: 3, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer_cases, { count: 3, exact: true });
+        assert.deepEqual(pinnedAgain.buckets, firstBuckets);
+
+        const fresh = await expectSearch(hosted, cookie, { source: 'rollpin', by: 'occurred', last: '180' });
+        assert.deepEqual(refs(fresh), [refFor('a2200000', 4), refFor('a2200000', 3), refFor('a2200000', 2)]);
+        assert.deepEqual(fresh.cases.map((item) => item.case_id),
+          [refFor('b2200000', 4), refFor('b2200000', 3), refFor('b2200000', 2)]);
+        assert.deepEqual(fresh.totals.observations, { count: 3, exact: true });
+        assert.deepEqual(fresh.totals.cases, { count: 3, exact: true });
+        assert.deepEqual(fresh.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(fresh.totals.newer_cases, { count: 0, exact: true });
+      });
+
+      await t.test('rolling "last" on received time counts only arrivals inside the current window', async () => {
+        const pinAt = await dbInstant(pool, '-2 hours');
+        const pinMs = Date.parse(pinAt);
+        const pinnedSpec = searchSpec('rollrecv', 'rollrecv-pinned', 'ROLLRECV-1',
+          new Date(pinMs - 45 * 60_000).toISOString(), new Date(pinMs - 30 * 60_000).toISOString());
+        await insertCasedObservation(pool, HOSTED_LAB, refFor('a3100000', 1), refFor('b3100000', 1),
+          pinnedSpec, pinnedSpec.receivedAt, 'rollrecv-pinned');
+        const first = await expectSearch(hosted, cookie, {
+          source: 'rollrecv', by: 'received', last: '60', pin: pinAt,
+        });
+        assert.equal(first.pinned_at, pinAt);
+        assert.deepEqual(refs(first), [refFor('a3100000', 1)]);
+        assert.deepEqual(first.cases.map((item) => item.case_id), [refFor('b3100000', 1)]);
+        assert.deepEqual(first.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(first.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(first.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(first.totals.newer_cases, { count: 0, exact: true });
+        assert.equal(first.window.to, null);
+        assert.ok(first.buckets);
+        const firstBuckets = JSON.parse(JSON.stringify(first.buckets)) as typeof first.buckets;
+
+        const recentSpec = searchSpec('rollrecv', 'rollrecv-recent', 'ROLLRECV-RECENT',
+          new Date(pinMs + 90 * 60_000).toISOString(), new Date(pinMs + 90 * 60_000).toISOString());
+        const oldSpec = searchSpec('rollrecv', 'rollrecv-old', 'ROLLRECV-OLD',
+          new Date(pinMs + 30 * 60_000).toISOString(), new Date(pinMs + 30 * 60_000).toISOString());
+        const otherSpec = searchSpec('rollrecv-other', 'rollrecv-other', 'ROLLRECV-OTHER',
+          new Date(pinMs + 100 * 60_000).toISOString(), new Date(pinMs + 100 * 60_000).toISOString());
+        await insertCasedObservation(pool, HOSTED_LAB, refFor('a3200000', 2), refFor('b3200000', 2),
+          recentSpec, recentSpec.receivedAt, 'rollrecv-recent');
+        await insertCasedObservation(pool, HOSTED_LAB, refFor('a3200000', 3), refFor('b3200000', 3),
+          oldSpec, oldSpec.receivedAt, 'rollrecv-old');
+        await insertCasedObservation(pool, HOSTED_LAB, refFor('a3200000', 4), refFor('b3200000', 4),
+          otherSpec, otherSpec.receivedAt, 'rollrecv-other');
+
+        const pinnedAgain = await expectSearch(hosted, cookie, {
+          source: 'rollrecv', by: 'received', last: '60', pin: pinAt,
+        });
+        assert.deepEqual(refs(pinnedAgain), refs(first));
+        assert.equal(pinnedAgain.pinned_at, pinAt);
+        assert.deepEqual(pinnedAgain.window, first.window);
+        assert.deepEqual(pinnedAgain.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer_cases, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.buckets, firstBuckets);
+
+        const fresh = await expectSearch(hosted, cookie, { source: 'rollrecv', by: 'received', last: '60' });
+        assert.deepEqual(refs(fresh), [refFor('a3200000', 2)]);
+        assert.deepEqual(fresh.cases.map((item) => item.case_id), [refFor('b3200000', 2)]);
+        assert.deepEqual(fresh.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(fresh.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(fresh.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(fresh.totals.newer_cases, { count: 0, exact: true });
+      });
+
+      await t.test('a fixed from/to range keeps its exact window for newer counts and pinned pages', async () => {
+        const baseMs = Date.parse(await dbInstant(pool));
+        const from = new Date(baseMs - 4 * 60 * 60_000).toISOString();
+        const to = new Date(baseMs - 60 * 60_000).toISOString();
+        const firstSpec = searchSpec('rollfixed', 'rollfixed-1', 'ROLLFIXED-1',
+          new Date(baseMs - 3 * 60 * 60_000).toISOString(), new Date(baseMs - 3.5 * 60 * 60_000).toISOString());
+        await insertCasedObservation(pool, HOSTED_LAB, refFor('a4100000', 1), refFor('b4100000', 1),
+          firstSpec, firstSpec.receivedAt, 'rollfixed-1');
+        const first = await expectSearch(hosted, cookie, { source: 'rollfixed', by: 'occurred', from, to });
+        assert.deepEqual(refs(first), [refFor('a4100000', 1)]);
+        assert.deepEqual(first.cases.map((item) => item.case_id), [refFor('b4100000', 1)]);
+        assert.deepEqual(first.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(first.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(first.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(first.totals.newer_cases, { count: 0, exact: true });
+        assert.deepEqual(first.window, { from, to });
+        assert.ok(first.buckets);
+        const firstBuckets = JSON.parse(JSON.stringify(first.buckets)) as typeof first.buckets;
+
+        const receivedAt = await dbInstant(pool);
+        const rows = [
+          {
+            suffix: 2,
+            spec: searchSpec('rollfixed', 'rollfixed-in-range', 'ROLLFIXED-IN',
+              new Date(baseMs - 2 * 60 * 60_000).toISOString(), receivedAt),
+          },
+          {
+            suffix: 3,
+            spec: searchSpec('rollfixed', 'rollfixed-after-to', 'ROLLFIXED-AFTER',
+              new Date(baseMs - 30 * 60_000).toISOString(), receivedAt),
+          },
+          {
+            suffix: 4,
+            spec: searchSpec('rollfixed', 'rollfixed-before-from', 'ROLLFIXED-BEFORE',
+              new Date(baseMs - 5 * 60 * 60_000).toISOString(), receivedAt),
+          },
+          {
+            suffix: 5,
+            spec: searchSpec('rollfixed-other', 'rollfixed-other-source', 'ROLLFIXED-OTHER',
+              new Date(baseMs - 2.5 * 60 * 60_000).toISOString(), receivedAt),
+          },
+        ];
+        for (const row of rows) {
+          await insertCasedObservation(
+            pool, HOSTED_LAB, refFor('a4200000', row.suffix), refFor('b4200000', row.suffix),
+            row.spec, row.spec.receivedAt, `rollfixed-${row.suffix}`);
+        }
+
+        const pinnedAgain = await expectSearch(hosted, cookie, {
+          source: 'rollfixed', by: 'occurred', from, to, pin: first.pinned_at,
+        });
+        assert.deepEqual(refs(pinnedAgain), refs(first));
+        assert.deepEqual(pinnedAgain.cases.map((item) => item.case_id), [refFor('b4100000', 1)]);
+        assert.equal(pinnedAgain.pinned_at, first.pinned_at);
+        assert.deepEqual(pinnedAgain.window, { from, to });
+        assert.deepEqual(pinnedAgain.totals.observations, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.cases, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.totals.newer_cases, { count: 1, exact: true });
+        assert.deepEqual(pinnedAgain.buckets, firstBuckets);
+
+        const fresh = await expectSearch(hosted, cookie, { source: 'rollfixed', by: 'occurred', from, to });
+        assert.deepEqual(refs(fresh), [refFor('a4200000', 2), refFor('a4100000', 1)]);
+        assert.deepEqual(fresh.cases.map((item) => item.case_id), [refFor('b4200000', 2), refFor('b4100000', 1)]);
+        assert.deepEqual(fresh.totals.observations, { count: 2, exact: true });
+        assert.deepEqual(fresh.totals.cases, { count: 2, exact: true });
+        assert.deepEqual(fresh.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(fresh.totals.newer_cases, { count: 0, exact: true });
       });
 
       await t.test('totals cap honestly, buckets cover the whole scope and cases match the same filters', async () => {

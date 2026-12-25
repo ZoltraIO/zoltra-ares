@@ -3886,6 +3886,33 @@ function findingEvents({ item, findings, obligation }, person) {
   });
 }
 
+// Handoffs whose saved next check names this exact case, newest first. The writer,
+// the receiver, the check's owner and an acknowledgement are separate facts. None
+// is worked out from another, and none shows that the check was done.
+function handoffEvents({ handoffs }, person) {
+  return (handoffs || []).map((entry, index) => {
+    const id = `event-handoff-${entry.handoff_id}`;
+    const check = entry.next_check;
+    const from = entry.created_by_label || person(entry.created_by);
+    const to = entry.receiver_label || person(entry.receiver_principal_id);
+    const owner = entry.next_check_owner_label || person(check.owner_principal_id);
+    const ack = entry.acknowledgement;
+    const newer = index ? handoffs[0] : null;
+    return { id, at: entry.created_at, voice: 'person', tone: entry.acknowledged || newer ? '' : 'warn',
+      title: `${from} handed off to ${to}, with a next check for this case`, body: [
+        newer ? el('p', { class: 'fact-note' }, 'A newer handoff also names a next check for this case. ', jumpTo(`event-handoff-${newer.handoff_id}`, 'Go to the newest', entry.handoff_id)) : null,
+        statement([
+          ['Next check', check.summary],
+          ['Who owns it', `${owner}.${check.owner_principal_id === entry.receiver_principal_id ? '' : ` ${to} received the handoff but doesn't own this check.`}`],
+          ['Due', `${formatTime(check.due_at)}.${Date.parse(check.due_at) < serverNow() ? ' That time has passed.' : ''}`],
+          ['Acknowledged', entry.acknowledged
+            ? (ack ? `By ${person(ack.acknowledged_by)}, ${formatTime(ack.acknowledged_at)}.` : "Yes. Who did it and when isn't recorded.")
+            : 'Not yet.']]),
+        el('p', { class: 'row-sub', text: "ARES doesn't record whether this check was done." }),
+        el('p', {}, el('a', { id: `handoffs-from-${entry.handoff_id}`, class: 'state-link', href: '#/handoffs', text: 'Open Handoffs' }))] };
+  });
+}
+
 // One review can cover several records. Only what it said about this case belongs here.
 function outputsAbout(item, turn) {
   const { scope } = item;
@@ -3988,9 +4015,9 @@ function differencesBlock(records, contrary) {
 }
 
 function missingBlock(input, records, failed) {
-  const { item, obligation, turns, findings, inquiries, links, all } = input;
+  const { item, obligation, turns, findings, inquiries, links, handoffs, all } = input;
   const missing = [];
-  const lost = [[turns, "Zoltra's reviews"], [findings, "Analysts' findings"], [inquiries, 'Questions and answers'], [links, 'Related cases']].filter(([part]) => !part).map(([, name]) => name);
+  const lost = [[turns, "Zoltra's reviews"], [findings, "Analysts' findings"], [inquiries, 'Questions and answers'], [links, 'Related cases'], [handoffs, 'Handoffs']].filter(([part]) => !part).map(([, name]) => name);
   if (!obligation) lost.unshift('Holds, checks and customer replies');
   for (const name of lost) missing.push(`${name} couldn't be loaded. There may be some.`);
   if (failed) missing.push(`${failed === 1 ? "1 record couldn't" : `${failed} records couldn't`} be loaded, so ${failed === 1 ? "it isn't" : "they aren't"} compared with the others.`);
@@ -4016,6 +4043,8 @@ function missingBlock(input, records, failed) {
     if (payment.state === 'unlinked') missing.push('No payment is linked to this case.');
     else if (payment.state !== 'linked') missing.push("Payment records couldn't be read.");
   }
+  if (handoffs && !handoffs.length) missing.push('No handoff names a next check for this case.');
+  if (handoffs && handoffs.length >= 100) missing.push('Only the newest 100 handoffs for this case are shown. There may be older ones.');
   if (findings && !findings.length) missing.push('No analyst finding is recorded.');
   if (findings && findings.length >= 100) missing.push('Only the first 100 findings are shown. There may be newer ones.');
   if (turns && !turns.some((turn) => outputsAbout(item, turn).length)) missing.push('No Zoltra statement about this item is shown.');
@@ -4096,7 +4125,7 @@ function timelineSection(input, control) {
         event.body));
   };
   const events = [...refs.map(recordEvent), ...changeEvents(input), ...actionEvents(input, person),
-    ...findingEvents(input, person), ...zoltraEvents(input), ...inquiryEvents(input, person)];
+    ...findingEvents(input, person), ...handoffEvents(input, person), ...zoltraEvents(input), ...inquiryEvents(input, person)];
   for (const event of events) event.node = draw(event);
   // Three or more good checks with nothing between them share one entry.
   const folds = new Map();
@@ -4338,6 +4367,7 @@ function renderCase(data, ctx) {
     timelineSection({
       item, changes, labels, obligation, all: ctx.allObligations, links,
       turns: ctx.turns, findings: ctx.findings, inquiries: ctx.inquiries, caseState,
+      handoffs: Array.isArray(data.handoff_next_checks) ? data.handoff_next_checks : null,
     }, observeControl),
     findingForm,
     section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),

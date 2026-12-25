@@ -39,10 +39,12 @@ The tests use PostgreSQL and the same in-process API as the manual command. The 
 | `GET /api/v1/me` | Lab membership and manual mode |
 | `GET /api/v1/observations/:id` | Read an immutable observation in the selected lab |
 | `GET /api/v1/evidence` | Read by organization, source and native invoice ID; use `next_after` as `after` |
-| `POST /api/v1/cases`, `GET /api/v1/cases/:id` | Link scoped evidence and read case history |
+| `POST /api/v1/cases`, `GET /api/v1/cases/:id` | Open the one case for a stored evidence record and read case history |
 | `POST /api/v1/cases/:id/changes` | Case owner records a revision-checked disposition; repeat the same request ID and body to read the original receipt |
 | `Store.ingest` | In-process connector boundary; scope comes from its bound identity, not the payload |
 | `ExampleDefender` | Read-only contract fixture for one observation; no server, action requests, case changes or live work |
+
+`POST /api/v1/cases` creates at most one case per stored evidence record. Two simultaneous open requests for the same `evidence_ref` serialize on the lab mutation lock: one returns the new `201 CaseSnapshot` and the other returns `409 { "error": "case_exists_for_evidence", "current": <CaseSnapshot> }` without creating a case or history row. The same refusal applies to a later open for a record whose case is already resolved. Repeating the same request ID and body by the same lab member returns the original `201 CaseSnapshot`; reusing that request ID with a different body returns `409 { "error": "request_conflict" }`. Existing cases and histories are not rewritten.
 
 The local defender turn, cross-case link, source-backed job chain and scoped staff question slice is documented in [local-p06.md](local-p06.md) and checked with `npm run test:p06`.
 

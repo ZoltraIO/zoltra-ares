@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { Value } from '@sinclair/typebox/value';
+import { CaseExistsConflict, CaseSnapshot } from '../../packages/contracts/v1.js';
 import {
   FixtureAuthKitProvider, WorkOsAuthKitProvider, type VerifiedZoltraUser,
 } from '../../apps/api/identity-route.js';
@@ -447,6 +449,125 @@ test('P11 hosted peers: rename, server-resolved labels, owner-only denial and vi
         assert.equal(handoffs.statusCode, 200);
         assert.equal(handoffs.json<{ handoffs: unknown[] }>().handoffs.length >= 1, true);
       });
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P11 hosted case uniqueness: simultaneous eligible opens for the same stored record produce one case', async () => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: true,
+    });
+    try {
+      const rina = await signIn(hosted, provider, {
+        subject: 'zoltra-unique-1', email: 'rina.unique@zoltra.test', email_verified: true,
+        givenName: 'Rina', familyName: 'Unique',
+      });
+      const dara = await signIn(hosted, provider, {
+        subject: 'zoltra-unique-2', email: 'dara.unique@zoltra.test', email_verified: true,
+        givenName: 'Dara', familyName: 'Unique',
+      });
+      assert.equal(rina.response.statusCode, 303);
+      assert.equal(dara.response.statusCode, 303);
+      const rinaMe = (await hosted.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie: rina.cookie } }))
+        .json<{ principal_id: string; role: string; can_write: boolean }>();
+      const daraMe = (await hosted.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie: dara.cookie } }))
+        .json<{ principal_id: string; role: string; can_write: boolean }>();
+      assert.equal(rinaMe.role, 'operator');
+      assert.equal(daraMe.role, 'operator');
+      assert.equal(rinaMe.can_write, true);
+      assert.equal(daraMe.can_write, true);
+      assert.notEqual(rinaMe.principal_id, daraMe.principal_id);
+
+      const shift = await hosted.inject({ method: 'GET', url: '/api/v1/shift', headers: { cookie: rina.cookie } });
+      assert.equal(shift.statusCode, 200, shift.body);
+      const unclaimed = shift.json<{ unclaimed: Array<{ ref: string; native_invoice_id: string }> }>().unclaimed;
+      const target = unclaimed.find((item) => item.native_invoice_id === 'PI-HOSTED-0002');
+      const other = unclaimed.find((item) => item.native_invoice_id === 'PI-HOSTED-0001');
+      assert.ok(target);
+      assert.ok(other);
+      const firstPayload = { v: '1.0', request_id: 'hosted-unique-rina', evidence_ref: target.ref };
+      const secondPayload = { v: '1.0', request_id: 'hosted-unique-dara', evidence_ref: target.ref };
+      const [first, second] = await Promise.all([
+        hosted.inject({ method: 'POST', url: '/api/v1/cases', headers: { cookie: rina.cookie }, payload: firstPayload }),
+        hosted.inject({ method: 'POST', url: '/api/v1/cases', headers: { cookie: dara.cookie }, payload: secondPayload }),
+      ]);
+      assert.deepEqual([first.statusCode, second.statusCode].sort(), [201, 409]);
+      const winner = first.statusCode === 201 ? first : second;
+      const loser = first.statusCode === 201 ? second : first;
+      const winnerCookie = first.statusCode === 201 ? rina.cookie : dara.cookie;
+      const loserCookie = first.statusCode === 201 ? dara.cookie : rina.cookie;
+      const winnerPayload = first.statusCode === 201 ? firstPayload : secondPayload;
+      const winnerMe = first.statusCode === 201 ? rinaMe : daraMe;
+      assert.ok(Value.Check(CaseSnapshot, winner.json()));
+      const created = winner.json<CaseSnapshot>();
+      assert.equal(created.owner, winnerMe.principal_id);
+      assert.deepEqual(created.evidence_refs, [target.ref]);
+      assert.equal(winner.headers['cache-control'], 'no-store');
+      assert.equal(loser.headers['cache-control'], 'no-store');
+      assert.ok(Value.Check(CaseExistsConflict, loser.json()));
+      assert.deepEqual(loser.json(), { error: 'case_exists_for_evidence', current: created });
+
+      const caseRows = await pool.query<{ case_id: string; owner: string }>(
+        `SELECT case_id::text AS case_id, owner FROM cases
+         WHERE lab_id=$1 AND evidence_ref=$2::uuid`, [HOSTED_LAB, target.ref]);
+      assert.deepEqual(caseRows.rows, [{ case_id: created.case_id, owner: winnerMe.principal_id }]);
+      const changeRows = await pool.query<{ principal_id: string; request_id: string }>(
+        `SELECT principal_id, request_id FROM case_changes
+         WHERE lab_id=$1 AND case_id=$2::uuid`, [HOSTED_LAB, created.case_id]);
+      assert.deepEqual(changeRows.rows, [{
+        principal_id: winnerMe.principal_id, request_id: winnerPayload.request_id,
+      }]);
+
+      const loserRead = await hosted.inject({
+        method: 'GET', url: `/api/v1/cases/${created.case_id}`, headers: { cookie: loserCookie },
+      });
+      assert.equal(loserRead.statusCode, 200, loserRead.body);
+      const history = loserRead.json<{ case: CaseSnapshot; changes: Array<{ revision: number; principal_id: string }> }>();
+      assert.deepEqual(history.case, created);
+      assert.equal(history.changes.length, 1);
+      assert.equal(history.changes[0]?.revision, 0);
+      assert.equal(history.changes[0]?.principal_id, winnerMe.principal_id);
+
+      const replay = await hosted.inject({
+        method: 'POST', url: '/api/v1/cases', headers: { cookie: winnerCookie }, payload: winnerPayload,
+      });
+      assert.equal(replay.statusCode, 201);
+      assert.deepEqual(replay.json(), created);
+      assert.equal((await pool.query(
+        'SELECT 1 FROM cases WHERE lab_id=$1 AND evidence_ref=$2::uuid', [HOSTED_LAB, target.ref])).rowCount, 1);
+      assert.equal((await pool.query(
+        'SELECT 1 FROM case_changes WHERE lab_id=$1 AND case_id=$2::uuid', [HOSTED_LAB, created.case_id])).rowCount, 1);
+
+      const entity = await hosted.inject({
+        method: 'GET', url: `/api/v1/entities/${encodeURIComponent('org-b:billing:PI-HOSTED-0002')}`,
+        headers: { cookie: loserCookie },
+      });
+      assert.equal(entity.statusCode, 200, entity.body);
+      assert.deepEqual(entity.json<{ cases: Array<{ case_id: string }> }>().cases.map((item) => item.case_id),
+        [created.case_id]);
+
+      const afterShift = await hosted.inject({ method: 'GET', url: '/api/v1/shift', headers: { cookie: loserCookie } });
+      assert.equal(afterShift.statusCode, 200);
+      const stillUnclaimed = afterShift.json<{
+        unclaimed: Array<{ native_invoice_id: string }>; cases: Array<{ case_id: string }>;
+      }>();
+      assert.equal(stillUnclaimed.unclaimed.some((item) => item.native_invoice_id === 'PI-HOSTED-0002'), false);
+      assert.equal(stillUnclaimed.unclaimed.some((item) => item.native_invoice_id === 'PI-HOSTED-0001'), true);
+      assert.equal(stillUnclaimed.cases.filter((item) => item.case_id === created.case_id).length, 1);
+
+      const otherOpen = await hosted.inject({
+        method: 'POST', url: '/api/v1/cases', headers: { cookie: loserCookie },
+        payload: { v: '1.0', request_id: 'hosted-unique-other', evidence_ref: other.ref },
+      });
+      assert.equal(otherOpen.statusCode, 201, otherOpen.body);
+      const otherCase = otherOpen.json<CaseSnapshot>();
+      assert.notEqual(otherCase.case_id, created.case_id);
+      assert.deepEqual(otherCase.evidence_refs, [other.ref]);
     } finally {
       await hosted.close();
     }

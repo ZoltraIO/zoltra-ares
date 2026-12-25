@@ -4,8 +4,8 @@ import { Value } from '@sinclair/typebox/value';
 import { manualApi } from '../../apps/api/manual.js';
 import { connector, disposableLab, invoice, operator, viewer } from '../../apps/api/synthetic.js';
 import { ExampleDefender, samplePacket } from '../../packages/contracts/fixture.js';
-import { CaseDecisionConflict, CaseRevisionConflict, TurnDocument,
-  type CaseSnapshot, type Observation } from '../../packages/contracts/v1.js';
+import { CaseDecisionConflict, CaseExistsConflict, CaseOpenConflict, CaseRevisionConflict, CaseSnapshot,
+  TurnDocument, type Observation } from '../../packages/contracts/v1.js';
 import { migrate, Store } from '../../packages/core/store.js';
 
 test('P01 disposable PostgreSQL vertical', async (t) => disposableLab(async (store, pool) => {
@@ -63,7 +63,10 @@ test('P01 disposable PostgreSQL vertical', async (t) => disposableLab(async (sto
       assert.equal(duplicate.statusCode, 201);
       const caseA = first.json<CaseSnapshot>();
       assert.deepEqual(duplicate.json(), caseA);
-      assert.equal((await api.inject(open(b.ref, 'case-a'))).statusCode, 409);
+      const requestConflict = await api.inject(open(b.ref, 'case-a'));
+      assert.equal(requestConflict.statusCode, 409);
+      assert.ok(Value.Check(CaseOpenConflict, requestConflict.json()));
+      assert.deepEqual(requestConflict.json(), { error: 'request_conflict' });
       const peer = await api.inject(open(b.ref, 'case-b'));
       assert.equal(peer.statusCode, 201);
       const caseB = peer.json<CaseSnapshot>();
@@ -184,6 +187,108 @@ test('P01 disposable PostgreSQL vertical', async (t) => disposableLab(async (sto
       assert.equal(second.json().next_after, null);
       assert.ok(page.observations.every((row: Observation) => row.ref !== second.json().observations[0].ref));
       assert.equal((await reader.inject({ url, query: { ...b.subject, after: page.next_after } })).statusCode, 404);
+    });
+
+    await t.test('one case per stored record under simultaneous opens; replay and existing histories preserved', async () => {
+      assert.equal((await outsider.inject(open(other.ref, 'other-lab-open'))).statusCode, 201);
+
+      const resolvedCase = await pool.query<{ case_id: string }>(
+        'SELECT case_id::text AS case_id FROM cases WHERE lab_id=$1 AND evidence_ref=$2::uuid',
+        ['copperline', a.ref]);
+      assert.equal(resolvedCase.rowCount, 1);
+      const existingCaseUrl = `/api/v1/cases/${resolvedCase.rows[0].case_id}`;
+      const before = (await reader.inject(existingCaseUrl)).json();
+      assert.equal(before.case.status, 'resolved');
+      const reopenResolved = await api.inject(open(a.ref, 'reopen-resolved-a'));
+      assert.equal(reopenResolved.statusCode, 409);
+      assert.ok(Value.Check(CaseExistsConflict, reopenResolved.json()));
+      assert.deepEqual(reopenResolved.json(), { error: 'case_exists_for_evidence', current: before.case });
+      assert.deepEqual((await reader.inject(existingCaseUrl)).json(), before);
+
+      const raceRecord = (n: number) => ({
+        ...invoice('org-a', 44000 + n),
+        native_id: `race-record-${n}`,
+        subject: { org_id: 'org-a', source: 'billing', native_invoice_id: 'RACE-0042' },
+      });
+      for (let n = 0; n < 4; n++) {
+        const observation = await store.ingest(connector, raceRecord(n));
+        const requestA = `race-analyst-${n}`;
+        const requestB = `race-admin-${n}`;
+        const [first, second] = await Promise.all([
+          api.inject(open(observation.ref, requestA)),
+          nonOwner.inject(open(observation.ref, requestB)),
+        ]);
+        assert.deepEqual([first.statusCode, second.statusCode].sort(), [201, 409]);
+        const winner = first.statusCode === 201 ? first : second;
+        const loser = first.statusCode === 201 ? second : first;
+        const winnerApp = first.statusCode === 201 ? api : nonOwner;
+        const otherApp = first.statusCode === 201 ? nonOwner : api;
+        const winnerRequest = first.statusCode === 201 ? requestA : requestB;
+        const winnerPrincipal = first.statusCode === 201 ? 'analyst' : 'admin';
+        const loserPrincipal = first.statusCode === 201 ? 'admin' : 'analyst';
+        const loserRequest = first.statusCode === 201 ? requestB : requestA;
+        assert.ok(Value.Check(CaseSnapshot, winner.json()));
+        const created = winner.json<CaseSnapshot>();
+        assert.equal(created.owner, winnerPrincipal);
+        assert.deepEqual(created.evidence_refs, [observation.ref]);
+        assert.ok(Value.Check(CaseExistsConflict, loser.json()));
+        assert.deepEqual(loser.json(), { error: 'case_exists_for_evidence', current: created });
+
+        const caseRows = await pool.query<{ case_id: string; owner: string }>(
+          'SELECT case_id::text AS case_id, owner FROM cases WHERE lab_id=$1 AND evidence_ref=$2::uuid',
+          ['copperline', observation.ref]);
+        assert.deepEqual(caseRows.rows, [{ case_id: created.case_id, owner: winnerPrincipal }]);
+        const changes = await pool.query<{ principal_id: string; request_id: string }>(
+          'SELECT principal_id, request_id FROM case_changes WHERE lab_id=$1 AND case_id=$2::uuid',
+          ['copperline', created.case_id]);
+        assert.deepEqual(changes.rows, [{ principal_id: winnerPrincipal, request_id: winnerRequest }]);
+        const loserReceipt = await pool.query(
+          'SELECT 1 FROM case_changes WHERE lab_id=$1 AND principal_id=$2 AND request_id=$3',
+          ['copperline', loserPrincipal, loserRequest]);
+        assert.equal(loserReceipt.rowCount, 0);
+
+        const replay = await winnerApp.inject(open(observation.ref, winnerRequest));
+        assert.equal(replay.statusCode, 201);
+        assert.deepEqual(replay.json(), created);
+        const afterReplay = await pool.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM cases WHERE lab_id=$1 AND evidence_ref=$2::uuid',
+          ['copperline', observation.ref]);
+        assert.equal(afterReplay.rows[0].n, 1);
+
+        const sequential = await otherApp.inject(open(observation.ref, `race-late-${n}`));
+        assert.equal(sequential.statusCode, 409);
+        assert.ok(Value.Check(CaseExistsConflict, sequential.json()));
+        assert.deepEqual(sequential.json(), { error: 'case_exists_for_evidence', current: created });
+
+        if (n === 0) {
+          const resolveUrl = `/api/v1/cases/${created.case_id}/changes`;
+          const resolved = await winnerApp.inject({
+            method: 'POST', url: resolveUrl,
+            payload: {
+              v: '1.0', kind: 'resolve', request_id: `race-resolve-${n}`, expected_revision: 0,
+              disposition: 'routine_dispute', reason: 'The billing desk recorded a routine dispute.',
+            },
+          });
+          assert.equal(resolved.statusCode, 200);
+          const closed = resolved.json<CaseSnapshot>();
+          assert.equal(closed.status, 'resolved');
+          assert.equal(closed.revision, 1);
+          assert.deepEqual(closed.evidence_refs, [observation.ref]);
+          const lateOpen = await otherApp.inject(open(observation.ref, `race-after-resolve-${n}`));
+          assert.equal(lateOpen.statusCode, 409);
+          assert.ok(Value.Check(CaseExistsConflict, lateOpen.json()));
+          assert.deepEqual(lateOpen.json(), { error: 'case_exists_for_evidence', current: closed });
+          const history = (await reader.inject(`/api/v1/cases/${created.case_id}`)).json();
+          assert.deepEqual(history.case, closed);
+          assert.deepEqual(history.changes.map((row: { revision: number }) => row.revision), [0, 1]);
+          assert.equal(history.changes[0].principal_id, winnerPrincipal);
+          assert.equal(history.changes[1].principal_id, winnerPrincipal);
+          const replayAfterResolve = await winnerApp.inject(open(observation.ref, winnerRequest));
+          assert.equal(replayAfterResolve.statusCode, 201);
+          assert.deepEqual(replayAfterResolve.json(), created);
+        }
+      }
+      assert.deepEqual((await reader.inject(existingCaseUrl)).json(), before);
     });
   } finally {
     await Promise.all([api.close(), reader.close(), outsider.close(), noMembership.close(), nonOwner.close()]);

@@ -1,10 +1,10 @@
 import Fastify, { type InjectOptions } from 'fastify';
 import { Type } from '@sinclair/typebox';
 import { Id, OpenCase, ResolveCase, EvidenceQuery, EvidencePage, Observation, CaseDecisionConflict,
-  ManualProfile, CaseRead, CaseSnapshot,
-  type CaseRevisionConflict, type OpenCase as Open, type ResolveCase as Resolve,
+  CaseOpenConflict, ManualProfile, CaseRead, CaseSnapshot,
+  type CaseExistsConflict, type CaseRevisionConflict, type OpenCase as Open, type ResolveCase as Resolve,
   type EvidenceQuery as Query } from '../../packages/contracts/v1.js';
-import { Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
+import { ExistingCase, Rejection, StaleDecision, Store, type Member } from '../../packages/core/store.js';
 import {
   CaseLinkClaim, CaseLinkClaimInput, CaseLinksRead, DefenderSourceBatchView, DefenderStatus,
   DefenderTurnView, InquiriesRead, InquiryRequestInput, InquirySynthesisInput, InquirySynthesisView,
@@ -62,6 +62,10 @@ export function manualApi(
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof StaleDecision) {
       const body: CaseRevisionConflict = { error: 'case_revision_conflict', current: error.current };
+      return reply.code(409).send(body);
+    }
+    if (error instanceof ExistingCase) {
+      const body: CaseExistsConflict = { error: 'case_exists_for_evidence', current: error.current };
       return reply.code(409).send(body);
     }
     if (error instanceof Rejection) return reply.code(error.status).send({ error: error.code });
@@ -199,7 +203,8 @@ export function manualApi(
       if (req.body.inquiry_id !== req.params.id) throw new Rejection(422, 'invalid_request');
       return inquiries.recordSynthesis(identity, req.body);
     });
-  app.post<{ Body: Open }>('/api/v1/cases', { schema: { body: OpenCase } },
+  app.post<{ Body: Open }>('/api/v1/cases',
+    { schema: { body: OpenCase, response: { 201: CaseSnapshot, 409: CaseOpenConflict } } },
     async (req, reply) => reply.code(201).send(await store.changeCase(identity, req.body)));
   app.post<{ Params: { id: string }; Body: Resolve }>('/api/v1/cases/:id/changes',
     { schema: { params, body: ResolveCase, response: { 200: CaseSnapshot, 409: CaseDecisionConflict } } },

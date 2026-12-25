@@ -1023,6 +1023,17 @@ async function resolveSearchPinned(
   return { pinnedAt: row!.pinned_at, windowFrom: row!.window_from };
 }
 
+async function resolveSearchRollingWindow(
+  pool: Pool, last: number, by: SearchBy,
+): Promise<{ fromAt: string; toAt: string | null }> {
+  const seconds = last * 60;
+  const { rows: [row] } = await pool.query<{ now_at: string; window_from: string }>(`
+    SELECT to_char(t AT TIME ZONE 'UTC', ${SEARCH_TIME_FORMAT}) AS now_at,
+           to_char((t - make_interval(secs => $1::double precision)) AT TIME ZONE 'UTC', ${SEARCH_TIME_FORMAT}) AS window_from
+    FROM (SELECT clock_timestamp() AS t) rolling`, [seconds]);
+  return { fromAt: row!.window_from, toAt: by === 'occurred' ? row!.now_at : null };
+}
+
 async function cappedCount(pool: Pool, fromSql: string, where: string[], params: SqlParams): Promise<SearchTotal> {
   const { rows: [row] } = await pool.query<{ n: string }>(`
     SELECT count(*)::text AS n FROM (
@@ -2496,6 +2507,9 @@ export async function createHostedApp(options: HostedAppOptions) {
       }
       if (scope.last !== null && fromAt === null) throw new SearchInputError(400, 'invalid_cursor');
       const toAt = scope.last !== null ? (scope.by === 'occurred' ? pinnedAt : null) : scope.to;
+      const newerWindow = scope.last === null
+        ? { fromAt, toAt }
+        : await resolveSearchRollingWindow(options.pool, scope.last, scope.by);
       const timeSql = searchTimeSql('o', scope.by);
       const caseFromSql = 'FROM cases c JOIN observations o ON o.lab_id=c.lab_id AND o.ref=c.evidence_ref';
 
@@ -2525,7 +2539,9 @@ export async function createHostedApp(options: HostedAppOptions) {
       const totalsObservations = await cappedCount(options.pool, 'FROM observations o', totalWhere, totalParams);
 
       const newerParams = new SqlParams();
-      const newerWhere = searchWhere('o', actor.labId, scope, newerParams, { newerThan: pinnedAt, fromAt, toAt });
+      const newerWhere = searchWhere('o', actor.labId, scope, newerParams, {
+        newerThan: pinnedAt, fromAt: newerWindow.fromAt, toAt: newerWindow.toAt,
+      });
       const newerObservations = await cappedCount(options.pool, 'FROM observations o', newerWhere, newerParams);
 
       const caseListParams = new SqlParams();
@@ -2550,7 +2566,7 @@ export async function createHostedApp(options: HostedAppOptions) {
 
       const caseNewerParams = new SqlParams();
       const caseNewerWhere = searchWhere('o', actor.labId, scope, caseNewerParams, {
-        newerThan: pinnedAt, fromAt, toAt, caseAlias: 'c',
+        newerThan: pinnedAt, fromAt: newerWindow.fromAt, toAt: newerWindow.toAt, caseAlias: 'c',
       });
       const newerCases = await cappedCount(options.pool, caseFromSql, caseNewerWhere, caseNewerParams);
 

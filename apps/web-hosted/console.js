@@ -4284,8 +4284,8 @@ async function searchAgain() {
 function paintNewer(hunt, box = document.getElementById('hunt-newer')) {
   if (!box) return;
   const { count, exact } = hunt.view === 'cases' ? hunt.newerCases : hunt.newer;
-  // This range ends when the search ran, so later events are not counted.
-  const ends = hunt.by === 'occurred' && hunt.last;
+  // With nothing new yet, a range that ended when the search ran says so.
+  const ends = !count && hunt.by === 'occurred' && hunt.last;
   const text = hunt.problem ? '' : ends ? `This search stops at ${searchedAt(hunt)}.`
     : count ? `${exact ? count : `At least ${count}`} new ${hunt.view === 'cases' ? 'matching case' : 'matching record'}${count === 1 ? '' : 's'} since ${searchedAt(hunt)}.` : '';
   if (box.dataset.text === text) return;

@@ -198,6 +198,16 @@ function minorDigits(currency) {
   try { return new Intl.NumberFormat(undefined, { style: 'currency', currency }).resolvedOptions().maximumFractionDigits; } catch { return 2; }
 }
 
+// The connector stores ERP invoice totals in hundredths for every currency.
+// Other records count in the currency's own smallest unit.
+function isErpTotal(record) {
+  return record.operation === 'erp.purchase_invoice.revision_recorded' && Boolean(record.subject) && record.subject.source === 'erp';
+}
+
+function storedDigits(record, currency) {
+  return isErpTotal(record) ? 2 : minorDigits(currency);
+}
+
 function formatAmount(record) {
   const facts = record && typeof record === 'object' ? record.facts : null;
   if (!facts || typeof facts !== 'object') return '';
@@ -206,7 +216,9 @@ function formatAmount(record) {
   if (minor === null || !Number.isSafeInteger(minor) || minor < 0) return '';
   const currency = typeof facts.currency === 'string' ? facts.currency : 'USD';
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(minor / 10 ** minorDigits(currency));
+    const stored = storedDigits(record, currency);
+    // Show every stored digit, so two different totals never read the same.
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: Math.max(stored, minorDigits(currency)) }).format(minor / 10 ** stored);
   } catch {
     return `${(minor / 100).toFixed(2)} ${currency}`;
   }
@@ -760,14 +772,17 @@ function amountNote(text, record) {
   const amount = formatAmount(record);
   if (!amount || typeof text !== 'string') return null;
   const { currency = 'USD', amount_minor: raw } = record.facts;
+  const digits = minorDigits(currency);
+  const stored = storedDigits(record, currency);
   const number = '\\d[\\d,]*(?:\\.\\d+)?';
   const found = text.matchAll(new RegExp(`([$€£¥])\\s?(${number})|\\b(${TEXT_CURRENCIES})\\s?(${number})|(${number})\\s?(minor units|cents|dollars|${TEXT_CURRENCIES})\\b`, 'g'));
   const agrees = (match) => {
     const value = Number((match[2] || match[4] || match[5]).replace(/,/g, ''));
     const unit = match[6];
-    if (unit === 'minor units' || unit === 'cents') return value === Number(raw);
+    if (unit === 'cents') return value === Number(raw);
+    if (unit === 'minor units') return value * 10 ** stored === Number(raw) * 10 ** digits;
     const named = match[1] ? SYMBOL_CURRENCIES[match[1]] : unit === 'dollars' ? SYMBOL_CURRENCIES.$ : [match[3] || unit];
-    return named.includes(currency) && Math.round(value * 10 ** minorDigits(currency)) === Number(raw);
+    return named.includes(currency) && Math.round(value * 10 ** stored) === Number(raw);
   };
   if ([...found].every(agrees)) return null;
   return el('p', { class: 'fact-note', text: `Amounts in this text aren't checked. The source record says ${amount}.` });

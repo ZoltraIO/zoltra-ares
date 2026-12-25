@@ -12,7 +12,7 @@ import type { Pool, PoolClient } from 'pg';
 import {
   ConnectorPoll, ConnectorSourceRead, ConnectorUpload, Id, InvoiceDisputeRecord, isUtc,
 } from '../../packages/contracts/v1.js';
-import type { InquiryTask } from '../../packages/contracts/p06.js';
+import { InquiriesRead, type InquiryTask } from '../../packages/contracts/p06.js';
 import { Inquiries, type InquiryChildAdapter } from '../../packages/p06/inquiries.js';
 import { LabFrameworkCoverage, LabFrameworkMappings } from '../../packages/p07/lab-coverage.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
@@ -2538,6 +2538,52 @@ export async function createHostedApp(options: HostedAppOptions) {
         ...(finding.owner_principal_id
           ? { owner_label: labels[finding.owner_principal_id] ?? fallbackMemberLabel(finding.owner_principal_id) }
           : {}),
+      })),
+    });
+  });
+
+  // Hosted inquiry reads keep the complete manual InquiriesRead contract fields
+  // and add server-resolved labels for the exact recorded inquiry and synthesis
+  // authors, matching the hosted finding label convention. Labels use the
+  // existing membership/profile lookup for this lab; unknown ids fall back to
+  // the same generic member label and no email or identity subject is returned.
+  app.get<{ Params: { id: string } }>('/api/v1/cases/:id/inquiries', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (!Value.Check(Id, req.params.id)) {
+      return reply.code(422).send({ error: 'invalid_contract' });
+    }
+    let body: InquiriesRead;
+    try {
+      body = await inquiries.inquiriesForCase(
+        { labId: actor.labId, principalId: actor.principalId }, req.params.id);
+    } catch (error) {
+      if (error instanceof Rejection) return rejectionReply(reply, error);
+      return reply.code(500).send({ error: 'manual_operation_failed' });
+    }
+    if (!Value.Check(InquiriesRead, body)) {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+    const labelIds = body.inquiries.flatMap((inquiry) => [
+      inquiry.recorded_by,
+      ...(inquiry.synthesis ? [inquiry.synthesis.recorded_by] : []),
+    ]);
+    const labels = await labelsFor(actor.labId, labelIds);
+    return reply.send({
+      ...body,
+      labels,
+      inquiries: body.inquiries.map((inquiry) => ({
+        ...inquiry,
+        recorded_by_label: labels[inquiry.recorded_by]
+          ?? fallbackMemberLabel(inquiry.recorded_by),
+        ...(inquiry.synthesis ? {
+          synthesis: {
+            ...inquiry.synthesis,
+            recorded_by_label: labels[inquiry.synthesis.recorded_by]
+              ?? fallbackMemberLabel(inquiry.synthesis.recorded_by),
+          },
+        } : {}),
       })),
     });
   });

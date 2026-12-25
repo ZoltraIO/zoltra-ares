@@ -79,6 +79,28 @@ async function makeViewer(hosted: Hosted, pool: Pool, cookie: string): Promise<s
   return id;
 }
 
+type HostedSynthesis = InquirySynthesisView & { recorded_by_label: string };
+type HostedInquiry = Omit<InquiryView, 'synthesis'> & {
+  recorded_by_label: string;
+  synthesis: HostedSynthesis | null;
+};
+type HostedInquiriesRead = Omit<InquiriesRead, 'inquiries'> & {
+  labels: Record<string, string>;
+  inquiries: HostedInquiry[];
+};
+
+function contractInquiriesRead(read: HostedInquiriesRead): InquiriesRead {
+  return {
+    v: read.v, case_id: read.case_id,
+    inquiries: read.inquiries.map((inquiry) => {
+      const { recorded_by_label: _recordedByLabel, synthesis, ...contract } = inquiry;
+      if (!synthesis) return { ...contract, synthesis: null };
+      const { recorded_by_label: _synthesisLabel, ...contractSynthesis } = synthesis;
+      return { ...contract, synthesis: contractSynthesis };
+    }),
+  };
+}
+
 const OPERATOR_USER: VerifiedZoltraUser = {
   subject: 'zoltra-hosted-journey-operator', email: 'journey.operator@zoltra.test', email_verified: true,
 };
@@ -402,12 +424,13 @@ test('P11 hosted V1-02 journey: controlled mixed-signal ingest, cross-case links
 
     const mainInquiriesFirst = await get(`/api/v1/cases/${mainCase.case_id}/inquiries`, viewer);
     assert.equal(mainInquiriesFirst.statusCode, 200, mainInquiriesFirst.body);
-    const firstListing = mainInquiriesFirst.json<InquiriesRead>();
-    assert.ok(Value.Check(InquiriesRead, firstListing));
+    const firstListing = mainInquiriesFirst.json<HostedInquiriesRead>();
+    const firstContract = contractInquiriesRead(firstListing);
+    assert.ok(Value.Check(InquiriesRead, firstContract));
     assert.equal(firstListing.inquiries.length, 1);
     assert.equal(firstListing.inquiries[0]!.inquiry_id, mainInquiry.inquiry_id);
     assert.equal(firstListing.inquiries[0]!.status, 'synthesized');
-    assert.deepEqual(firstListing.inquiries[0]!.synthesis, mainFirstSynthesis);
+    assert.deepEqual(firstContract.inquiries[0]!.synthesis, mainFirstSynthesis);
     const mainCaseBaseline = (await get(`/api/v1/cases/${mainCase.case_id}`, viewer)).json<CaseRead>();
 
     // Second arrival group minus the late correction lands while the first
@@ -462,17 +485,19 @@ test('P11 hosted V1-02 journey: controlled mixed-signal ingest, cross-case links
     assert.match(secondSynthesis.synthesis, /restores 18,200/);
     const mainInquiriesFinal = await get(`/api/v1/cases/${mainCase.case_id}/inquiries`, viewer);
     assert.equal(mainInquiriesFinal.statusCode, 200, mainInquiriesFinal.body);
-    const finalListing = mainInquiriesFinal.json<InquiriesRead>();
-    assert.ok(Value.Check(InquiriesRead, finalListing));
+    const finalListing = mainInquiriesFinal.json<HostedInquiriesRead>();
+    const finalContract = contractInquiriesRead(finalListing);
+    assert.ok(Value.Check(InquiriesRead, finalContract));
     assert.equal(finalListing.inquiries.length, 2);
     assert.equal(finalListing.inquiries[0]!.inquiry_id, mainInquiry.inquiry_id);
-    assert.deepEqual(finalListing.inquiries[0]!.synthesis, mainFirstSynthesis);
+    assert.deepEqual(finalContract.inquiries[0]!.synthesis, mainFirstSynthesis);
     assert.equal(finalListing.inquiries[1]!.inquiry_id, secondInquiry.inquiry_id);
-    assert.deepEqual(finalListing.inquiries[1]!.synthesis, secondSynthesis);
+    assert.deepEqual(finalContract.inquiries[1]!.synthesis, secondSynthesis);
     const relatedListing = (await get(`/api/v1/cases/${relatedCase.case_id}/inquiries`, viewer))
-      .json<InquiriesRead>();
+      .json<HostedInquiriesRead>();
+    const relatedContract = contractInquiriesRead(relatedListing);
     assert.equal(relatedListing.inquiries.length, 1);
-    assert.deepEqual(relatedListing.inquiries[0]!.synthesis, relatedSynthesis);
+    assert.deepEqual(relatedContract.inquiries[0]!.synthesis, relatedSynthesis);
   });
 });
 test('P11 hosted V1-07 journey: normal lab ingress reaches coverage downstream and gaps stay open', async () => {

@@ -423,9 +423,22 @@ export const HandoffReconciliation = Type.Object({
 }, Closed);
 export type HandoffReconciliation = Static<typeof HandoffReconciliation>;
 
+export const HandoffNextCheck = Type.Object({
+  case_id: Id,
+  summary: Text(400),
+  owner_principal_id: Id,
+  due_at: Time,
+}, Closed);
+export type HandoffNextCheck = Static<typeof HandoffNextCheck>;
+
+const HandoffNextChecks = Type.Optional(
+  Type.Array(HandoffNextCheck, { maxItems: 20 }),
+);
+
 export const HandoffInput = Type.Object({
   v: Version, request_id: Id, receiver_principal_id: Id,
   notes: Type.String({ minLength: 1, maxLength: 2000, pattern: '\\S' }),
+  next_checks: HandoffNextChecks,
 }, Closed);
 export type HandoffInput = Static<typeof HandoffInput>;
 
@@ -439,7 +452,7 @@ export const HandoffAcknowledgement = Type.Object({
 }, Closed);
 export type HandoffAcknowledgement = Static<typeof HandoffAcknowledgement>;
 
-export const HandoffView = Type.Object({
+const HandoffV1Fields = {
   v: Version, lab_id: Id, handoff_id: Id,
   created_by: Id, receiver_principal_id: Id, created_at: Time,
   open_cases: Type.Array(HandoffOpenCase, { maxItems: 100 }),
@@ -450,6 +463,17 @@ export const HandoffView = Type.Object({
   notes: Type.String({ minLength: 1, maxLength: 2000, pattern: '\\S' }),
   acknowledged: Type.Boolean(),
   acknowledgement: Type.Union([HandoffAcknowledgement, Type.Null()]),
+};
+
+// Original closed handoff shape kept by existing manual v1 reads. Structured
+// next-check facts stay on HandoffView and the stored record; manual v1 routes
+// project handoffs so old exact-key clients can read mixed histories.
+export const HandoffV1View = Type.Object(HandoffV1Fields, Closed);
+export type HandoffV1View = Static<typeof HandoffV1View>;
+
+export const HandoffView = Type.Object({
+  ...HandoffV1Fields,
+  next_checks: HandoffNextChecks,
 }, Closed);
 export type HandoffView = Static<typeof HandoffView>;
 
@@ -458,6 +482,12 @@ export const HandoffsRead = Type.Object({
   handoffs: Type.Array(HandoffView, { maxItems: 100 }),
 }, Closed);
 export type HandoffsRead = Static<typeof HandoffsRead>;
+
+export const HandoffsReadV1 = Type.Object({
+  v: Version, lab_id: Id,
+  handoffs: Type.Array(HandoffV1View, { maxItems: 100 }),
+}, Closed);
+export type HandoffsReadV1 = Static<typeof HandoffsReadV1>;
 
 // ---------- Stale and sustained ----------
 

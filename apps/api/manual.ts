@@ -37,7 +37,7 @@ import {
   ActionStateView, CaseStateView, ChatMessageInput, ChatMessageView, ConversationQuery,
   ConversationRead, DraftInput, DraftsQuery, DraftsRead, DraftView, FindingInput,
   FindingV1View, FindingView, FindingsReadV1, GrantHistoryRead, HandoffAckInput, HandoffInput,
-  HandoffView, HandoffsRead,
+  HandoffV1View, HandoffView, HandoffsReadV1,
   PrecedentCheckInput, PrecedentHistoryRead, PrecedentInput, PrecedentMatchView, PrecedentPreview,
   PrecedentPreviewInput, PrecedentRevisionInput, PrecedentRevokeInput, PrecedentView, PrecedentsRead,
   TakeoverInput, TakeoverView,
@@ -59,6 +59,22 @@ function findingV1View(finding: FindingView): FindingV1View {
     uncertainty: finding.uncertainty, evidence_refs: finding.evidence_refs,
     authored_by: finding.authored_by, recorded_at: finding.recorded_at,
     corrects_finding_id: finding.corrects_finding_id, correction_ids: finding.correction_ids,
+  };
+}
+
+// Manual v1 reads keep the original closed 14-key handoff shape. Structured
+// next-check facts stay on the stored record and HandoffView; projecting them
+// out here keeps old exact-key manual clients readable across mixed histories.
+function handoffV1View(handoff: HandoffView): HandoffV1View {
+  return {
+    v: handoff.v, lab_id: handoff.lab_id, handoff_id: handoff.handoff_id,
+    created_by: handoff.created_by, receiver_principal_id: handoff.receiver_principal_id,
+    created_at: handoff.created_at, open_cases: handoff.open_cases,
+    waiting_decisions: handoff.waiting_decisions, pauses: handoff.pauses,
+    active_grants: handoff.active_grants,
+    unresolved_reconciliations: handoff.unresolved_reconciliations,
+    notes: handoff.notes, acknowledged: handoff.acknowledged,
+    acknowledgement: handoff.acknowledgement,
   };
 }
 
@@ -371,14 +387,21 @@ export function manualApi(
   app.post<{ Body: HandoffInput }>('/api/v1/handoffs',
     { schema: { body: HandoffInput, response: { 200: HandoffView } } },
     (req) => needIntervene().createHandoff(identity, req.body));
-  app.get('/api/v1/handoffs', { schema: { response: { 200: HandoffsRead } } },
-    () => needIntervene().listHandoffs(identity));
+  app.get('/api/v1/handoffs', { schema: { response: { 200: HandoffsReadV1 } } },
+    async () => {
+      const read = await needIntervene().listHandoffs(identity);
+      return {
+        v: read.v, lab_id: read.lab_id,
+        handoffs: read.handoffs.map(handoffV1View),
+      };
+    });
   app.get<{ Params: { id: string } }>('/api/v1/handoffs/:id',
-    { schema: { params: grantParams, response: { 200: HandoffView } } },
-    (req) => needIntervene().getHandoff(identity, req.params.id));
+    { schema: { params: grantParams, response: { 200: HandoffV1View } } },
+    async (req) => handoffV1View(await needIntervene().getHandoff(identity, req.params.id)));
   app.post<{ Params: { id: string }; Body: HandoffAckInput }>('/api/v1/handoffs/:id/acknowledgements',
-    { schema: { params: grantParams, body: HandoffAckInput, response: { 200: HandoffView } } },
-    (req) => needIntervene().acknowledgeHandoff(identity, req.params.id, req.body));
+    { schema: { params: grantParams, body: HandoffAckInput, response: { 200: HandoffV1View } } },
+    async (req) => handoffV1View(
+      await needIntervene().acknowledgeHandoff(identity, req.params.id, req.body)));
   return {
     inject: (options: string | InjectOptions) => app.inject(options),
     close: () => app.close(),

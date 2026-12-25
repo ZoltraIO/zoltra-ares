@@ -10,7 +10,8 @@ import {
 } from '../../packages/contracts/p08.js';
 import {
   ActionStateView, CaseStateView, ChatMessageView, ConversationRead, DraftView, FindingsRead,
-  FindingsReadV1, FindingView, GrantHistoryRead, HandoffOpenCase, HandoffView, HandoffsRead, PrecedentHistoryRead,
+  FindingsReadV1, FindingView, GrantHistoryRead, HandoffOpenCase, HandoffV1View, HandoffView,
+  HandoffsRead, HandoffsReadV1, PrecedentHistoryRead,
   PrecedentMatchView, PrecedentPreview, PrecedentView, PrecedentsRead, TakeoverView,
   type DraftInput, type FindingInput, type HandoffInput, type PrecedentCheckInput,
   type PrecedentInput, type PrecedentPreviewInput, type PrecedentRevisionInput,
@@ -1938,6 +1939,166 @@ test('P10 backend: intervene, save context, findings, chat, drafts, handoff, sta
       await assert.rejects(pool.query(
         `UPDATE p10_handoff_acks SET request='{}'::jsonb WHERE lab_id='copperline'`), /immutable/);
       handoff = acknowledged;
+    });
+
+    await t.test('shift handoff next checks: exact open case, active owner, UTC due and receiver readback', async () => {
+      // One open case from the live lab snapshot and one closed case explicitly
+      // prepared for the open-case rule.
+      const { rows: openRows } = await pool.query<{ case_id: string }>(`
+        SELECT case_id::text AS case_id FROM cases
+        WHERE lab_id='copperline' AND status='open' ORDER BY opened_at, case_id LIMIT 1`);
+      const openCaseId = openRows[0]?.case_id;
+      assert.ok(openCaseId);
+      const closedCase = await openCase('PI-NEXT-CLOSED-0001', 'p10-open-next-closed');
+      await pool.query(
+        "UPDATE cases SET status='resolved' WHERE lab_id='copperline' AND case_id=$1::uuid",
+        [closedCase.snapshot.case_id]);
+      const otherObservation = await store.ingest(
+        { labId: 'other-lab', connectorId: 'stub' }, record('PI-OTHER-NEXT'));
+      const otherCase = await call<CaseSnapshot>(outsider, {
+        method: 'POST', url: '/api/v1/cases',
+        payload: { v: '1.0', request_id: 'p10-other-next-open', evidence_ref: otherObservation.ref },
+      }, 201);
+
+      await pool.query(`
+        INSERT INTO memberships(lab_id, principal_id, role) VALUES
+          ('copperline','next-owner','operator'), ('copperline','revoked-owner','operator')
+        ON CONFLICT (lab_id, principal_id) DO NOTHING`);
+      await pool.query(`
+        UPDATE memberships SET revoked_at=now()
+        WHERE lab_id='copperline' AND principal_id='revoked-owner'`);
+
+      const check = {
+        case_id: openCaseId,
+        summary: 'Confirm Finance received the supplier callback and check the hold readback.',
+        owner_principal_id: 'operator2',
+        due_at: '2026-12-22T07:00:00.000Z',
+      };
+      const nextInput: HandoffInput = {
+        v: '1.0', request_id: 'p10-handoff-next-1', receiver_principal_id: 'operator2',
+        notes: 'Night shift: confirm the supplier callback and the hold readback.',
+        next_checks: [check],
+      };
+      const handoffNext = await call<HandoffView>(analyst, {
+        method: 'POST', url: '/api/v1/handoffs', payload: nextInput,
+      }, 200);
+      assert.ok(Value.Check(HandoffView, handoffNext));
+      assert.deepEqual(handoffNext.next_checks, [check]);
+      assert.equal(Object.keys(handoffNext).length, 15);
+      assert.equal(Object.hasOwn(handoff, 'next_checks'), false);
+
+      const stored = await pool.query<{
+        result: HandoffView; request: { next_checks?: unknown };
+      }>(`
+        SELECT result, request FROM p10_handoffs
+        WHERE lab_id='copperline' AND handoff_id=$1`, [handoffNext.handoff_id]);
+      assert.equal(stored.rows.length, 1);
+      assert.deepEqual(stored.rows[0]?.result.next_checks, [check]);
+      assert.deepEqual(stored.rows[0]?.request.next_checks, [check]);
+      const legacyStored = await pool.query<{ result: Record<string, unknown> }>(`
+        SELECT result FROM p10_handoffs
+        WHERE lab_id='copperline' AND handoff_id=$1`, [handoff.handoff_id]);
+      assert.equal(Object.hasOwn(legacyStored.rows[0]!.result, 'next_checks'), false);
+
+      // The named receiver reads the exact case check back through the existing
+      // P10 path; manual v1 reads keep the closed legacy projection.
+      const receiverActor = { labId: 'copperline', principalId: 'operator2' } as const;
+      const fullRead = await intervene.getHandoff(receiverActor, handoffNext.handoff_id);
+      assert.deepEqual(fullRead, handoffNext);
+      const fullList = await intervene.listHandoffs(receiverActor);
+      assert.ok(Value.Check(HandoffsRead, fullList));
+      assert.deepEqual(
+        fullList.handoffs.find((item) => item.handoff_id === handoffNext.handoff_id), handoffNext);
+      assert.equal(fullRead.open_cases.some((item) => item.case_id === check.case_id), true);
+      assert.equal(fullRead.next_checks?.[0]?.case_id, openCaseId);
+
+      const manualList = await call<HandoffsReadV1>(operator2, '/api/v1/handoffs', 200);
+      assert.ok(Value.Check(HandoffsReadV1, manualList));
+      const projected = manualList.handoffs.find((item) => item.handoff_id === handoffNext.handoff_id);
+      assert.ok(projected);
+      assert.equal(Object.keys(projected).length, 14);
+      assert.equal(Object.hasOwn(projected, 'next_checks'), false);
+      const manualOne = await call<HandoffV1View>(
+        operator2, `/api/v1/handoffs/${handoffNext.handoff_id}`, 200);
+      assert.ok(Value.Check(HandoffV1View, manualOne));
+      assert.equal(Object.keys(manualOne).length, 14);
+      assert.equal(Object.hasOwn(manualOne, 'next_checks'), false);
+
+      const manualAck = await call<HandoffV1View>(operator2, {
+        method: 'POST', url: `/api/v1/handoffs/${handoffNext.handoff_id}/acknowledgements`,
+        payload: { v: '1.0', request_id: 'p10-handoff-next-ack' },
+      }, 200);
+      assert.equal(manualAck.acknowledged, true);
+      assert.equal(Object.keys(manualAck).length, 14);
+      assert.equal(Object.hasOwn(manualAck, 'next_checks'), false);
+      const ackedRead = await intervene.getHandoff(receiverActor, handoffNext.handoff_id);
+      assert.equal(ackedRead.acknowledged, true);
+      assert.deepEqual(ackedRead.next_checks, [check]);
+
+      const countHandoffs = async () => (await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM p10_handoffs WHERE lab_id='copperline'`)).rows[0]!.n;
+      const beforeBad = await countHandoffs();
+      const bad = (requestId: string, nextChecks: unknown) => ({
+        method: 'POST' as const, url: '/api/v1/handoffs',
+        payload: {
+          v: '1.0', request_id: requestId, receiver_principal_id: 'operator2',
+          notes: 'Reject this handoff.', next_checks: nextChecks,
+        },
+      });
+      const unknownCase = '11111111-1111-4111-8111-111111111111';
+      await refuse(analyst, bad('p10-next-unknown-case', [{ ...check, case_id: unknownCase }]),
+        422, 'invalid_next_check_case');
+      await refuse(analyst, bad('p10-next-other-lab', [{ ...check, case_id: otherCase.case_id }]),
+        422, 'invalid_next_check_case');
+      await refuse(analyst, bad('p10-next-closed-case', [{ ...check, case_id: closedCase.snapshot.case_id }]),
+        422, 'invalid_next_check_case');
+      await refuse(analyst, bad('p10-next-duplicate',
+        [{ ...check, owner_principal_id: 'next-owner' }, { ...check, owner_principal_id: 'operator2' }]),
+        422, 'invalid_next_check');
+      await refuse(analyst, bad('p10-next-bad-date',
+        [{ ...check, due_at: '2026-02-30T07:00:00.000Z' }]), 422, 'invalid_next_check');
+      await refuse(analyst, bad('p10-next-offset-date',
+        [{ ...check, due_at: '2026-12-22T07:00:00+00:00' }]), 422, 'invalid_contract');
+      await refuse(analyst, bad('p10-next-revoked-owner',
+        [{ ...check, owner_principal_id: 'revoked-owner' }]), 422, 'invalid_owner');
+      await refuse(analyst, bad('p10-next-unknown-owner',
+        [{ ...check, owner_principal_id: 'ghost-owner' }]), 422, 'invalid_owner');
+      await refuse(analyst, bad('p10-next-extra-key',
+        [{ ...check, extra: 'not allowed' }]), 422, 'invalid_contract');
+      assert.equal(await countHandoffs(), beforeBad);
+
+      // Replay returns the stored snapshot even after its named owner is later
+      // revoked; changed content under the same request id conflicts, and the
+      // stored handoff and next checks remain immutable.
+      const replayCheck = { ...check, owner_principal_id: 'next-owner' };
+      const replayInput: HandoffInput = {
+        v: '1.0', request_id: 'p10-handoff-next-replay',
+        receiver_principal_id: 'operator2',
+        notes: 'Replay must keep the recorded next check snapshot.',
+        next_checks: [replayCheck],
+      };
+      const replayHandoff = await call<HandoffView>(analyst, {
+        method: 'POST', url: '/api/v1/handoffs', payload: replayInput,
+      }, 200);
+      await pool.query(`
+        UPDATE memberships SET revoked_at=now()
+        WHERE lab_id='copperline' AND principal_id='next-owner'`);
+      assert.deepEqual(await call<HandoffView>(analyst, {
+        method: 'POST', url: '/api/v1/handoffs', payload: replayInput,
+      }, 200), replayHandoff);
+      await refuse(analyst, {
+        method: 'POST', url: '/api/v1/handoffs',
+        payload: {
+          ...replayInput,
+          next_checks: [{ ...replayCheck, summary: 'Changed check under the same request id.' }],
+        },
+      }, 409, 'request_conflict');
+      const replayRead = await intervene.getHandoff(receiverActor, replayHandoff.handoff_id);
+      assert.deepEqual(replayRead.next_checks, [replayCheck]);
+      await assert.rejects(pool.query(`
+        UPDATE p10_handoffs
+        SET result = jsonb_set(result, '{next_checks,0,summary}', '"rewritten"')
+        WHERE lab_id='copperline' AND handoff_id=$1`, [replayHandoff.handoff_id]), /immutable/);
     });
 
     await t.test('stale and sustained thresholds stay distinct from pause, defender and waiting states', async () => {

@@ -1423,7 +1423,7 @@ export class Intervene {
 
   private async handoffSnapshot(
     db: PoolClient, labId: string, notes: string,
-  ): Promise<Omit<HandoffView, 'v' | 'lab_id' | 'handoff_id' | 'created_by' | 'receiver_principal_id' | 'created_at' | 'acknowledged' | 'acknowledgement'>> {
+  ): Promise<Omit<HandoffView, 'v' | 'lab_id' | 'handoff_id' | 'created_by' | 'receiver_principal_id' | 'created_at' | 'acknowledged' | 'acknowledgement' | 'next_checks'>> {
     const { rows: caseRows } = await db.query<{
       case_id: string; revision: number; owner: string; status: 'open' | 'resolved';
       org_id: string; native_invoice_id: string; opened_at: Date;
@@ -1495,6 +1495,33 @@ export class Intervene {
     };
   }
 
+  // Optional handoff next-check facts name an exact open case from the same
+  // immutable snapshot, one active lab member owner and a valid UTC due time.
+  // Validation never fills an omitted field, invents a case or grants authority.
+  private async validateNextChecks(
+    db: PoolClient, labId: string, openCases: HandoffOpenCase[],
+    nextChecks: HandoffInput['next_checks'],
+  ): Promise<void> {
+    if (!nextChecks?.length) return;
+    const seen = new Set<string>();
+    for (const check of nextChecks) {
+      if (!isUtc(check.due_at) || seen.has(check.case_id)) {
+        throw new Rejection(422, 'invalid_next_check');
+      }
+      seen.add(check.case_id);
+    }
+    const openCaseIds = new Set(openCases.map((item) => item.case_id));
+    if (!nextChecks.every((check) => openCaseIds.has(check.case_id))) {
+      throw new Rejection(422, 'invalid_next_check_case');
+    }
+    const ownerIds = [...new Set(nextChecks.map((check) => check.owner_principal_id))];
+    const { rows: owners } = await db.query<{ principal_id: string }>(`
+      SELECT principal_id FROM memberships
+      WHERE lab_id=$1 AND principal_id = ANY($2::text[]) AND revoked_at IS NULL`,
+    [labId, ownerIds]);
+    if (owners.length !== ownerIds.length) throw new Rejection(422, 'invalid_owner');
+  }
+
   private buildHandoffView(
     base: HandoffView, ack: { principal_id: string; acknowledged_at: Date } | null,
   ): HandoffView {
@@ -1536,13 +1563,23 @@ export class Intervene {
         'SELECT 1 FROM memberships WHERE lab_id=$1 AND principal_id=$2 AND revoked_at IS NULL',
         [actor.labId, input.receiver_principal_id]);
       if (!rowCount) throw new Rejection(422, 'invalid_receiver');
-      const at = this.now();
       const snapshot = await this.handoffSnapshot(db, actor.labId, input.notes);
+      const nextChecks = input.next_checks;
+      await this.validateNextChecks(
+        db, actor.labId, snapshot.open_cases, nextChecks);
+      const at = this.now();
       const handoffId = `hnd-${randomUUID()}`;
       const view: HandoffView = {
         v: '1.0', lab_id: actor.labId, handoff_id: handoffId,
         created_by: actor.principalId, receiver_principal_id: input.receiver_principal_id,
-        created_at: at, ...snapshot, acknowledged: false, acknowledgement: null,
+        created_at: at, ...snapshot,
+        ...(nextChecks !== undefined ? {
+          next_checks: nextChecks.map((check) => ({
+            case_id: check.case_id, summary: check.summary,
+            owner_principal_id: check.owner_principal_id, due_at: check.due_at,
+          })),
+        } : {}),
+        acknowledged: false, acknowledgement: null,
       };
       if (!Value.Check(HandoffView, view)) throw new Error('invalid_handoff_view');
       await db.query(`

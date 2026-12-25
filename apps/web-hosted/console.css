@@ -456,6 +456,7 @@ h1:focus, h2:focus { outline: none; }
 .p-part h3 { margin-bottom: 6px; font: 700 16px/22px var(--display); }
 .link { padding: 0; border: 0; background: none; color: var(--text); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .original summary { padding: 8px 0; color: var(--second); cursor: pointer; font-weight: 600; font-size: 13px; }
+.original .run-list { margin: 0; padding: 0; list-style: none; font: 500 12px/20px var(--mono); }
 .original .record { border: 1px solid var(--rule); border-radius: 5px; }
 
 /* Search uses the queue's list and preview. */

@@ -1880,6 +1880,60 @@ export async function createHostedApp(options: HostedAppOptions) {
     };
   }
 
+  type CasePaymentFact = {
+    state: 'linked' | 'unlinked' | 'unknown';
+    reason: 'payment_store_unavailable' | null;
+    links: Array<{
+      business_payment_ref: string; org_id: string; kill_bill_invoice_id: string;
+      amount_minor: number; currency: string;
+      kill_bill_payment_status: string; formance_settlement_status: string; erpnext_mirror_status: string;
+      workflow_status: string; needs_reconciliation: boolean; reconciliation_reason: string | null;
+      settle_at: string; created_at: string; updated_at: string;
+    }>;
+  };
+
+  // A case links to a payment only through the recorded p09_payments row whose
+  // case_id names this case. Invoice number, organization, the case source and
+  // settlement observations are never payment links. A missing or unreadable
+  // payment store is unknown, never "not linked".
+  async function paymentFactFor(lab: string, caseId: string): Promise<CasePaymentFact> {
+    try {
+      const { rows } = await options.pool.query<{
+        business_payment_ref: string; org_id: string; kill_bill_invoice_id: string;
+        amount_minor: string; currency: string;
+        kill_bill_payment_status: string; formance_settlement_status: string; erpnext_mirror_status: string;
+        workflow_status: string; needs_reconciliation: boolean; reconciliation_reason: string | null;
+        settle_at: Date; created_at: Date; updated_at: Date;
+      }>(`
+        SELECT business_payment_ref, org_id, kill_bill_invoice_id, amount_minor::text AS amount_minor,
+               currency, kill_bill_payment_status, formance_settlement_status, erpnext_mirror_status,
+               workflow_status, needs_reconciliation, reconciliation_reason,
+               settle_at, created_at, updated_at
+        FROM p09_payments
+        WHERE lab_id=$1 AND case_id=$2::uuid
+        ORDER BY created_at, business_payment_ref`, [lab, caseId]);
+      const links = rows.map((row) => ({
+        business_payment_ref: row.business_payment_ref,
+        org_id: row.org_id,
+        kill_bill_invoice_id: row.kill_bill_invoice_id,
+        amount_minor: Number(row.amount_minor),
+        currency: row.currency,
+        kill_bill_payment_status: row.kill_bill_payment_status,
+        formance_settlement_status: row.formance_settlement_status,
+        erpnext_mirror_status: row.erpnext_mirror_status,
+        workflow_status: row.workflow_status,
+        needs_reconciliation: row.needs_reconciliation,
+        reconciliation_reason: row.reconciliation_reason,
+        settle_at: row.settle_at.toISOString(),
+        created_at: row.created_at.toISOString(),
+        updated_at: row.updated_at.toISOString(),
+      }));
+      return { state: links.length ? 'linked' : 'unlinked', reason: null, links };
+    } catch {
+      return { state: 'unknown', reason: 'payment_store_unavailable', links: [] };
+    }
+  }
+
   // Derive the current business obligation for each case strictly from
   // persisted lab evidence, defender results, P08 actions and connector work
   // receipts. Nothing here is a fixture result or a synthesized success.
@@ -1961,7 +2015,7 @@ export async function createHostedApp(options: HostedAppOptions) {
       // The latest recheck is the current independent readback: an earlier
       // confirmation cannot mask a later lapse.
       const recheckWork = works.filter((item) => item.kind === 'invoice.recheck').at(-1) ?? null;
-      const replyWork = works.find((item) => item.kind === 'ticket.reply') ?? null;
+      const replyWorks = works.filter((item) => item.kind === 'ticket.reply');
       const { rows: notificationRows } = actionIds.length
         ? await options.pool.query<{
             notification_id: string; action_id: string; kind: string; payload: Record<string, unknown>;
@@ -1986,28 +2040,67 @@ export async function createHostedApp(options: HostedAppOptions) {
         ? holdWork.receipt as HoldReceipt : null;
       const recheckReceipt = recheckWork?.receipt && Value.Check(RecheckReceipt, recheckWork.receipt)
         ? recheckWork.receipt as RecheckReceipt : null;
-      const replyReceipt = replyWork?.receipt && Value.Check(ReplyReceipt, replyWork.receipt)
-        ? replyWork.receipt as ReplyReceipt : null;
       const target = (primary?.targets ?? []).find((item) => item.invoice_name === caseRow.native_invoice_id)
         ?? (primary?.targets?.[0] ?? null);
       const support = p03Config ? configStaff(p03Config, 'support') : undefined;
-      const replyPayload = replyWork?.payload ?? {};
-      const replyBody = typeof replyPayload.body === 'string' ? replyPayload.body : null;
-      const queuedTicket = typeof replyPayload.ticket_id === 'number' ? replyPayload.ticket_id : null;
       const nativeTicket = /^ticket-(\d+)$/.exec(obs?.native_id ?? '');
       const caseTicket = nativeTicket ? Number(nativeTicket[1]) : null;
-      const replyVerified = Boolean(support && replyWork && replyReceipt &&
-        replyWork.status === 'completed' && replyReceipt.outcome === 'replied' && replyReceipt.acted_by &&
-        replyReceipt.acted_by.zammad_user_id === support.zammad_user_id &&
-        replyReceipt.acted_by.login === support.zammad_login &&
-        queuedTicket !== null && caseTicket !== null && queuedTicket === caseTicket &&
-        replyReceipt.ticket_id === queuedTicket &&
-        replyPayload.case_id === caseRow.case_id && replyPayload.org_id === caseRow.org_id &&
-        replyWork.case_id === caseRow.case_id &&
-        replyReceipt.reply_article && replyReceipt.reply_article.internal === false &&
-        replyReceipt.reply_article.author_id === support.zammad_user_id &&
-        replyReceipt.reply_article.sender === 'Agent' &&
-        replyReceipt.reply_article.body === replyBody);
+      const firstReplyWork = replyWorks[0] ?? null;
+      const firstReplyPayload = firstReplyWork?.payload ?? {};
+      const firstReplyReceipt = firstReplyWork?.receipt && Value.Check(ReplyReceipt, firstReplyWork.receipt)
+        ? firstReplyWork.receipt as ReplyReceipt : null;
+      const firstReplyBody = typeof firstReplyPayload.body === 'string' ? firstReplyPayload.body : null;
+      const firstQueuedTicket = typeof firstReplyPayload.ticket_id === 'number' ? firstReplyPayload.ticket_id : null;
+      // The legacy response field keeps the first reply's existing contract and
+      // verification. The reply list shows queued work always, and native
+      // receipt details only when the receipt is bound to this work item,
+      // attempt and case ticket; its actor is a public label, never the login.
+      const firstReplyVerified = Boolean(support && firstReplyWork && firstReplyReceipt &&
+        firstReplyWork.status === 'completed' && firstReplyReceipt.outcome === 'replied' && firstReplyReceipt.acted_by &&
+        firstReplyReceipt.acted_by.zammad_user_id === support.zammad_user_id &&
+        firstReplyReceipt.acted_by.login === support.zammad_login &&
+        firstQueuedTicket !== null && caseTicket !== null && firstQueuedTicket === caseTicket &&
+        firstReplyReceipt.ticket_id === firstQueuedTicket &&
+        firstReplyPayload.case_id === caseRow.case_id && firstReplyPayload.org_id === caseRow.org_id &&
+        firstReplyWork.case_id === caseRow.case_id &&
+        firstReplyReceipt.reply_article && firstReplyReceipt.reply_article.internal === false &&
+        firstReplyReceipt.reply_article.author_id === support.zammad_user_id &&
+        firstReplyReceipt.reply_article.sender === 'Agent' &&
+        firstReplyReceipt.reply_article.body === firstReplyBody);
+      const replies = replyWorks.map((item) => {
+        const payload = item.payload ?? {};
+        const receipt = item.receipt && Value.Check(ReplyReceipt, item.receipt)
+          ? item.receipt as ReplyReceipt : null;
+        const body = typeof payload.body === 'string' ? payload.body : null;
+        const queuedTicket = typeof payload.ticket_id === 'number' ? payload.ticket_id : null;
+        const bound = Boolean(receipt && item.case_id === caseRow.case_id &&
+          payload.case_id === caseRow.case_id && payload.org_id === caseRow.org_id &&
+          queuedTicket !== null && caseTicket !== null && queuedTicket === caseTicket &&
+          receipt.work_id === item.work_id && receipt.attempt_id === item.attempt_id &&
+          receipt.ticket_id === caseTicket);
+        const verified = Boolean(bound && support && receipt && item.status === 'completed' &&
+          receipt.outcome === 'replied' && receipt.acted_by &&
+          receipt.acted_by.zammad_user_id === support.zammad_user_id &&
+          receipt.acted_by.login === support.zammad_login &&
+          receipt.reply_article && receipt.reply_article.internal === false &&
+          receipt.reply_article.author_id === support.zammad_user_id &&
+          receipt.reply_article.sender === 'Agent' &&
+          receipt.reply_article.body === body);
+        return {
+          action_id: item.action_id,
+          work_id: item.work_id,
+          status: item.status,
+          attempt_id: item.attempt_id,
+          ticket_id: queuedTicket,
+          outcome: bound && receipt ? receipt.outcome : null,
+          detail: bound && receipt ? receipt.detail : null,
+          acted_by: bound && receipt?.acted_by ? { role: 'support', label: 'Support agent' } : null,
+          reply_article: bound && receipt ? receipt.reply_article : null,
+          body,
+          verified,
+          finished_at: bound && receipt ? receipt.finished_at : null,
+        };
+      });
       const independentConfirmed = independentRecheckConfirmed(
         typeof primary?.status === 'string' ? primary.status : '', primary ?? {},
         recheckWork ? { work_id: recheckWork.work_id, attempt_id: recheckWork.attempt_id, status: recheckWork.status } : null,
@@ -2016,6 +2109,7 @@ export async function createHostedApp(options: HostedAppOptions) {
         ...works.map((item) => item.completed_at ?? item.begun_at ?? item.claimed_at ?? item.created_at),
         ...actionRows.map((row) => row.updated_at),
       ].filter((value): value is Date => value instanceof Date);
+      const payment = await paymentFactFor(lab, caseRow.case_id);
       obligations.push({
         obligation_id: `obl-${caseRow.case_id}`,
         case_id: caseRow.case_id,
@@ -2084,19 +2178,25 @@ export async function createHostedApp(options: HostedAppOptions) {
             confirmed: independentConfirmed,
           } : null,
         },
-        response: {
-          work_id: replyWork?.work_id ?? null,
-          status: replyWork?.status ?? null,
-          attempt_id: replyWork?.attempt_id ?? null,
-          ticket_id: replyReceipt?.ticket_id ?? (typeof replyWork?.payload?.ticket_id === 'number' ? replyWork.payload.ticket_id : null),
-          outcome: replyReceipt?.outcome ?? null,
-          detail: replyReceipt?.detail ?? null,
-          acted_by: replyReceipt?.acted_by ?? null,
-          reply_article: replyReceipt?.reply_article ?? null,
-          body: replyBody,
-          verified: replyVerified,
-          finished_at: replyReceipt?.finished_at ?? null,
+        response: firstReplyWork ? {
+          work_id: firstReplyWork.work_id,
+          status: firstReplyWork.status,
+          attempt_id: firstReplyWork.attempt_id,
+          ticket_id: firstReplyReceipt?.ticket_id ?? firstQueuedTicket,
+          outcome: firstReplyReceipt?.outcome ?? null,
+          detail: firstReplyReceipt?.detail ?? null,
+          acted_by: firstReplyReceipt?.acted_by ?? null,
+          reply_article: firstReplyReceipt?.reply_article ?? null,
+          body: firstReplyBody,
+          verified: firstReplyVerified,
+          finished_at: firstReplyReceipt?.finished_at ?? null,
+        } : {
+          work_id: null, status: null, attempt_id: null, ticket_id: null, outcome: null,
+          detail: null, acted_by: null, reply_article: null, body: null, verified: false,
+          finished_at: null,
         },
+        replies,
+        payment,
         work_items: works.map((item) => ({
           work_id: item.work_id, kind: item.kind, action_id: item.action_id, attempt_id: item.attempt_id,
           status: item.status,

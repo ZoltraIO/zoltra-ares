@@ -1,5 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { CaseSnapshot, Id } from './v1.js';
+import { CatalogObjectId, Framework, Release } from './p07.js';
 import {
   ActionStatus, Capability, PauseRecord, PauseStateView, StandingGrant, TargetRef,
 } from './p08.js';
@@ -218,24 +219,88 @@ export const FindingSeverity = Type.Union([
 ]);
 export type FindingSeverity = Static<typeof FindingSeverity>;
 
+// Optional §16C elevation facts recorded on the same immutable finding. Each
+// field is supplied explicitly by the author; an omitted field stays unrecorded
+// (an open gap) and is never inferred from prose, evidence, the case or the
+// author. Existing findings and closed legacy FindingInput clients omit them.
+export const FindingTimeWindow = Type.Object({
+  start: Time,
+  // Null means the end was not recorded when the window was written.
+  end: Type.Union([Time, Type.Null()]),
+}, Closed);
+export type FindingTimeWindow = Static<typeof FindingTimeWindow>;
+
+export const FindingMapping = Type.Object({
+  framework: Framework, release: Release,
+  technique_id: CatalogObjectId, tactic_id: CatalogObjectId,
+  evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 5, uniqueItems: true }),
+  why: Reason,
+}, Closed);
+export type FindingMapping = Static<typeof FindingMapping>;
+
+export const FindingAffectedParty = Type.Object({
+  name: Text(200),
+  kind: Type.Optional(Text(80)),
+  detail: Type.Optional(Text(400)),
+}, Closed);
+export type FindingAffectedParty = Static<typeof FindingAffectedParty>;
+
+export const FindingResponse = Type.Object({
+  summary: Text(1000),
+  action_ids: Type.Array(Id, { maxItems: 20, uniqueItems: true }),
+}, Closed);
+export type FindingResponse = Static<typeof FindingResponse>;
+
+export const FindingObligation = Type.Object({
+  summary: Text(400),
+  owner_principal_id: Type.Union([Id, Type.Null()]),
+  due_at: Type.Union([Time, Type.Null()]),
+}, Closed);
+export type FindingObligation = Static<typeof FindingObligation>;
+
+const FindingElevationFields = {
+  impact: Type.Optional(Text(1000)),
+  time_window: Type.Optional(FindingTimeWindow),
+  supported_mappings: Type.Optional(Type.Array(FindingMapping, { maxItems: 8 })),
+  affected_parties: Type.Optional(Type.Array(FindingAffectedParty, { maxItems: 20 })),
+  response: Type.Optional(FindingResponse),
+  remaining_obligations: Type.Optional(Type.Array(FindingObligation, { maxItems: 10 })),
+  owner_principal_id: Type.Optional(Id),
+};
+
 export const FindingInput = Type.Object({
   v: Version, request_id: Id,
   subject: Text(300), observed_behavior: Text(1000), severity: FindingSeverity,
   why: Text(1000), contrary_evidence: Type.Array(Text(500), { maxItems: 10 }),
   uncertainty: Text(600),
   evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  ...FindingElevationFields,
 }, Closed);
 export type FindingInput = Static<typeof FindingInput>;
 
-export const FindingView = Type.Object({
+const FindingV1Prefix = {
   v: Version, lab_id: Id, finding_id: Id, case_id: Id,
   subject: Text(300), observed_behavior: Text(1000), severity: FindingSeverity,
   why: Text(1000), contrary_evidence: Type.Array(Text(500), { maxItems: 10 }),
   uncertainty: Text(600),
   evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+};
+const FindingV1Suffix = {
   authored_by: Id, recorded_at: Time,
   corrects_finding_id: Type.Union([Id, Type.Null()]),
   correction_ids: Type.Array(Id, { maxItems: 100 }),
+};
+
+// Original closed Finding shape kept by existing manual v1 reads. Elevation
+// facts stay on FindingView and the stored record; manual reads project to
+// this shape so old exact-key clients can read mixed legacy/elevated histories.
+export const FindingV1View = Type.Object({ ...FindingV1Prefix, ...FindingV1Suffix }, Closed);
+export type FindingV1View = Static<typeof FindingV1View>;
+
+export const FindingView = Type.Object({
+  ...FindingV1Prefix,
+  ...FindingElevationFields,
+  ...FindingV1Suffix,
 }, Closed);
 export type FindingView = Static<typeof FindingView>;
 
@@ -244,6 +309,12 @@ export const FindingsRead = Type.Object({
   findings: Type.Array(FindingView, { maxItems: 100 }),
 }, Closed);
 export type FindingsRead = Static<typeof FindingsRead>;
+
+export const FindingsReadV1 = Type.Object({
+  v: Version, lab_id: Id, case_id: Id,
+  findings: Type.Array(FindingV1View, { maxItems: 100 }),
+}, Closed);
+export type FindingsReadV1 = Static<typeof FindingsReadV1>;
 
 // ---------- Shared chat ----------
 

@@ -1,23 +1,27 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import type { Pool } from 'pg';
 import { Value } from '@sinclair/typebox/value';
 import { FixtureAuthKitProvider, type VerifiedZoltraUser } from '../../apps/api/identity-route.js';
 import { createHostedApp, HOSTED_LAB } from '../../apps/api/hosted.js';
+import { manualApi } from '../../apps/api/manual.js';
 import { connector, disposableLab } from '../../apps/api/synthetic.js';
 import { SourceRecord } from '../../packages/contracts/v1.js';
 import {
   FindingInput, FindingView, FindingsRead, type FindingView as ContractFinding,
   type FindingsRead as ContractFindingsRead,
 } from '../../packages/contracts/p10.js';
+import { Intervene } from '../../packages/p10/intervene.js';
 
 const REDIRECT_URI = 'https://ares.zoltra.io/auth/callback';
 const SESSION_SECRET = 'hosted-case-findings-test-session-secret-at-least-thirty-two-bytes';
 
 type Hosted = Awaited<ReturnType<typeof createHostedApp>>;
 type Injected = Awaited<ReturnType<Hosted['inject']>>;
-type HostedFinding = ContractFinding & { authored_by_label: string };
+type HostedFinding = ContractFinding & { authored_by_label: string; owner_label?: string };
 type HostedFindingsRead = ContractFindingsRead & {
   labels: Record<string, string>;
   findings: HostedFinding[];
@@ -75,7 +79,7 @@ function disputeRecord(nativeId: string, invoiceId: string): SourceRecord {
 }
 
 function contractFinding(finding: HostedFinding): ContractFinding {
-  const { authored_by_label: _label, ...contract } = finding;
+  const { authored_by_label: _label, owner_label: _ownerLabel, ...contract } = finding;
   return contract;
 }
 
@@ -275,6 +279,256 @@ test('P16C hosted case findings: operator records and reads an attributed eviden
       assert.equal(afterRename.findings[0]?.recorded_at, created.recorded_at);
       assert.equal(afterRename.findings[0]?.authored_by_label, 'Opal Night');
       assert.equal(afterRename.labels[opMe.principal_id], 'Opal Night');
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P16C hosted finding elevation: explicit elevation facts stay on the same finding, gaps stay absent and labels stay display-only', async () => {
+  await disposableLab(async (store, pool: Pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: true,
+    });
+    try {
+      const opUser: VerifiedZoltraUser = {
+        subject: 'zoltra-elevation-1', email: 'orla.elevation@zoltra.test', email_verified: true,
+        givenName: 'Orla', familyName: 'Elevator',
+      };
+      const viewerUser: VerifiedZoltraUser = {
+        subject: 'zoltra-elevation-2', email: 'vera.elevation@zoltra.test', email_verified: true,
+        givenName: 'Vera', familyName: 'Viewer',
+      };
+      const ownerUser: VerifiedZoltraUser = {
+        subject: 'zoltra-elevation-3', email: 'owen.owner@zoltra.test', email_verified: true,
+        givenName: 'Owen', familyName: 'Owner',
+      };
+      const op = await signIn(hosted, provider, opUser);
+      const viewer = await signIn(hosted, provider, viewerUser);
+      const owner = await signIn(hosted, provider, ownerUser);
+      const meOf = async (cookie: string) => {
+        const response = await hosted.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie } });
+        assert.equal(response.statusCode, 200, response.body);
+        return response.json<{ principal_id: string; role: string; display_name: string }>();
+      };
+      const opMe = await meOf(op);
+      const viewerMe = await meOf(viewer);
+      const ownerMe = await meOf(owner);
+      await pool.query("UPDATE memberships SET role='viewer' WHERE lab_id=$1 AND principal_id=$2",
+        [HOSTED_LAB, viewerMe.principal_id]);
+      const get = (url: string, cookie?: string) => hosted.inject({
+        method: 'GET', url, headers: cookie ? { cookie } : {},
+      });
+      const post = (url: string, cookie: string | null, payload: unknown) => hosted.inject({
+        method: 'POST', url, headers: cookie ? { cookie } : {}, payload: payload as Record<string, unknown>,
+      });
+
+      const obs = await store.ingest(connector, disputeRecord('elevation-a-1', 'INV-ELEV-A'));
+      const opened = await post('/api/v1/cases', op, {
+        v: '1.0', request_id: 'elevation-open-a', evidence_ref: obs.ref,
+      });
+      assert.equal(opened.statusCode, 201, opened.body);
+      const caseId = opened.json<{ case_id: string }>().case_id;
+
+      const legacyInput: FindingInput = {
+        v: '1.0', request_id: 'elevation-legacy-1',
+        subject: 'Changed supplier payee on INV-ELEV-A',
+        observed_behavior: 'Approval evidence names a different payee than the invoice record.',
+        severity: 'medium',
+        why: 'Paying the changed payee could divert a supplier payment.',
+        contrary_evidence: [],
+        uncertainty: 'The invoice may be legitimately updated after approval.',
+        evidence_refs: [obs.ref],
+      };
+      const legacyResponse = await post(`/api/v1/cases/${caseId}/findings`, op, legacyInput);
+      assert.equal(legacyResponse.statusCode, 200, legacyResponse.body);
+      const legacy = legacyResponse.json<HostedFinding>();
+      assert.ok(Value.Check(FindingView, contractFinding(legacy)));
+      for (const key of [
+        'impact', 'time_window', 'supported_mappings', 'affected_parties',
+        'response', 'remaining_obligations', 'owner_principal_id', 'owner_label',
+      ]) {
+        assert.equal(Object.hasOwn(legacy, key), false, key);
+      }
+      assert.equal(legacy.authored_by_label, 'Orla E');
+
+      const elevationInput: FindingInput = {
+        ...legacyInput,
+        request_id: 'elevation-1',
+        impact: 'One supplier payment could be misdirected during Finance review.',
+        time_window: { start: '2026-12-20T08:00:00.000Z', end: null },
+        supported_mappings: [{
+          framework: 'attack-enterprise', release: 'v20.1',
+          technique_id: 'T1565', tactic_id: 'TA0040',
+          evidence_refs: [obs.ref],
+          why: 'Finance readback shows the invoice amount was changed after approval.',
+        }],
+        affected_parties: [
+          { name: 'Copperline Org A', kind: 'organization', detail: 'Invoice owner' },
+          { name: 'Northwind Supplies', kind: 'supplier' },
+        ],
+        response: {
+          summary: 'Analyst recorded the requested response without claiming execution.',
+          action_ids: [],
+        },
+        remaining_obligations: [
+          {
+            summary: 'Finance confirms whether the payee change request was approved.',
+            owner_principal_id: opMe.principal_id,
+            due_at: '2026-12-22T06:00:00.000Z',
+          },
+          {
+            summary: 'Owner and due time are not yet recorded.',
+            owner_principal_id: null,
+            due_at: null,
+          },
+        ],
+        owner_principal_id: ownerMe.principal_id,
+      };
+      const createdResponse = await post(`/api/v1/cases/${caseId}/findings`, op, elevationInput);
+      assert.equal(createdResponse.statusCode, 200, createdResponse.body);
+      assert.equal(createdResponse.headers['cache-control'], 'no-store');
+      const created = createdResponse.json<HostedFinding>();
+      assert.ok(Value.Check(FindingView, contractFinding(created)),
+        `finding contract: ${JSON.stringify(contractFinding(created))}`);
+      assert.equal(created.impact, elevationInput.impact);
+      assert.deepEqual(created.time_window, elevationInput.time_window);
+      assert.deepEqual(created.supported_mappings, elevationInput.supported_mappings);
+      assert.deepEqual(created.affected_parties, elevationInput.affected_parties);
+      assert.deepEqual(created.response, elevationInput.response);
+      assert.deepEqual(created.remaining_obligations, elevationInput.remaining_obligations);
+      assert.equal(created.owner_principal_id, ownerMe.principal_id);
+      assert.equal(created.owner_label, 'Owen O');
+      assert.equal(created.authored_by, opMe.principal_id);
+      assert.equal(created.authored_by_label, 'Orla E');
+      assert.equal(createdResponse.body.includes('orla.elevation@zoltra.test'), false);
+      assert.equal(createdResponse.body.includes('zoltra-elevation-1'), false);
+
+      const findingsCount = async () => (await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM p10_findings WHERE lab_id=$1 AND case_id=$2::uuid',
+        [HOSTED_LAB, caseId])).rows[0]!.n;
+      assert.equal(await findingsCount(), 2);
+      const retried = await post(`/api/v1/cases/${caseId}/findings`, op, elevationInput);
+      assert.equal(retried.statusCode, 200, retried.body);
+      assert.deepEqual(retried.json(), created);
+      assert.equal(await findingsCount(), 2);
+
+      const readResponse = await get(`/api/v1/cases/${caseId}/findings`, viewer);
+      assert.equal(readResponse.statusCode, 200, readResponse.body);
+      const read = readResponse.json<HostedFindingsRead>();
+      const readContract = {
+        v: read.v, lab_id: read.lab_id, case_id: read.case_id,
+        findings: read.findings.map(contractFinding),
+      };
+      assert.ok(Value.Check(FindingsRead, readContract),
+        `findings contract: ${JSON.stringify(readContract)}`);
+      assert.equal(read.findings.length, 2);
+      assert.deepEqual(read.findings.find((item) => item.finding_id === legacy.finding_id), legacy);
+      assert.deepEqual(read.findings.find((item) => item.finding_id === created.finding_id), created);
+      assert.deepEqual(read.labels, {
+        [opMe.principal_id]: 'Orla E',
+        [ownerMe.principal_id]: 'Owen O',
+      });
+      assert.equal(readResponse.body.includes('orla.elevation@zoltra.test'), false);
+      assert.equal(readResponse.body.includes('zoltra-elevation-1'), false);
+
+      // The same mixed case stays readable through the existing closed manual v1
+      // reader while the hosted read above keeps every elevation field.
+      const manual = manualApi(
+        store, { labId: HOSTED_LAB, principalId: viewerMe.principal_id },
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, new Intervene({ pool }),
+      );
+      try {
+        const manualClientSource = readFileSync(
+          new URL('../../../apps/web/manual-client.js', import.meta.url), 'utf8');
+        const requested: string[] = [];
+        const fetchStub = async (path: string, init?: Record<string, unknown>) => {
+          requested.push(path);
+          const reply = await manual.inject({
+            method: init?.method === 'POST' ? 'POST' : 'GET',
+            url: path,
+            ...(typeof init?.body === 'string' ? { payload: init.body } : {}),
+          });
+          return { status: reply.statusCode, json: async () => reply.json<unknown>() };
+        };
+        const createManualClient = runInNewContext(
+          `${manualClientSource}\n;createManualClient`,
+          {
+            document: {
+              head: {
+                querySelectorAll: (selector: string) => selector === 'meta[name="ares-test-profile"]'
+                  ? [{ content: 'p05b-manual' }] : [],
+              },
+            },
+            location: { origin: 'http://ares.p05b.test' },
+            fetch: fetchStub,
+            URLSearchParams,
+            crypto: globalThis.crypto,
+          },
+        ) as () => {
+          findings(caseId: string): Promise<
+            { ok: true; value: { findings: Array<{ finding_id: string }> } }
+            | { ok: false; kind: string }
+          >;
+        } | null;
+        const reader = createManualClient();
+        assert.ok(reader);
+        const manualRead = await reader.findings(caseId);
+        if (!manualRead.ok) {
+          assert.fail(`existing manual reader rejected the mixed case: ${manualRead.kind}`);
+        }
+        assert.deepEqual(requested, [`/api/v1/cases/${caseId}/findings`]);
+        assert.deepEqual(
+          manualRead.value.findings.map((item) => item.finding_id).sort(),
+          [legacy.finding_id, created.finding_id].sort(),
+        );
+      } finally {
+        await manual.close();
+      }
+
+      const caseRead = await get(`/api/v1/cases/${caseId}`, viewer);
+      assert.equal(caseRead.statusCode, 200, caseRead.body);
+      const caseBody = caseRead.json<{ case: { revision: number }; changes: unknown[] }>();
+      assert.equal(caseBody.case.revision, 0);
+      assert.equal(caseBody.changes.length, 1);
+
+      const bad = (requestId: string, overrides: Record<string, unknown>) => ({
+        ...elevationInput, request_id: requestId, ...overrides,
+      });
+      for (const [requestId, overrides, error] of [
+        ['elevation-bad-window', {
+          time_window: { start: '2026-12-20T09:00:00.000Z', end: '2026-12-20T08:00:00.000Z' },
+        }, 'invalid_time_window'],
+        ['elevation-bad-date', {
+          time_window: { start: '2026-02-30T00:00:00.000Z', end: null },
+        }, 'invalid_time_window'],
+        ['elevation-bad-mapping', {
+          supported_mappings: [{
+            framework: 'attack-enterprise', release: 'v20.1',
+            technique_id: 'T9999', tactic_id: 'TA0040',
+            evidence_refs: [obs.ref], why: 'Unsupported technique.',
+          }],
+        }, 'invalid_mapping'],
+        ['elevation-bad-action', {
+          response: { summary: 'Unknown action.', action_ids: ['act-missing'] },
+        }, 'invalid_action_ref'],
+        ['elevation-bad-owner', { owner_principal_id: 'ghost' }, 'invalid_owner'],
+        ['elevation-bad-extra', {
+          affected_parties: [{ name: 'Copperline Org A', extra: true }],
+        }, 'invalid_contract'],
+      ] as const) {
+        const response = await post(`/api/v1/cases/${caseId}/findings`, op, bad(requestId, overrides));
+        assert.equal(response.statusCode, 422, `${requestId} ${response.body}`);
+        assert.deepEqual(response.json(), { error });
+      }
+      const viewerWrite = await post(`/api/v1/cases/${caseId}/findings`, viewer,
+        bad('elevation-viewer', {}));
+      assert.equal(viewerWrite.statusCode, 403, viewerWrite.body);
+      assert.deepEqual(viewerWrite.json(), { error: 'membership_required' });
+      assert.equal(await findingsCount(), 2);
     } finally {
       await hosted.close();
     }

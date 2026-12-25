@@ -10,7 +10,7 @@ import {
 } from '../../packages/contracts/p08.js';
 import {
   ActionStateView, CaseStateView, ChatMessageView, ConversationRead, DraftView, FindingsRead,
-  FindingView, GrantHistoryRead, HandoffOpenCase, HandoffView, HandoffsRead, PrecedentHistoryRead,
+  FindingsReadV1, FindingView, GrantHistoryRead, HandoffOpenCase, HandoffView, HandoffsRead, PrecedentHistoryRead,
   PrecedentMatchView, PrecedentPreview, PrecedentView, PrecedentsRead, TakeoverView,
   type DraftInput, type FindingInput, type HandoffInput, type PrecedentCheckInput,
   type PrecedentInput, type PrecedentPreviewInput, type PrecedentRevisionInput,
@@ -1339,6 +1339,226 @@ test('P10 backend: intervene, save context, findings, chat, drafts, handoff, sta
       await refuse(analyst, {
         method: 'POST', url: '/api/v1/findings/bad%21id/corrections', payload: correctionInput,
       }, 422, 'invalid_contract');
+    });
+
+    await t.test('finding elevation: same-case record carries explicit impact, window, mappings, parties, response, obligations and owner', async () => {
+      const caseId = caseG.snapshot.case_id;
+      const responseAction = await call<ActionView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/requests`,
+        payload: holdInput(erp, 'p10-elevation-response-action', caseId, 0, 'PI-WIDE-0004'),
+      }, 200);
+      const beforeCase = await readCase(reader, caseId);
+      const actionStatus = async () => (await pool.query<{ status: string }>(
+        'SELECT status FROM p08_actions WHERE lab_id=$1 AND action_id=$2',
+        ['copperline', responseAction.action_id])).rows[0]?.status;
+      const beforeActionStatus = await actionStatus();
+      const findingCount = async () => (await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM p10_findings WHERE lab_id=$1 AND case_id=$2::uuid',
+        ['copperline', caseId])).rows[0]!.n;
+      const beforeCount = await findingCount();
+      const elevation: FindingInput = {
+        v: '1.0', request_id: 'p10-finding-elevation-1',
+        subject: 'Elevated: changed supplier payee on PI-WIDE-0004',
+        observed_behavior: 'Approval evidence names a different payee than the current invoice record.',
+        severity: 'high',
+        why: 'Paying the changed payee could divert a supplier payment.',
+        contrary_evidence: ['Finance confirmed the supplier change request is still under review.'],
+        uncertainty: 'The invoice may be legitimately updated after the approval was recorded.',
+        evidence_refs: [caseG.ref],
+        impact: 'One supplier payment of USD 1,200.00 could be misdirected while Finance reviews the change.',
+        time_window: { start: '2026-12-22T04:15:00.000Z', end: '2026-12-22T04:45:00.000Z' },
+        supported_mappings: [{
+          framework: 'attack-enterprise', release: 'v20.1',
+          technique_id: 'T1565', tactic_id: 'TA0040',
+          evidence_refs: [caseG.ref],
+          why: 'Finance readback shows the invoice amount was changed after approval.',
+        }, {
+          framework: 'atlas', release: 'v2026.11',
+          technique_id: 'AML.T0040', tactic_id: 'AML.TA0000',
+          evidence_refs: [caseG.ref],
+          why: 'An analyst recorded the corresponding AI model access mapping.',
+        }],
+        affected_parties: [
+          { name: 'Copperline Org A', kind: 'organization', detail: 'Invoice owner' },
+          { name: 'Northwind Supplies', kind: 'supplier' },
+        ],
+        response: {
+          summary: 'Requested one invoice hold while Finance reviews the changed payee.',
+          action_ids: [responseAction.action_id],
+        },
+        remaining_obligations: [
+          {
+            summary: 'Finance confirms whether the payee change request was approved.',
+            owner_principal_id: 'operator2',
+            due_at: '2026-12-22T06:00:00.000Z',
+          },
+          {
+            summary: 'Recheck the held invoice against the original supplier record.',
+            owner_principal_id: null,
+            due_at: null,
+          },
+        ],
+        owner_principal_id: 'operator2',
+      };
+      const created = await call<FindingView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`, payload: elevation,
+      }, 200);
+      assert.ok(Value.Check(FindingView, created));
+      assert.equal(created.authored_by, 'analyst');
+      assert.equal(created.owner_principal_id, 'operator2');
+      assert.equal(created.impact, elevation.impact);
+      assert.deepEqual(created.time_window, elevation.time_window);
+      assert.deepEqual(created.supported_mappings, elevation.supported_mappings);
+      assert.deepEqual(created.affected_parties, elevation.affected_parties);
+      assert.deepEqual(created.response, elevation.response);
+      assert.deepEqual(created.remaining_obligations, elevation.remaining_obligations);
+      assert.deepEqual(created.evidence_refs, [caseG.ref]);
+      assert.equal(created.corrects_finding_id, null);
+      assert.deepEqual(created.correction_ids, []);
+      assert.equal(await findingCount(), beforeCount + 1);
+      assert.deepEqual(await call<FindingView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`, payload: elevation,
+      }, 200), created);
+      assert.equal(await findingCount(), beforeCount + 1);
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: { ...elevation, impact: 'A different impact under the same request id.' },
+      }, 409, 'request_conflict');
+
+      const elevationKeys = [
+        'impact', 'time_window', 'supported_mappings', 'affected_parties',
+        'response', 'remaining_obligations', 'owner_principal_id',
+      ] as const;
+      const listed = await call<FindingsReadV1>(reader, `/api/v1/cases/${caseId}/findings`, 200);
+      assert.ok(Value.Check(FindingsReadV1, listed));
+      assert.equal(listed.findings.length, beforeCount + 1);
+      const listedElevated = listed.findings.find((item) => item.finding_id === created.finding_id);
+      assert.ok(listedElevated);
+      assert.equal(Object.keys(listedElevated).length, 15);
+      assert.equal(listedElevated.subject, elevation.subject);
+      assert.equal(listedElevated.severity, elevation.severity);
+      assert.equal(listedElevated.authored_by, 'analyst');
+      assert.equal(listedElevated.corrects_finding_id, null);
+      assert.deepEqual(listedElevated.correction_ids, []);
+      const prior = listed.findings.find((item) => item.finding_id === findingId);
+      assert.ok(prior);
+      for (const key of elevationKeys) {
+        assert.equal(Object.hasOwn(prior, key), false, key);
+        assert.equal(Object.hasOwn(listedElevated, key), false, key);
+      }
+      assert.equal(prior.severity, 'high');
+      assert.equal(prior.observed_behavior,
+        'Approval evidence names a different payee than the current invoice record.');
+      assert.equal(prior.correction_ids.length, 1);
+      assert.equal(prior.authored_by, 'analyst');
+
+      // The complete elevated record stays on the same stored history for the
+      // hosted elevation path; the manual v1 list projects only the old shape.
+      const full = await intervene.findingsForCase(operator, caseId);
+      assert.ok(Value.Check(FindingsRead, full));
+      assert.equal(full.findings.length, beforeCount + 1);
+      assert.deepEqual(full.findings.find((item) => item.finding_id === created.finding_id), created);
+      assert.deepEqual(full.findings.find((item) => item.finding_id === findingId), prior);
+
+      const afterCase = await readCase(reader, caseId);
+      assert.equal(afterCase.case.revision, beforeCase.case.revision);
+      assert.equal(afterCase.case.owner, beforeCase.case.owner);
+      assert.equal(afterCase.changes.length, beforeCase.changes.length);
+      assert.equal(await actionStatus(), beforeActionStatus);
+
+      const base = (requestId: string, overrides: Record<string, unknown>) => ({
+        ...elevation, request_id: requestId, ...overrides,
+      });
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-window-order', {
+          time_window: { start: '2026-12-22T05:00:00.000Z', end: '2026-12-22T04:00:00.000Z' },
+        }),
+      }, 422, 'invalid_time_window');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-window-date', {
+          time_window: { start: '2026-02-30T00:00:00.000Z', end: null },
+        }),
+      }, 422, 'invalid_time_window');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-mapping-release', {
+          supported_mappings: [{
+            framework: 'attack-enterprise', release: 'v1.0',
+            technique_id: 'T1565', tactic_id: 'TA0040',
+            evidence_refs: [caseG.ref], why: 'Wrong release.',
+          }],
+        }),
+      }, 422, 'invalid_mapping');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-mapping-tactic', {
+          supported_mappings: [{
+            framework: 'attack-enterprise', release: 'v20.1',
+            technique_id: 'T1565', tactic_id: 'TA0001',
+            evidence_refs: [caseG.ref], why: 'Tactic does not belong to the technique.',
+          }],
+        }),
+      }, 422, 'invalid_mapping');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-mapping-evidence', {
+          supported_mappings: [{
+            framework: 'attack-enterprise', release: 'v20.1',
+            technique_id: 'T1565', tactic_id: 'TA0040',
+            evidence_refs: ['00000000-0000-0000-0000-000000000000'], why: 'Uncited evidence.',
+          }],
+        }),
+      }, 422, 'invalid_mapping');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-action-missing', {
+          response: { summary: 'Unknown action.', action_ids: ['act-missing'] },
+        }),
+      }, 422, 'invalid_action_ref');
+      const otherAction = (await pool.query<{ action_id: string }>(`
+        SELECT action_id FROM p08_actions
+        WHERE lab_id='copperline' AND case_id <> $1::uuid ORDER BY created_at LIMIT 1`,
+      [caseId])).rows[0];
+      assert.ok(otherAction);
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-action-other-case', {
+          response: { summary: 'Action belongs to another case.', action_ids: [otherAction.action_id] },
+        }),
+      }, 422, 'invalid_action_ref');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-owner-missing', { owner_principal_id: 'ghost' }),
+      }, 422, 'invalid_owner');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-obligation-owner', {
+          remaining_obligations: [{ summary: 'Unknown owner.', owner_principal_id: 'ghost', due_at: null }],
+        }),
+      }, 422, 'invalid_owner');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-obligation-date', {
+          remaining_obligations: [{
+            summary: 'Invalid calendar date.', owner_principal_id: null,
+            due_at: '2026-02-30T00:00:00.000Z',
+          }],
+        }),
+      }, 422, 'invalid_obligation');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-extra', {
+          time_window: { start: '2026-12-22T04:00:00.000Z', end: null, extra: true },
+        }),
+      }, 422, 'invalid_contract');
+      await refuse(reader, {
+        method: 'POST', url: `/api/v1/cases/${caseId}/findings`,
+        payload: base('p10-finding-elevation-viewer', {}),
+      }, 403, 'membership_required');
+      assert.equal(await findingCount(), beforeCount + 1);
+      assert.equal(await actionStatus(), beforeActionStatus);
     });
 
     let waitingActionId = '';

@@ -2438,38 +2438,56 @@ export async function createHostedApp(options: HostedAppOptions) {
     if (!Value.Check(FindingView, finding)) {
       return reply.code(500).send({ error: 'hosted_operation_failed' });
     }
-    const labels = await labelsFor(actor.labId, [finding.authored_by]);
+    const labelIds = [
+      finding.authored_by,
+      ...(finding.owner_principal_id ? [finding.owner_principal_id] : []),
+    ];
+    const labels = await labelsFor(actor.labId, labelIds);
     return reply.send({
       ...finding,
       authored_by_label: labels[finding.authored_by] ?? fallbackMemberLabel(finding.authored_by),
+      ...(finding.owner_principal_id
+        ? { owner_label: labels[finding.owner_principal_id] ?? fallbackMemberLabel(finding.owner_principal_id) }
+        : {}),
     });
   });
 
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/findings', async (req, reply) => {
     const actor = await requireActor(req, reply);
     if (!actor) return;
-    const response = await actorApi(actor).inject({
-      method: 'GET', url: `/api/v1/cases/${encodeURIComponent(req.params.id)}/findings`,
-    });
-    reply.code(response.statusCode).header('Cache-Control', 'no-store');
-    if (response.statusCode !== 200) {
-      for (const [key, value] of Object.entries(response.headers)) {
-        if (key.toLowerCase() === 'set-cookie' || value === undefined) continue;
-        reply.header(key, value as string | string[]);
-      }
-      return reply.send(response.rawPayload);
+    reply.header('Cache-Control', 'no-store');
+    if (!Value.Check(Id, req.params.id)) {
+      return reply.code(422).send({ error: 'invalid_contract' });
     }
-    const body = response.json<unknown>();
+    // Hosted reads stay on the complete finding record; the manual v1 route
+    // projects elevation fields out for its existing closed readers.
+    let body: FindingsRead;
+    try {
+      body = await intervene.findingsForCase(
+        { labId: actor.labId, principalId: actor.principalId }, req.params.id);
+    } catch (error) {
+      if (error instanceof Rejection) return rejectionReply(reply, error);
+      return reply.code(500).send({ error: 'manual_operation_failed' });
+    }
     if (!Value.Check(FindingsRead, body)) {
       return reply.code(500).send({ error: 'hosted_operation_failed' });
     }
-    const labels = await labelsFor(actor.labId, body.findings.map((finding) => finding.authored_by));
+    const labelIds = body.findings.flatMap((finding) => [
+      finding.authored_by,
+      ...(finding.owner_principal_id ? [finding.owner_principal_id] : []),
+      ...(finding.remaining_obligations ?? [])
+        .flatMap((obligation) => obligation.owner_principal_id ? [obligation.owner_principal_id] : []),
+    ]);
+    const labels = await labelsFor(actor.labId, labelIds);
     return reply.send({
       ...body,
       labels,
       findings: body.findings.map((finding) => ({
         ...finding,
         authored_by_label: labels[finding.authored_by] ?? fallbackMemberLabel(finding.authored_by),
+        ...(finding.owner_principal_id
+          ? { owner_label: labels[finding.owner_principal_id] ?? fallbackMemberLabel(finding.owner_principal_id) }
+          : {}),
       })),
     });
   });

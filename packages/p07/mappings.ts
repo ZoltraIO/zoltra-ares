@@ -165,6 +165,20 @@ export function techniqueRef(
   return technique ? objectRef(technique, pinFor(framework).source_url) : null;
 }
 
+// True only when the framework release is the pinned release and the technique
+// and tactic exist in that pinned catalog with the tactic belonging to the
+// technique. Shared by finding elevation validation so a recorded mapping never
+// claims a catalog object the pinned release does not support.
+export function catalogMappingSupported(
+  framework: MappingProposal['framework'], release: string,
+  techniqueId: string, tacticId: string,
+): boolean {
+  if (release !== pinFor(framework).release) return false;
+  const technique = techniquesByFramework[framework].get(techniqueId);
+  const tactic = tacticsByFramework[framework].get(tacticId);
+  return Boolean(technique && tactic && technique.tactics.includes(tactic.id));
+}
+
 export function resolveProposal(
   behavior: ObservedBehaviorFixture,
   proposal: MappingProposal,

@@ -35,8 +35,9 @@ import { CaseBillingRead, ChargeInput, ChargeView, P09Id } from '../../packages/
 import type { PaymentBridge } from '../../packages/p09/bridge.js';
 import {
   ActionStateView, CaseStateView, ChatMessageInput, ChatMessageView, ConversationQuery,
-  ConversationRead, DraftInput, DraftsQuery, DraftsRead, DraftView, FindingInput, FindingView,
-  FindingsRead, GrantHistoryRead, HandoffAckInput, HandoffInput, HandoffView, HandoffsRead,
+  ConversationRead, DraftInput, DraftsQuery, DraftsRead, DraftView, FindingInput,
+  FindingV1View, FindingView, FindingsReadV1, GrantHistoryRead, HandoffAckInput, HandoffInput,
+  HandoffView, HandoffsRead,
   PrecedentCheckInput, PrecedentHistoryRead, PrecedentInput, PrecedentMatchView, PrecedentPreview,
   PrecedentPreviewInput, PrecedentRevisionInput, PrecedentRevokeInput, PrecedentView, PrecedentsRead,
   TakeoverInput, TakeoverView,
@@ -46,6 +47,20 @@ import type { Inquiries } from '../../packages/p06/inquiries.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 const CaseChange = Type.Union([ResolveCase, AttachEvidence]);
+
+// Manual v1 reads keep the original closed Finding shape. Elevation facts stay
+// on the stored record and FindingView; projecting them out here keeps old
+// exact-key manual clients readable across mixed legacy and elevated histories.
+function findingV1View(finding: FindingView): FindingV1View {
+  return {
+    v: finding.v, lab_id: finding.lab_id, finding_id: finding.finding_id, case_id: finding.case_id,
+    subject: finding.subject, observed_behavior: finding.observed_behavior, severity: finding.severity,
+    why: finding.why, contrary_evidence: finding.contrary_evidence,
+    uncertainty: finding.uncertainty, evidence_refs: finding.evidence_refs,
+    authored_by: finding.authored_by, recorded_at: finding.recorded_at,
+    corrects_finding_id: finding.corrects_finding_id, correction_ids: finding.correction_ids,
+  };
+}
 
 // Identity is selected by the local process owner, not a request header or payload.
 // Only in-process injection is exposed; this is not a hosted authentication adapter.
@@ -330,8 +345,14 @@ export function manualApi(
     { schema: { params, body: FindingInput, response: { 200: FindingView } } },
     (req) => needIntervene().createFinding(identity, req.params.id, req.body));
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/findings',
-    { schema: { params, response: { 200: FindingsRead } } },
-    (req) => needIntervene().findingsForCase(identity, req.params.id));
+    { schema: { params, response: { 200: FindingsReadV1 } } },
+    async (req) => {
+      const read = await needIntervene().findingsForCase(identity, req.params.id);
+      return {
+        v: read.v, lab_id: read.lab_id, case_id: read.case_id,
+        findings: read.findings.map(findingV1View),
+      };
+    });
   app.post<{ Params: { id: string }; Body: FindingInput }>('/api/v1/findings/:id/corrections',
     { schema: { params: grantParams, body: FindingInput, response: { 200: FindingView } } },
     (req) => needIntervene().correctFinding(identity, req.params.id, req.body));

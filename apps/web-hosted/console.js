@@ -960,10 +960,24 @@ function businessEffect(item, obligation, protection) {
   return "The invoice still showed a hold when that was found, but its details had changed. Don't assume payment is stopped.";
 }
 
-// The ERP read has no currency, so none is shown.
+// An ERP read records two currencies: one for the invoice total and one for the
+// amount left to pay. They can differ, so neither ever stands in for the other.
+const READ_CURRENCY = { outstanding_amount: 'outstanding_currency', grand_total: 'currency' };
+
+// An amount with the currency code recorded for it, or a plain note that none was.
+function amountIn(value, currency) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'not recorded';
+  const digits = currency ? minorDigits(currency) : 2;
+  const number = value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: Math.max(digits, 3) });
+  return currency ? `${number} ${currency}` : `${number} (currency not recorded)`;
+}
+
+function readAmount(read, key) {
+  return amountIn(read[key], read[READ_CURRENCY[key]]);
+}
+
 function outstanding(read) {
-  const value = read ? Number(read.outstanding_amount) : NaN;
-  return Number.isFinite(value) && value > 0 ? value.toLocaleString('en-US', { minimumFractionDigits: 2 }) : '';
+  return read && read.outstanding_amount > 0 ? readAmount(read, 'outstanding_amount') : '';
 }
 
 function currentStateBlock(item, obligation, all, caseState, { owner = null } = {}) {
@@ -1158,13 +1172,6 @@ async function claimObservation(ref, page) {
   window.location.hash = `#/cases/${encodeURIComponent(result.data.case_id)}`;
 }
 
-function money(amount) {
-  const value = Number(amount);
-  if (!Number.isFinite(value)) return '';
-  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' }).format(value); }
-  catch { return `${value.toFixed(2)} USD`; }
-}
-
 function latestLapse(obligation) {
   const list = Array.isArray(obligation.owner_notifications) ? obligation.owner_notifications : [];
   return list.slice().reverse().find((item) => item.kind === 'protection_lapsed') || null;
@@ -1274,9 +1281,9 @@ function obligationDetail(obligation, all) {
     el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
     el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effect.reason ? `, ${plainText(effect.reason)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
     el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
-    el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - outstanding ${money(after.outstanding_amount)}` : 'Not confirmed yet' }),
+    el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}` : 'Not confirmed yet' }),
     currentInvoice ? el('dt', { text: 'Invoice now' }) : null,
-    currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - outstanding ${money(currentInvoice.outstanding_amount)}` }) : null,
+    currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(currentInvoice, 'outstanding_amount')}` }) : null,
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
     el('dt', { text: 'Recheck' }), el('dd', { text: `${plainText(recorded.last_result) || 'not run'}${conflict ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
     el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}.` : 'None recorded yet' }),
@@ -3613,8 +3620,16 @@ const READ_FIELDS = {
 function readChanges(before, after) {
   if (!before || !after) return [];
   const shown = (value) => (value === true ? 'yes' : value === false ? 'no' : value === null || value === undefined || value === '' ? 'not recorded' : String(value));
-  return Object.keys(READ_FIELDS).filter((key) => before[key] !== after[key])
-    .map((key) => `${READ_FIELDS[key]}: ${shown(before[key])}, then ${shown(after[key])}.`);
+  return Object.keys(READ_FIELDS).map((key) => {
+    const unit = READ_CURRENCY[key];
+    if (before[key] === after[key] && (!unit || before[unit] === after[unit])) return null;
+    if (!unit) return `${READ_FIELDS[key]}: ${shown(before[key])}, then ${shown(after[key])}.`;
+    // The same number with one currency missing doesn't show that anything changed.
+    if (before[key] === after[key] && !(before[unit] && after[unit])) {
+      return `${READ_FIELDS[key]}: ${amountIn(after[key], after[unit] || before[unit])} in the ${after[unit] ? 'later' : 'earlier'} read. The ${after[unit] ? 'earlier' : 'later'} read has the same number, but its currency wasn't recorded.`;
+    }
+    return `${READ_FIELDS[key]}: ${readAmount(before, key)}, then ${readAmount(after, key)}.`;
+  }).filter(Boolean);
 }
 
 function spanText(from, to) {
@@ -3990,7 +4005,8 @@ function recordDifferences(records) {
       if (amount) note('amount', amount, record);
       for (const [key, value] of Object.entries(record.facts && typeof record.facts === 'object' ? record.facts : {})) {
         if (!ITEM_FACTS.includes(key) || !['string', 'number', 'boolean'].includes(typeof value)) continue;
-        if (key === 'outstanding_amount_minor') note('left to pay', formatAmount({ facts: { amount_minor: value, currency: record.facts.currency } }) || String(value), record);
+        // Stored in hundredths. The record's currency is for the invoice total, not for this.
+        if (key === 'outstanding_amount_minor') note('left to pay', /^\d+$/.test(value) ? amountIn(Number(value) / 100) : String(value), record);
         else note(plainText(key), String(value), record);
       }
     }

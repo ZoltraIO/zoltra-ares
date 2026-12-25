@@ -150,6 +150,14 @@ export const CaseDecisionConflict = Type.Union([
   CaseRevisionConflict,
   Type.Object({ error: Type.Literal('request_conflict') }, Closed),
 ]);
+export const CaseExistsConflict = Type.Object({
+  error: Type.Literal('case_exists_for_evidence'),
+  current: CaseSnapshot,
+}, Closed);
+export const CaseOpenConflict = Type.Union([
+  CaseExistsConflict,
+  Type.Object({ error: Type.Literal('request_conflict') }, Closed),
+]);
 const Empty = Type.Array(Id, { maxItems: 0 });
 const Seq = Type.Integer({ minimum: 1, maximum: 2147483647 });
 export const ObserveGapState = Type.Union([
@@ -239,6 +247,8 @@ export type ResolveCase = Static<typeof ResolveCase>;
 export type TakeoverCase = Static<typeof TakeoverCase>;
 export type CaseRead = Static<typeof CaseRead>;
 export type CaseRevisionConflict = Static<typeof CaseRevisionConflict>;
+export type CaseExistsConflict = Static<typeof CaseExistsConflict>;
+export type CaseOpenConflict = Static<typeof CaseOpenConflict>;
 export type ObserveGapState = Static<typeof ObserveGapState>;
 export type ObserveGap = Static<typeof ObserveGap>;
 export type ObservePacket = Static<typeof ObservePacket>;

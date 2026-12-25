@@ -13,6 +13,10 @@ export class StaleDecision extends Rejection {
   constructor(readonly current: CaseSnapshot) { super(409, 'case_revision_conflict'); }
 }
 
+export class ExistingCase extends Rejection {
+  constructor(readonly current: CaseSnapshot) { super(409, 'case_exists_for_evidence'); }
+}
+
 export type Member = { labId: string; principalId: string };
 export type Connector = { labId: string; connectorId: string };
 
@@ -248,6 +252,12 @@ export class Store {
 
       let row: CaseRow;
       if ('evidence_ref' in body) {
+        // The lab row lock above serializes opens, so this sees any committed
+        // case for the record before inserting a new one.
+        const { rows: [existing] } = await db.query<CaseRow>(
+          'SELECT * FROM cases WHERE lab_id=$1 AND evidence_ref::text=$2 ORDER BY case_id LIMIT 1',
+          [actor.labId, body.evidence_ref]);
+        if (existing) throw new ExistingCase(snapshot(existing));
         const { rows: [created] } = await db.query<CaseRow>(`
           INSERT INTO cases(lab_id,case_id,org_id,source,native_invoice_id,evidence_ref,owner)
           SELECT lab_id,$3,org_id,source,native_invoice_id,ref,$4 FROM observations

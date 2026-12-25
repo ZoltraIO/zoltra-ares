@@ -17,6 +17,7 @@ import {
   PrecedentView, PrecedentsRead, TakeoverInput, TakeoverRecord, TakeoverView,
   type PrecedentAuthorityEffect, type PrecedentCaseSummary, type PrecedentRestriction,
 } from '../contracts/p10.js';
+import { catalogMappingSupported } from '../p07/mappings.js';
 import { Rejection, StaleDecision, type Member } from '../core/store.js';
 
 const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
@@ -970,6 +971,56 @@ export class Intervene {
     if (rows.length !== new Set(refs).size) throw new Rejection(422, 'invalid_evidence_ref');
   }
 
+  // Optional §16C elevation facts are validated against existing records the
+  // author explicitly names: the pinned P07 catalogs, observations cited by the
+  // finding, same-case p08_actions and active lab memberships. Validation never
+  // fills an omitted field, changes an action or grants authority.
+  private async validateElevation(
+    db: PoolClient, labId: string, caseId: string, input: FindingInput,
+  ): Promise<void> {
+    if (input.time_window) {
+      const { start, end } = input.time_window;
+      if (!isUtc(start) || (end !== null && !isUtc(end)) ||
+          (end !== null && Date.parse(end) < Date.parse(start))) {
+        throw new Rejection(422, 'invalid_time_window');
+      }
+    }
+    if (input.supported_mappings) {
+      const cited = new Set(input.evidence_refs);
+      for (const mapping of input.supported_mappings) {
+        if (!catalogMappingSupported(
+          mapping.framework, mapping.release, mapping.technique_id, mapping.tactic_id) ||
+            !mapping.evidence_refs.every((ref) => cited.has(ref))) {
+          throw new Rejection(422, 'invalid_mapping');
+        }
+      }
+    }
+    if (input.response && input.response.action_ids.length) {
+      const ids = input.response.action_ids;
+      const { rows } = await db.query<{ action_id: string }>(`
+        SELECT action_id FROM p08_actions
+        WHERE lab_id=$1 AND case_id=$2::uuid AND action_id = ANY($3::text[])`,
+      [labId, caseId, ids]);
+      if (rows.length !== new Set(ids).size) throw new Rejection(422, 'invalid_action_ref');
+    }
+    const ownerIds = new Set<string>();
+    if (input.owner_principal_id !== undefined) ownerIds.add(input.owner_principal_id);
+    for (const obligation of input.remaining_obligations ?? []) {
+      if (obligation.due_at !== null && !isUtc(obligation.due_at)) {
+        throw new Rejection(422, 'invalid_obligation');
+      }
+      if (obligation.owner_principal_id !== null) ownerIds.add(obligation.owner_principal_id);
+    }
+    if (ownerIds.size) {
+      const ids = [...ownerIds];
+      const { rows } = await db.query<{ principal_id: string }>(`
+        SELECT principal_id FROM memberships
+        WHERE lab_id=$1 AND principal_id = ANY($2::text[]) AND revoked_at IS NULL`,
+      [labId, ids]);
+      if (rows.length !== ids.length) throw new Rejection(422, 'invalid_owner');
+    }
+  }
+
   private findingView(row: {
     lab_id: string; finding_id: string; case_id: string; corrects_finding_id: string | null;
     body: FindingView; correction_ids: string[];
@@ -1030,6 +1081,7 @@ export class Intervene {
       const current = await this.caseFor(db, actor.labId, caseId);
       if (!current) throw new Rejection(404, 'case_not_found');
       await this.validateEvidenceRefs(db, actor.labId, input.evidence_refs);
+      await this.validateElevation(db, actor.labId, caseId, input);
       const at = this.now();
       const findingId = `fnd-${randomUUID()}`;
       const body: FindingView = {
@@ -1037,6 +1089,34 @@ export class Intervene {
         subject: input.subject, observed_behavior: input.observed_behavior, severity: input.severity,
         why: input.why, contrary_evidence: [...input.contrary_evidence],
         uncertainty: input.uncertainty, evidence_refs: [...input.evidence_refs],
+        ...(input.impact !== undefined ? { impact: input.impact } : {}),
+        ...(input.time_window !== undefined ? {
+          time_window: { start: input.time_window.start, end: input.time_window.end },
+        } : {}),
+        ...(input.supported_mappings !== undefined ? {
+          supported_mappings: input.supported_mappings.map((mapping) => ({
+            framework: mapping.framework, release: mapping.release,
+            technique_id: mapping.technique_id, tactic_id: mapping.tactic_id,
+            evidence_refs: [...mapping.evidence_refs], why: mapping.why,
+          })),
+        } : {}),
+        ...(input.affected_parties !== undefined ? {
+          affected_parties: input.affected_parties.map((party) => ({
+            name: party.name,
+            ...(party.kind !== undefined ? { kind: party.kind } : {}),
+            ...(party.detail !== undefined ? { detail: party.detail } : {}),
+          })),
+        } : {}),
+        ...(input.response !== undefined ? {
+          response: { summary: input.response.summary, action_ids: [...input.response.action_ids] },
+        } : {}),
+        ...(input.remaining_obligations !== undefined ? {
+          remaining_obligations: input.remaining_obligations.map((obligation) => ({
+            summary: obligation.summary, owner_principal_id: obligation.owner_principal_id,
+            due_at: obligation.due_at,
+          })),
+        } : {}),
+        ...(input.owner_principal_id !== undefined ? { owner_principal_id: input.owner_principal_id } : {}),
         authored_by: actor.principalId, recorded_at: at,
         corrects_finding_id: correctsFindingId, correction_ids: [],
       };

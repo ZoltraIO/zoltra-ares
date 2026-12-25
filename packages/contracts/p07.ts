@@ -8,10 +8,10 @@ const Url = Type.String({ minLength: 1, maxLength: 400, pattern: '^https://\\S+$
 const Time = Type.String({ pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$' });
 const Sha256 = Type.String({ pattern: '^[0-9a-f]{64}$' });
 const Commit = Type.String({ pattern: '^[0-9a-f]{40}$' });
-const Release = Type.String({ minLength: 2, maxLength: 24, pattern: '^v[0-9][0-9A-Za-z.]*$' });
+export const Release = Type.String({ minLength: 2, maxLength: 24, pattern: '^v[0-9][0-9A-Za-z.]*$' });
 // MITRE external IDs carry a dot (T1114.003, AML.T0051); STIX ids and UUIDs use
 // letters, digits and hyphens. One bounded identifier keeps all of them explicit.
-const CatalogObjectId = Type.String({ minLength: 1, maxLength: 80, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' });
+export const CatalogObjectId = Type.String({ minLength: 1, maxLength: 80, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' });
 
 export const Framework = Type.Union([
   Type.Literal('attack-enterprise'),

@@ -489,6 +489,27 @@ export const HandoffsReadV1 = Type.Object({
 }, Closed);
 export type HandoffsReadV1 = Static<typeof HandoffsReadV1>;
 
+// Case-history linkage for a handoff whose stored next check names this exact
+// case. Snapshot open_cases membership, notes and other cases' checks never
+// create a link. Creator, receiver, acknowledgement and the recorded check stay
+// separate facts; the receiver is never assumed to own the next check.
+export const CaseHandoffNextCheck = Type.Object({
+  handoff_id: Id,
+  created_by: Id,
+  receiver_principal_id: Id,
+  created_at: Time,
+  acknowledged: Type.Boolean(),
+  acknowledgement: Type.Union([HandoffAcknowledgement, Type.Null()]),
+  next_check: HandoffNextCheck,
+}, Closed);
+export type CaseHandoffNextCheck = Static<typeof CaseHandoffNextCheck>;
+
+export const CaseHandoffNextChecksRead = Type.Object({
+  v: Version, lab_id: Id, case_id: Id,
+  handoff_next_checks: Type.Array(CaseHandoffNextCheck, { maxItems: 100 }),
+}, Closed);
+export type CaseHandoffNextChecksRead = Static<typeof CaseHandoffNextChecksRead>;
+
 // ---------- Stale and sustained ----------
 
 export const FreshnessConfig = Type.Object({

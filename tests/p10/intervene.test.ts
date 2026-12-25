@@ -9,7 +9,8 @@ import {
   type ReviseGrantChange, type RevokeGrantChange,
 } from '../../packages/contracts/p08.js';
 import {
-  ActionStateView, CaseStateView, ChatMessageView, ConversationRead, DraftView, FindingsRead,
+  ActionStateView, CaseHandoffNextCheck, CaseHandoffNextChecksRead, CaseStateView,
+  ChatMessageView, ConversationRead, DraftView, FindingsRead,
   FindingsReadV1, FindingView, GrantHistoryRead, HandoffOpenCase, HandoffV1View, HandoffView,
   HandoffsRead, HandoffsReadV1, PrecedentHistoryRead,
   PrecedentMatchView, PrecedentPreview, PrecedentView, PrecedentsRead, TakeoverView,
@@ -25,6 +26,7 @@ import { migrateP09 } from '../../packages/p09/migrate.js';
 import { migrateP10 } from '../../packages/p10/migrate.js';
 import { BoundedActions } from '../../packages/p08/actions.js';
 import type { ApprovalSource } from '../../packages/p08/approval.js';
+import { Rejection } from '../../packages/core/store.js';
 import { Intervene } from '../../packages/p10/intervene.js';
 import { staffKeyId } from '../../packages/p03/config.js';
 import { naiveLocalToUtc } from '../../packages/p03/time.js';
@@ -1974,6 +1976,9 @@ test('P10 backend: intervene, save context, findings, chat, drafts, handoff, sta
         owner_principal_id: 'operator2',
         due_at: '2026-12-22T07:00:00.000Z',
       };
+      // This case is in the same snapshot and named by a legacy handoff's notes,
+      // but no next check names it; only explicit next_checks create a link.
+      const otherOpen = await openCase('PI-NEXT-OTHER-0002', 'p10-open-next-other');
       const nextInput: HandoffInput = {
         v: '1.0', request_id: 'p10-handoff-next-1', receiver_principal_id: 'operator2',
         notes: 'Night shift: confirm the supplier callback and the hold readback.',
@@ -1986,6 +1991,17 @@ test('P10 backend: intervene, save context, findings, chat, drafts, handoff, sta
       assert.deepEqual(handoffNext.next_checks, [check]);
       assert.equal(Object.keys(handoffNext).length, 15);
       assert.equal(Object.hasOwn(handoff, 'next_checks'), false);
+      assert.equal(handoffNext.open_cases.some((item) => item.case_id === otherOpen.snapshot.case_id), true);
+      const legacyMention = await call<HandoffView>(analyst, {
+        method: 'POST', url: '/api/v1/handoffs',
+        payload: {
+          v: '1.0', request_id: 'p10-handoff-next-legacy-mention',
+          receiver_principal_id: 'operator2',
+          notes: `Watch case ${openCaseId} and ${otherOpen.snapshot.case_id} while the shift changes.`,
+        },
+      }, 200);
+      assert.equal(Object.hasOwn(legacyMention, 'next_checks'), false);
+      assert.equal(legacyMention.open_cases.some((item) => item.case_id === openCaseId), true);
 
       const stored = await pool.query<{
         result: HandoffView; request: { next_checks?: unknown };
@@ -2012,6 +2028,45 @@ test('P10 backend: intervene, save context, findings, chat, drafts, handoff, sta
       assert.equal(fullRead.open_cases.some((item) => item.case_id === check.case_id), true);
       assert.equal(fullRead.next_checks?.[0]?.case_id, openCaseId);
 
+      // The case-history read links only the handoff whose recorded next check
+      // names the exact case. Snapshot membership and notes do not link it, and
+      // the other case in the same handoff snapshot does not inherit this check.
+      const linkedExpected: CaseHandoffNextCheck = {
+        handoff_id: handoffNext.handoff_id,
+        created_by: 'analyst',
+        receiver_principal_id: 'operator2',
+        created_at: handoffNext.created_at,
+        acknowledged: false,
+        acknowledgement: null,
+        next_check: check,
+      };
+      assert.ok(Value.Check(CaseHandoffNextCheck, linkedExpected));
+      const linked = await intervene.handoffNextChecksForCase(receiverActor, openCaseId);
+      assert.ok(Value.Check(CaseHandoffNextChecksRead, linked));
+      assert.deepEqual(linked, {
+        v: '1.0', lab_id: 'copperline', case_id: openCaseId,
+        handoff_next_checks: [linkedExpected],
+      });
+      assert.deepEqual(
+        await intervene.handoffNextChecksForCase({ labId: 'copperline', principalId: 'viewer' }, openCaseId),
+        linked);
+      assert.deepEqual(
+        await intervene.handoffNextChecksForCase(receiverActor, otherOpen.snapshot.case_id),
+        { v: '1.0', lab_id: 'copperline', case_id: otherOpen.snapshot.case_id, handoff_next_checks: [] });
+      const directRefuse = async (
+        actor: { labId: string; principalId: string }, caseId: string, status: number, code: string,
+      ) => {
+        await assert.rejects(
+          intervene.handoffNextChecksForCase(actor, caseId),
+          (error: unknown) => error instanceof Rejection && error.status === status && error.code === code,
+          `${caseId}: ${code}`);
+      };
+      await directRefuse(receiverActor, 'bad case id', 422, 'invalid_case_id');
+      await directRefuse(receiverActor, '11111111-1111-4111-8111-111111111111', 404, 'case_not_found');
+      await directRefuse({ labId: 'copperline', principalId: 'nobody' }, openCaseId, 403, 'membership_required');
+      await directRefuse({ labId: 'other-lab', principalId: 'outsider' }, openCaseId, 404, 'case_not_found');
+      await directRefuse(receiverActor, otherCase.case_id, 404, 'case_not_found');
+
       const manualList = await call<HandoffsReadV1>(operator2, '/api/v1/handoffs', 200);
       assert.ok(Value.Check(HandoffsReadV1, manualList));
       const projected = manualList.handoffs.find((item) => item.handoff_id === handoffNext.handoff_id);
@@ -2034,6 +2089,12 @@ test('P10 backend: intervene, save context, findings, chat, drafts, handoff, sta
       const ackedRead = await intervene.getHandoff(receiverActor, handoffNext.handoff_id);
       assert.equal(ackedRead.acknowledged, true);
       assert.deepEqual(ackedRead.next_checks, [check]);
+      const linkedAcked = await intervene.handoffNextChecksForCase(receiverActor, openCaseId);
+      assert.deepEqual(linkedAcked.handoff_next_checks, [{
+        ...linkedExpected,
+        acknowledged: true,
+        acknowledgement: ackedRead.acknowledgement,
+      }]);
 
       const countHandoffs = async () => (await pool.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM p10_handoffs WHERE lab_id='copperline'`)).rows[0]!.n;

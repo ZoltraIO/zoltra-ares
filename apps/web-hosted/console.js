@@ -763,6 +763,64 @@ function afterRef(ref) {
   return text.includes(':ap:') ? text.slice(text.indexOf(':ap:') + 4) : text;
 }
 
+// Every reply recorded for this case, or null when they couldn't be read.
+function repliesOf(obligation) {
+  return Array.isArray(obligation.replies) ? obligation.replies : null;
+}
+
+// Only the server's own match against the ticket counts as verified. Work that
+// is queued, or finished without a matching receipt, is never shown as sent.
+function replyState(reply) {
+  const check = `so check ${reply.ticket_id ? `ticket ${reply.ticket_id}` : 'the ticket'} before you reply.`;
+  if (reply.verified && reply.reply_article) return { label: 'Verified', tone: 'ok', text: 'Found on the ticket, posted by the support account with this text.' };
+  if (reply.reply_article) return { label: 'Not verified', tone: 'warn', text: `${reply.reply_article.internal ? "An internal note is on the ticket, which the customer can't see." : 'A reply is on the ticket.'} ARES couldn't confirm it as the queued customer reply.` };
+  if (reply.outcome === 'refused') return { label: 'Not sent', tone: 'danger', text: `Refused${reply.detail ? ` (${plainText(reply.detail)})` : ''}.` };
+  if (!reply.outcome && reply.status === 'queued') return { label: 'Queued', tone: 'warn', text: 'Waiting to be sent.' };
+  if (!reply.outcome && ['claimed', 'begun'].includes(reply.status)) return { label: 'In progress', tone: 'warn', text: `No result yet. It may already be on the ticket, ${check}` };
+  return { label: 'Result unknown', tone: 'warn', text: `It may have been sent, ${check}` };
+}
+
+function replyBlock(reply, action) {
+  const { label, tone, text } = replyState(reply);
+  const sent = reply.reply_article;
+  const where = [reply.ticket_id ? `Ticket ${reply.ticket_id}` : 'Ticket not recorded', sent ? `${sent.internal ? 'note' : 'reply'} ${sent.id}` : null, sent && sent.created_at ? formatTime(sent.created_at) : null].filter(Boolean).join(', ');
+  const said = (title, words) => [el('p', { class: 'row-sub', text: title }), el('blockquote', { text: words })];
+  return el('div', { class: 'reply' },
+    el('p', {}, el('span', { class: `pill ${tone}`, text: label }), ` ${where}`),
+    el('p', { class: 'row-sub', text }),
+    action && reply.action_id !== action.action_id ? el('p', { class: 'row-sub', text: 'For a different request on this case.' }) : null,
+    reply.body ? said(reply.verified ? 'Text posted' : 'Text queued', reply.body) : null,
+    sent && sent.body && sent.body !== reply.body ? said('Text on the ticket', sent.body) : null);
+}
+
+function replySummary(obligation) {
+  const replies = repliesOf(obligation);
+  if (!replies) return 'unknown';
+  const counts = new Map();
+  for (const reply of replies) { const { label } = replyState(reply); counts.set(label, (counts.get(label) || 0) + 1); }
+  return [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join(', ') || 'none recorded';
+}
+
+// The payment systems' last recorded states, in plain words.
+const PAYMENT_WORDS = {
+  charge: { NOT_STARTED: 'not started', PENDING: 'pending', SUCCESS: 'succeeded', PAYMENT_FAILURE: 'failed', PLUGIN_FAILURE: 'provider error', UNKNOWN: 'unknown' },
+  settlement: { NONE: 'none recorded', PENDING_SETTLEMENT: 'pending', SETTLED: 'settled', NEEDS_RECONCILIATION: 'needs a check' },
+  erp: { NOT_MIRRORED: 'not copied', OPEN: 'open', RECONCILED: 'matched', NEEDS_RECONCILIATION: 'needs a check' },
+};
+
+// Only a recorded link counts. The case source, invoice number and amount never do.
+function paymentFact(payment) {
+  const links = payment && Array.isArray(payment.links) ? payment.links : [];
+  if (payment && payment.state === 'unlinked') return el('p', { text: 'Not linked. ARES has no recorded link from this case to a payment.' });
+  if (!payment || payment.state !== 'linked' || !links.length) return el('p', { text: "Unknown. The payment records couldn't be read, so this case may have a payment." });
+  const word = (kind, value) => PAYMENT_WORDS[kind][value] || plainText(value).toLowerCase() || 'unknown';
+  return links.map((link) => el('div', { class: 'reply' },
+    el('p', { text: `${formatAmount({ facts: link }) || 'Amount not recorded'}, payment ${link.business_payment_ref}` }),
+    el('p', { class: 'row-sub', text: `Overall: ${plainText(link.workflow_status) || 'unknown'}. Charge: ${word('charge', link.kill_bill_payment_status)}. Settlement: ${word('settlement', link.formance_settlement_status)}. ERP copy: ${word('erp', link.erpnext_mirror_status)}.` }),
+    link.needs_reconciliation ? el('p', { class: 'fact-note', text: `Marked for a check${link.reconciliation_reason ? `: ${plainText(link.reconciliation_reason)}` : ''}.` }) : null,
+    el('p', { class: 'row-sub', text: `As recorded ${formatTime(link.updated_at)}. This isn't a live check.` })));
+}
+
 // What this case's own records tie together. Each line comes from a recorded
 // reference. A missing link is named, never filled in from a matching number.
 function joinedFacts(item, obligation, all, labels = {}) {
@@ -829,25 +887,12 @@ function joinedFacts(item, obligation, all, labels = {}) {
       quiet(!peer ? null : took && conflictIsAboutPeer(obligation, (action.recheck || {}).conflict, action.action_id) ? 'It has changed since the hold.'
         : impact.peer_state === 'unpaid_and_payable' ? `Unpaid and payable when the hold was made, ${formatTime(impact.recorded_at)}.` : "Its state when the hold was made isn't confirmed.")));
   }
-  // The server sends the details of the first reply only. If this hold has its
-  // own later reply, say so instead of passing off the earlier one.
-  const reply = obligation.response || {};
-  const replies = (obligation.work_items || []).filter((work) => work.kind === 'ticket.reply');
-  const first = replies.find((work) => work.work_id === reply.work_id);
-  const mine = action ? replies.filter((work) => work.action_id === action.action_id).at(-1) : null;
-  const earlier = Boolean(action && first && first.action_id && first.action_id !== action.action_id);
-  const sent = reply.reply_article;
-  const ticket = reply.ticket_id ? `ticket ${reply.ticket_id}` : 'the ticket';
-  const replyText = sent ? `Ticket ${reply.ticket_id}, reply ${sent.id}${sent.created_at ? `, ${formatTime(sent.created_at)}` : ''}`
-    : !reply.work_id ? 'None recorded'
-      : reply.outcome === 'refused' ? `Not sent. Refused${reply.detail ? ` (${plainText(reply.detail)})` : ''}.`
-        : reply.outcome || !['queued', 'claimed', 'begun'].includes(reply.status) ? `Unknown. It may have been sent, so check ${ticket} before you reply.`
-          : `No result yet. The reply is ${reply.status === 'queued' ? 'waiting to be sent' : 'in progress'}.`;
-  facts.push(...line('Customer reply', replyText,
-    quiet(sent ? (reply.verified ? 'Matches the ticket this case came from.' : "ARES couldn't match it to this case's ticket and support account.") : null),
-    quiet(earlier ? `That was for an earlier request. ${mine ? `This hold has its own reply (${plainText(mine.status)}), but its details aren't available here.` : 'None is recorded for this hold.'}` : null)));
-  facts.push(...line('Payment', obligation.source === 'settlement' ? 'This case was opened from a payment record.'
-    : 'Not linked. ARES has no recorded link from this case to a payment.'));
+  const replies = repliesOf(obligation);
+  facts.push(...(!replies ? line('Customer reply', "Unknown. The replies couldn't be read.")
+    : !replies.length ? line('Customer reply', 'None recorded')
+      : [el('dt', { text: replies.length === 1 ? 'Customer reply' : 'Customer replies' }), el('dd', {}, replies.map((reply) => replyBlock(reply, action)),
+        action && !replies.some((reply) => reply.action_id === action.action_id) ? quiet('No reply is recorded for this hold.') : null)]));
+  facts.push(el('dt', { text: 'Payment' }), el('dd', {}, paymentFact(obligation.payment)));
   return el('dl', { class: 'facts joined' }, facts);
 }
 
@@ -1048,14 +1093,13 @@ function obligationLine(obligation, all) {
   const decision = obligation.decision || {};
   const effect = obligation.effect || {};
   const recheck = (obligation.recheck && obligation.recheck.recorded) || {};
-  const response = obligation.response || {};
   const { kind, label } = protectionOf(obligation, all);
   return [
     `Decision: ${plainText(decision.state) || 'not requested'}`,
     `Action: ${plainText(effect.status) || 'none'}${effect.reason ? ` (${plainText(effect.reason)})` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}`,
     `Recheck: ${plainText(recheck.last_result) || 'not run'}${recheck.conflict && recheck.conflict.kind ? ` (${plainText(recheck.conflict.kind)})` : ''}`,
     kind === 'lapsed' ? 'Protection lapsed' : ['peer', 'superseded'].includes(kind) ? label : null,
-    `Reply: ${plainText(response.outcome) || 'pending'}${response.verified ? ', verified' : ''}`,
+    `Customer replies: ${replySummary(obligation)}`,
   ].filter(Boolean).join(' · ');
 }
 
@@ -1093,7 +1137,6 @@ function obligationDetail(obligation, all) {
   const recorded = (obligation.recheck && obligation.recheck.recorded) || {};
   const independent = obligation.recheck && obligation.recheck.independent ? obligation.recheck.independent : null;
   const runs = obligation.recheck && Array.isArray(obligation.recheck.runs) ? obligation.recheck.runs : [];
-  const response = obligation.response || {};
   const finding = Array.isArray(obligation.defender_findings) && obligation.defender_findings[0]
     && Array.isArray(obligation.defender_findings[0].outputs) ? (obligation.defender_findings[0].outputs[0] || {}) : {};
   const after = effect.invoice_after || null;
@@ -1119,15 +1162,13 @@ function obligationDetail(obligation, all) {
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
     el('dt', { text: 'Recheck' }), el('dd', { text: `${plainText(recorded.last_result) || 'not run'}${conflict ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
     el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded - latest (${plainText(latestRun.trigger)}) at ${formatTime(latestRun.recorded_at)}` : 'None recorded yet' }),
-    el('dt', { text: 'Customer reply' }), el('dd', { text: response.reply_article ? `Ticket ${response.ticket_id} article ${response.reply_article.id} by ${response.acted_by ? response.acted_by.login : 'unknown'} - ${response.verified ? 'verified' : 'unverified'}` : (response.status ? `Reply ${plainText(response.status)}` : 'Pending') }),
-    response.body ? el('dt', { text: 'Reply text' }) : null,
-    response.body ? el('dd', { text: response.body }) : null,
+    el('dt', { text: 'Customer replies' }), el('dd', { text: `${capitalize(replySummary(obligation))}. What the records show, above, lists each one.` }),
   );
   const lapseBox = lapse
     ? el('div', { class: 'lapse-box', role: 'alert' },
       el('strong', { text: noticeIsAboutPeer(obligation, lapse) ? 'Peer invoice changed' : protectionOf(obligation, all).kind === 'lapsed' ? 'Protection lapsed' : 'Protection lapsed earlier' }),
       el('p', {
-        text: `A recheck (${plainText(lapsePayload.trigger || 'due')}) found ${plainText(lapsePayload.reason) || 'a change'} at ${formatTime(lapsePayload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(lapsePayload.previous_status) || 'unknown'} to ${plainText(lapsePayload.status || effect.status)}. ${noticeIsAboutPeer(obligation, lapse) ? 'The hold was still in place at that check.' : lapsePayload.conflict && lapsePayload.conflict.detail ? lapsePayload.conflict.detail : 'No new hold or customer reply was sent.'}`,
+        text: `A recheck (${plainText(lapsePayload.trigger || 'due')}) found ${plainText(lapsePayload.reason) || 'a change'} at ${formatTime(lapsePayload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(lapsePayload.previous_status) || 'unknown'} to ${plainText(lapsePayload.status || effect.status)}. ${noticeIsAboutPeer(obligation, lapse) ? 'The hold was still in place at that check.' : lapsePayload.conflict && lapsePayload.conflict.detail ? lapsePayload.conflict.detail : ''}`,
       }),
     )
     : null;

@@ -71,8 +71,15 @@ test('contact with Zoltra is shown with its age and no made-up limit for how old
   const of = (status: unknown) => contactOf!(status) as { text: string; tone: string };
   assert.deepEqual({ ...of({ connection: 'connected', checked_at: '2026-12-23T12:00:00Z' }) }, { text: 'Zoltra last reached 1h ago', tone: '' });
   assert.equal(of({ connection: 'disconnected', checked_at: '2026-12-24T11:59:00Z' }).tone, 'warn');
-  assert.equal(of({ connection: 'connected', checked_at: null }).tone, 'warn');
+  // The summary has no time while any request waits for its first contact. That is
+  // unknown, never a claim that Zoltra wasn't reached.
+  for (const connection of ['connected', 'unknown', 'disconnected']) assert.deepEqual({ ...of({ connection, checked_at: null }) }, { text: 'Zoltra contact unknown', tone: 'warn' });
   assert.equal(of(undefined).text, 'Zoltra contact unknown');
+  const { caseContact } = take(['contactOf', 'caseContact'], { ...words });
+  const known = { defender_connection: 'connected', defender_checked_at: 'C' };
+  assert.equal(caseContact!(known, { connection: 'connected', checked_at: 'C' }), 'Zoltra last reached 1h ago.');
+  assert.match(caseContact!(known, { connection: 'unknown', checked_at: null }) as string, /^Zoltra last reached 1h ago\. That is the last contact on any request\. Other pages show it as unknown/);
+  assert.equal(caseContact!({ ...known, defender_checked_at: null }, { connection: 'unknown', checked_at: null }), 'Zoltra contact unknown.');
 });
 
 test('the newest read of an invoice is used, whichever of its cases stored it', () => {
@@ -389,12 +396,34 @@ test('open work is placed only by its exact case links, and counted once per lis
   assert.deepEqual([got.open, got.failed], [2, 1]);
 });
 
+test('Hunt keeps the worker apart from the source poll when one source is picked', () => {
+  type Node = { props: { id?: string; class?: string; text?: string } };
+  const { paintSources } = take(['paintSources', 'searchSources', 'sourceSummary', 'sourceRead', 'sourceFacts', 'workerFact'], { ...words, ...sourceWords(),
+    el: (tag: string, props: object) => ({ tag, props }), splitFilter: (value: string) => value.split(':'), document: {} });
+  const shown = (last_result: string, last_error: string | null) => {
+    const box = { hidden: false, kids: [] as Node[], replaceChildren(...kids: Node[]) { this.kids = kids; } };
+    const erp = { source: 'erp', state: 'fresh', source_read_at: 'READ', last_event_at: 'EVENT', last_attempt_at: 'TRY', last_error };
+    paintSources!({ source: 'erp', only: [], not: [], sources: { stale_after_seconds: 900, worker: { last_run_at: 'RUN', last_result }, sources: [erp, { ...erp, source: 'billing' }] } }, box);
+    return [...box.kids].map((node) => node.props);
+  };
+  const [poll, worker] = shown('ok', 'source_timeout');
+  assert.match(poll!.text!, /^Source erp: last try failed TRY.*last good read READ; last event EVENT\.$/);
+  assert.deepEqual([worker!.id, worker!.class, worker!.text], ['hunt-worker', '', 'Background worker last ran RUN.']);
+  // A failed worker run doesn't change what is said about the source.
+  const [good, failed] = shown('error', null);
+  assert.equal(good!.text, 'Source erp: last good read READ; last event EVENT.');
+  assert.deepEqual([failed!.class, failed!.text], ['warn-text', 'Background worker last ran RUN, and that run failed.']);
+});
+
 test('asked, reached, running, lost and failed reviews read differently, and a rejected answer is not an answer', () => {
   const { turnWork, inquiryWork } = take(['turnWork', 'inquiryWork'], { ...words });
   const turn = (change: object) => (turnWork!({ state: 'running', connection: 'connected', checked_at: 'C', started_at: 'S', case_ids: ['a'], error_code: null, cancel_requested: false, ...change }) as { label: string; text: string; when: string });
   assert.equal(turn({}).label, 'Reviewing');
   assert.equal(turn({ connection: 'disconnected' }).label, 'No contact');
   assert.equal(turn({ state: 'accepted' }).label, 'Accepted');
+  // A newer request with no contact doesn't take away an older review's own time.
+  assert.deepEqual([turn({}).when, turn({ connection: 'disconnected' }).when, turn({ state: 'pending', connection: 'unknown', checked_at: null }).when],
+    ['Asked S. Last contact C.', 'Asked S. Last tried C.', 'Asked S. No contact about this request yet.']);
   assert.equal(turn({ cancel_requested: true }).label, 'Stopping');
   assert.deepEqual([turn({ state: 'pending', connection: 'unknown', checked_at: null }).label, turn({ state: 'pending', connection: 'unknown' }).label], ['Not started', 'Unknown']);
   const failed = turn({ state: 'failed', connection: 'disconnected', error_code: 'defender_unavailable' });

@@ -1530,13 +1530,20 @@ function severityNode(item, spot = null) {
 
 // ---------- Contact, sources and pauses ----------
 // "Connected" is what the last contact found. It is always shown with its age,
-// and a quiet source is not a failed one.
+// and a quiet source is not a failed one. The server's summary has no time when any
+// request is still waiting for its first contact, so no time doesn't mean no contact.
 function contactOf(status) {
-  if (!status || typeof status !== 'object') return { text: 'Zoltra contact unknown', tone: 'warn' };
-  if (!status.checked_at) return { text: 'No contact with Zoltra recorded', tone: 'warn' };
+  if (!status || typeof status !== 'object' || !status.checked_at) return { text: 'Zoltra contact unknown', tone: 'warn' };
   const ago = agoText(status.checked_at);
   if (status.connection !== 'connected') return { text: `Zoltra ${plainText(status.connection) || 'contact unknown'} when tried ${ago}`, tone: 'warn' };
   return { text: `Zoltra last reached ${ago}`, tone: '' };
+}
+
+// The case's own answer keeps the last contact on any request. The lab summary
+// can have no time at that moment, so the case says why the two differ.
+function caseContact(caseState, summary) {
+  const { text } = contactOf(caseState ? { connection: caseState.defender_connection, checked_at: caseState.defender_checked_at } : summary);
+  return `${text}.${caseState && caseState.defender_checked_at && summary && !summary.checked_at ? ' That is the last contact on any request. Other pages show it as unknown while the lab summary has no contact time.' : ''}`;
 }
 
 function zoltraStatus() {
@@ -1629,7 +1636,7 @@ function turnWork(turn) {
             : turn.checked_at ? [4, 'Unknown', 'warn', "Zoltra was asked to review this. ARES doesn't know if she started."]
               : [4, 'Not started', '', "Zoltra was asked to review this and hasn't been sent it yet."];
   const several = turn.case_ids.length > 1 ? ` This review covers ${turn.case_ids.length} cases.` : '';
-  return { rank, label, tone, text: `${text}${several}`, when: `Asked ${formatTime(turn.started_at) || 'at an unknown time'}. ${turn.checked_at ? `${turn.connection === 'connected' ? 'Last contact' : 'Last tried'} ${whenAgo(turn.checked_at)}.` : 'No contact recorded.'}` };
+  return { rank, label, tone, text: `${text}${several}`, when: `Asked ${formatTime(turn.started_at) || 'at an unknown time'}. ${turn.checked_at ? `${turn.connection === 'connected' ? 'Last contact' : 'Last tried'} ${whenAgo(turn.checked_at)}.` : 'No contact about this request yet.'}` };
 }
 
 // A rejected answer is a result, but it isn't an answer.
@@ -2409,7 +2416,7 @@ function shiftZoltraSection(defender, cases, obligations) {
   return section('Zoltra', !read ? 'Statements unknown' : results.length ? `Last statement ${agoText(results[0].recorded_at) || 'time unknown'}` : 'No statements', [
     shiftActive(obligations),
     read ? null : el('p', { class: 'side-item warn-text', text: "What Zoltra last said couldn't be loaded." }),
-    el('p', { class: `side-item ${contact.tone ? 'warn-text' : ''}`, text: `${contact.text}. ARES can't tell from this if she is working now.` }),
+    el('p', { class: `side-item ${contact.tone ? 'warn-text' : ''}`, text: `${contact.text}. ${defender && defender.status && defender.status.checked_at ? "ARES can't tell from this if she is working now." : 'A contact time on a review is for that review only.'}` }),
     ...results.slice(0, 2).map((item) => {
       const first = (Array.isArray(item.outputs) ? item.outputs : [])[0] || {};
       const match = cases.find((entry) => (entry.evidence_refs || []).some((ref) => (item.evidence_refs || []).includes(ref)));
@@ -4068,9 +4075,15 @@ function caseStateSection(item, caseState, pausesState) {
   const globalPause = pausesState && pausesState.global ? pausesState.global : null;
   const incident = stateData.incident || {};
   const waiting = Array.isArray(stateData.waiting_action_ids) ? stateData.waiting_action_ids : [];
+  const contact = el('dd', { id: 'case-contact', class: 'source-fact' });
+  contact.repaint = () => {
+    const text = caseContact(caseState, zoltraStatus());
+    if (contact.textContent !== text) contact.textContent = text;
+  };
+  contact.repaint();
   const rows = [
     el('dt', { text: 'Source data' }), sourceFact(item, caseState),
-    el('dt', { text: 'Zoltra' }), el('dd', { text: `${contactOf(caseState ? { connection: stateData.defender_connection, checked_at: stateData.defender_checked_at } : zoltraStatus()).text}.` }),
+    el('dt', { text: 'Zoltra' }), contact,
     el('dt', { text: 'Waiting on decision' }), el('dd', { text: !caseState ? NOT_LOADED : stateData.worker_waiting_on_decision ? `Yes - ${waiting.join(', ') || 'action pending'}` : 'No' }),
     el('dt', { text: 'Incident' }), el('dd', { text: !caseState ? NOT_LOADED : incident.sustained ? `Ongoing (${(incident.basis || []).map(plainText).join(', ')})` : 'No ongoing incident' }),
     el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
@@ -7401,12 +7414,14 @@ function paintSources(hunt, box = document.getElementById('hunt-sources')) {
   const text = hunt.problem ? '' : sourceSummary(hunt);
   box.hidden = !text;
   if (!text) { box.replaceChildren(); return; }
-  if (list.length < 2) { box.replaceChildren(el('p', { text })); return; }
+  const worker = workerFact(hunt.sources);
+  // The worker runs for every source, so its last run stays here when one is picked.
+  if (list.length < 2) { box.replaceChildren(el('p', { text }), hunt.sources ? el('p', { id: 'hunt-worker', class: worker.tone, text: worker.text }) : ''); return; }
   const shown = document.querySelector('#hunt-sources details');
   const open = Boolean(shown && shown.open);
   const focused = box.contains(document.activeElement);
   const details = el('details', {}, el('summary', { id: 'hunt-sources-more', text }),
-    el('ul', {}, list.map((entry) => el('li', { class: entry.last_error ? 'warn-text' : '' }, el('strong', { text: entry.source }), ` ${sourceRead(entry)}`)), el('li', { class: workerFact(hunt.sources).tone, text: workerFact(hunt.sources).text })));
+    el('ul', {}, list.map((entry) => el('li', { class: entry.last_error ? 'warn-text' : '' }, el('strong', { text: entry.source }), ` ${sourceRead(entry)}`)), el('li', { id: 'hunt-worker', class: worker.tone, text: worker.text })));
   details.open = open;
   box.replaceChildren(details);
   if (focused) details.querySelector('summary').focus({ preventScroll: true });

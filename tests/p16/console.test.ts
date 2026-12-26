@@ -87,6 +87,30 @@ test('the newest read of an invoice is used, whichever of its cases stored it', 
   assert.equal(latestInvoiceRead!(null, []), null);
 });
 
+test('the newest ERP read and later hold checks are told apart, and a missing or unread one is never called none', () => {
+  const read = { name: 'PI-1' };
+  const run = (kind: string, recheck: object, { at = 'T10', invoice = null, unread = false, latest = true, first = 'PI-1', done = 1 }: { at?: string; invoice?: object | null; unread?: boolean; latest?: boolean; first?: string; done?: number } = {}) => {
+    const { stillUnknown } = take(['checkedInstead', 'holdChecks', 'holdDoubt', 'stillUnknown'], { Date: { parse: (text: string) => (text ? Number(text.slice(1)) : NaN) }, formatTime: (text: string) => text,
+      aboutInvoice: () => true, holdNames: () => [first], conflictIsAboutPeer: () => false, holdGone: () => false, repliesOf: () => [] });
+    const action = { action_id: 'a1', impact: { recorded_at: 'T09' }, recheck };
+    const entry = { org_id: 'o', native_invoice_id: 'PI-1', payment: { state: 'linked' }, work_items: Array.from({ length: done }, () => ({ kind: 'invoice.recheck', action_id: 'a1', status: 'completed' })), recheck: { independent: { invoice } } };
+    return [...stillUnknown!(entry, { kind, action }, latest ? { read, at } : null, unread ? [{ unread: true, org_id: 'o', native_invoice_id: 'PI-1', case_id: 'case-two-2' }] : []) as string[]];
+  };
+  const after = (at: string) => `The invoice's ERP details after ${at}. ARES shows no newer ERP read of this invoice.`;
+  const good = { last_result: 'held', last_checked_at: 'T20', last_confirmed_at: 'T20' }, lost = { last_result: 'unknown', last_checked_at: 'T30', last_confirmed_at: 'T20' };
+  for (const kind of ['held', 'overdue']) assert.deepEqual(run(kind, good), [after('T10'), 'Whether the hold is still in place. The last check found it in place T20.']);
+  assert.deepEqual(run('unknown', lost), [after('T10'), "Whether the hold is in place. A check found it in place T20. The last check, T30, couldn't confirm it."]);
+  // An older good check is not said to be later than the read.
+  assert.deepEqual(run('unknown', lost, { at: 'T25' }), [after('T25'), "Whether the hold is in place. The last check, T30, couldn't confirm it."]);
+  // The read came from the newest check, no check finished, or the check read another invoice.
+  for (const change of [{ at: 'T19', invoice: read }, { done: 0 }, { first: 'PI-9' }, { at: 'T20' }]) assert.deepEqual(run('held', good, change), [after(change.at ?? 'T10')]);
+  assert.deepEqual(run('released', good), [after('T10')]);
+  assert.deepEqual(run('none', good, { latest: false }), ["The invoice's state in the ERP. ARES shows no ERP read of this invoice."]);
+  assert.deepEqual(run('overdue', good, { unread: true }), ["Whether another case holds or checked this invoice since. Case case-two couldn't be read.",
+    "The invoice's ERP details after T10. ARES shows no newer ERP read in the cases that could be read.", 'Whether the hold is still in place. The last check found it in place T20.']);
+  assert.equal(run('none', good, { unread: true, latest: false })[1], "The invoice's state in the ERP. ARES shows no ERP read in the cases that could be read.");
+});
+
 function handoffConsts(): Record<string, unknown> {
   const pick = (name: string) => source.slice(source.indexOf(`const ${name} = `), source.indexOf(';\n', source.indexOf(`const ${name} = `)) + 1);
   const names = ['CHECK_LIMIT', 'SNAPSHOT_CASES', 'QUESTION_LIMIT', 'BRIEF_LIMIT', 'LINK_LIMIT', 'EXCERPTS', 'CUT_LINE', 'BRIEF_PARTS', 'toAnyone'];
@@ -101,13 +125,13 @@ test('a prepared brief keeps every required fact inside the limits, marks what i
   const item = { case_id: 'case-main-1', finding_id: 'top', evidence_refs: ['obs', 'added'] };
   const at = '2026-12-23T13:25:00.123456Z';
   const build = (findings: object[] | null, checks: object[] | null, change: object = {}, simulated: boolean | null = false, waiting: object[] = []) => (take(['clip', 'fitField', 'leadFindings', 'findingLines', 'doubtLines', 'recordedLines', 'recheckLine', 'preparedBrief'], {
-    ...words, ...consts, serverNow: () => 0, currentFindings: () => findings, recordedChecks: () => checks, recordedOwner: (entry: { next_check_owner_label: string }) => entry.next_check_owner_label,
+    ...words, ...consts, serverNow: () => 0, handoffForm: { ctx: { cases: ['open cases'] } }, withUnread: (all: object[], cases: string[]) => [...all, ...cases], currentFindings: () => findings, recordedChecks: () => checks, recordedOwner: (entry: { next_check_owner_label: string }) => entry.next_check_owner_label,
     waitingRequests: () => waiting, readWords: () => 'Not on hold', boxTime: (text: string) => text, isSimulated: () => simulated,
-    briefOf: () => ({ recorded: '', question: 'Was it intended?', stake: 'Stake.', wait: 'Waiting cost.', checked: ['ARES: two checks.', `Zoltra, T0: ${long('said')}`], unknown: ['Why it changed.'], recommend: 'Hold is waiting for your decision.', amounts: { textContent: 'Amounts warning.' },
+    briefOf: (_item: object, _obligation: object, all: unknown[]) => (assert.equal(all[1], 'open cases'), { recorded: '', question: 'Was it intended?', stake: 'Stake.', wait: 'Waiting cost.', checked: ['ARES: two checks.', `Zoltra, T0: ${long('said')}`], unknown: ['Why it changed.'], recommend: 'Hold is waiting for your decision.', amounts: { textContent: 'Amounts warning.' },
       latest: { read: {}, by: 'Read by a check', at, caseId: 'case-main-1' }, protection: { kind: 'lapsed' }, ...change }),
   }).preparedBrief!(item, [{ case_id: 'case-main-1', observation: { ref: 'obs' } }])) as Record<string, string> & { refs: string[]; decisions: string[] };
   const busy = build([finding('new', 'low'), finding('mid', 'low', long('subject')), finding('top', 'critical', long('subject'))], [1, 2, 3, 4].map((n) => check(n, long('bank'))));
-  assert.deepEqual([busy.question, busy.effect, busy.at], ['Was it intended?', 'Not on hold. Read by a check.\nARES: two checks.', '2026-12-23T13:25:00.123Z']);
+  assert.deepEqual([busy.question, busy.effect, busy.at], ['Was it intended?', `Not on hold. Read by a check, ${words.formatTime(at)}.\nARES: two checks.`, '2026-12-23T13:25:00.123Z']);
   for (const need of ['Stake. Waiting cost.', 'critical finding: subject', 'Zoltra, T0: said', 'Amounts warning.', 'in the case timeline', consts.CUT_LINE as string]) assert.ok(busy.risk!.includes(need), `${need}\n${busy.risk}`);
   for (const need of ['Why it changed.', 'Not sure: Unsure top.', 'Against.']) assert.ok(busy.unknowns!.includes(need), need);
   for (const need of ['Owner Owner1, due D1', 'Owner Owner3, due D3', '1 older check is', 'No ARES check is scheduled.', "doesn't record if it was done"]) assert.ok(busy.recommend!.includes(need), need);

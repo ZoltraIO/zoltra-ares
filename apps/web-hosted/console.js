@@ -1329,7 +1329,7 @@ function atStake(item, obligation, latest) {
   if (!about) return `${amount ? `${amount} ${words}. ` : ''}The source record doesn't assess the impact.`;
   const left = latest && !latest.read.is_paid ? outstanding(latest.read) : '';
   return [amount ? `${amount} ${words}.` : 'No amount is recorded in the record that opened this case.',
-    latest && latest.read.is_paid ? 'The ERP showed the invoice as paid at the last check.' : left ? `${left} was left to pay at the last ERP check.` : ''].filter(Boolean).join(' ');
+    latest && latest.read.is_paid ? 'The newest ERP read showed the invoice as paid.' : left ? `${left} was left to pay at the newest ERP read.` : ''].filter(Boolean).join(' ');
 }
 
 // What leaving it alone can cost, as far as the last read supports.
@@ -1337,11 +1337,11 @@ function ifYouWait(obligation, protection, latest) {
   const deadline = 'No payment deadline is recorded.';
   if (!obligation) return "Unknown. Don't assume payment is stopped.";
   if (!aboutInvoice(obligation, latest)) return 'Unknown. ARES has no deadline or cost of waiting for this case.';
-  if (!latest) return `Unknown. ARES has no ERP check of this invoice. ${deadline}`;
-  if (latest.read.is_paid) return "The invoice was already paid at that check, so a hold can't stop it.";
-  if (!latest.read.on_hold) return `If nothing changed since that check, this invoice can be paid at any time. ${deadline}`;
+  if (!latest) return `Unknown. ARES shows no ERP read of this invoice. ${deadline}`;
+  if (latest.read.is_paid) return "The invoice was already paid at that read, so a hold can't stop it.";
+  if (!latest.read.on_hold) return `If nothing changed since that read, this invoice can be paid at any time. ${deadline}`;
   if (protection.kind === 'held') return 'The hold was stopping payment at the last check. The supplier may be paid late while it stays on.';
-  return "The invoice showed a hold at that check. Don't assume payment is still stopped.";
+  return "The invoice showed a hold at that read. Don't assume payment is still stopped.";
 }
 
 function checkedSoFar(item, obligation, protection, latest) {
@@ -1365,6 +1365,19 @@ function checkedSoFar(item, obligation, protection, latest) {
   return lines;
 }
 
+// An ERP read and a hold check are separate facts. ARES sends the page only the
+// newest check's read, so a check can be newer than the newest read shown here.
+function holdDoubt(obligation, { kind, action }, latest) {
+  if (!action || !['held', 'overdue', 'unknown'].includes(kind) || checkedInstead(action, obligation.native_invoice_id)) return [];
+  const { recheck, checks, confirmed } = holdChecks(obligation, action);
+  const after = (at) => Date.parse(at) > Date.parse(latest.at);
+  const { invoice } = (obligation.recheck && obligation.recheck.independent) || {};
+  const good = confirmed && after(recheck.last_confirmed_at) ? `found it in place ${formatTime(recheck.last_confirmed_at)}.` : '';
+  if (checks.length && recheck.last_result === 'unknown') return [`Whether the hold is in place. ${good ? `A check ${good} ` : ''}The last check, ${formatTime(recheck.last_checked_at)}, couldn't confirm it.`];
+  // The newest check is not a later one when the read came from it.
+  return recheck.last_result === 'held' && good && latest.read !== invoice ? [`Whether the hold is still in place. The last check ${good}`] : [];
+}
+
 function stillUnknown(obligation, protection, latest, all) {
   if (!obligation) return ['Everything about holds, checks and decisions on this case. Refresh to try again.'];
   const { kind, conflict } = protection;
@@ -1378,8 +1391,9 @@ function stillUnknown(obligation, protection, latest, all) {
   }
   const unread = (all || []).filter((entry) => entry.unread && entry.org_id === obligation.org_id && entry.native_invoice_id === obligation.native_invoice_id);
   if (unread.length) open.push(`${about ? 'Whether another case holds or checked this invoice since' : 'What other cases with this ID show'}. Case ${unread.map((entry) => entry.case_id.slice(0, 8)).join(', ')} couldn't be read.`);
-  if (latest) open.push(`Anything after ${formatTime(latest.at)}. No newer check ${unread.length ? 'was found in the cases that could be read' : 'is recorded'}.`);
-  else if (about) open.push(`The invoice's state in the ERP. No check ${unread.length ? 'was found in the cases that could be read' : 'is recorded'}.`);
+  const where = unread.length ? 'in the cases that could be read' : 'of this invoice';
+  if (latest) open.push(`The invoice's ERP details after ${formatTime(latest.at)}. ARES shows no newer ERP read ${where}.`, ...holdDoubt(obligation, protection, latest));
+  else if (about) open.push(`The invoice's state in the ERP. ARES shows no ERP read ${where}.`);
   const replies = repliesOf(obligation);
   if (!replies) open.push("What the customer was told. The replies couldn't be read.");
   else if (replies.some((reply) => replyState(reply).label !== 'Verified')) open.push(`What the customer was told. Replies: ${replySummary(obligation)}.`);
@@ -1405,7 +1419,7 @@ function briefOf(item, obligation, all) {
       : protection.action ? { text: 'See the hold history', tab: 'timeline', at: `event-done-${protection.action.action_id}` }
         : { text: 'Review the evidence', tab: 'evidence', at: null };
   return { item, obligation, protection, latest, question, short, next, recorded: recordedWords(obligation),
-    never: about ? 'No ERP check of this invoice is recorded.' : 'No check of this case is recorded.',
+    never: about ? 'ARES shows no ERP read of this invoice.' : 'No check of this case is recorded.',
     tone: protection.tone || (forMe ? 'warn' : ''), label: protection.kind === 'lapsed' ? 'Protection lapsed' : forMe ? 'Decision needed' : about || !obligation ? protection.label : about === null ? 'Source not read' : 'Recorded event',
     stake: atStake(item, obligation, latest), wait: ifYouWait(obligation, protection, latest),
     checked: checkedSoFar(item, obligation, protection, latest), unknown: stillUnknown(obligation, protection, latest, all),
@@ -7700,7 +7714,8 @@ function recheckLine({ kind, action }) {
 function preparedBrief(item, all) {
   const obligation = all.find((entry) => entry.case_id === item.case_id);
   if (!obligation) return null;
-  const brief = briefOf(item, obligation, all);
+  // An open case the answer left out may hold or have checked the same invoice.
+  const brief = briefOf(item, obligation, withUnread(all, handoffForm.ctx.cases));
   const { latest, protection } = brief;
   const simulated = isSimulated(obligation);
   const findings = currentFindings(item.case_id);
@@ -7710,7 +7725,7 @@ function preparedBrief(item, all) {
   const cited = (findings || []).flatMap((finding) => finding.evidence_refs || []);
   return {
     question: clip(toAnyone(brief.question), QUESTION_LIMIT - 3),
-    effect: latest ? fitField(() => [`${readWords(latest.read)}. ${latest.by}${latest.caseId === item.case_id ? '' : `, on case ${latest.caseId.slice(0, 8)}`}.`, ...checked]) : '',
+    effect: latest ? fitField(() => [`${readWords(latest.read)}. ${latest.by}, ${formatTime(latest.at)}${latest.caseId === item.case_id ? '' : `, on case ${latest.caseId.slice(0, 8)}`}.`, ...checked]) : '',
     at: latest ? boxTime(new Date(latest.at).toISOString()) : '',
     risk: fitField((size, trim, cut) => [
       simulated ? 'Simulated case from a test record, not real work.' : null,

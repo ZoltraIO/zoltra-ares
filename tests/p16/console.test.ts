@@ -87,38 +87,132 @@ test('the newest read of an invoice is used, whichever of its cases stored it', 
   assert.equal(latestInvoiceRead!(null, []), null);
 });
 
-test('a prepared handoff keeps every required fact at every size, and marks what it cut', () => {
-  const start = source.indexOf('const FACT_SIZES = [');
-  const { FACT_SIZES, CUT_LINE } = vm.runInNewContext(`${source.slice(start, source.indexOf('// The analyst\'s own conclusion', start))}({ FACT_SIZES, CUT_LINE })`) as { FACT_SIZES: object[]; CUT_LINE: string };
+test('the newest ERP read and later hold checks are told apart, and a missing or unread one is never called none', () => {
+  const read = { name: 'PI-1' };
+  const run = (kind: string, recheck: object, { at = 'T10', invoice = null, unread = false, latest = true, first = 'PI-1', done = 1 }: { at?: string; invoice?: object | null; unread?: boolean; latest?: boolean; first?: string; done?: number } = {}) => {
+    const { stillUnknown } = take(['checkedInstead', 'holdChecks', 'holdDoubt', 'stillUnknown'], { Date: { parse: (text: string) => (text ? Number(text.slice(1)) : NaN) }, formatTime: (text: string) => text,
+      aboutInvoice: () => true, holdNames: () => [first], conflictIsAboutPeer: () => false, holdGone: () => false, repliesOf: () => [] });
+    const action = { action_id: 'a1', impact: { recorded_at: 'T09' }, recheck };
+    const entry = { org_id: 'o', native_invoice_id: 'PI-1', payment: { state: 'linked' }, work_items: Array.from({ length: done }, () => ({ kind: 'invoice.recheck', action_id: 'a1', status: 'completed' })), recheck: { independent: { invoice } } };
+    return [...stillUnknown!(entry, { kind, action }, latest ? { read, at } : null, unread ? [{ unread: true, org_id: 'o', native_invoice_id: 'PI-1', case_id: 'case-two-2' }] : []) as string[]];
+  };
+  const after = (at: string) => `The invoice's ERP details after ${at}. ARES shows no newer ERP read of this invoice.`;
+  const good = { last_result: 'held', last_checked_at: 'T20', last_confirmed_at: 'T20' }, lost = { last_result: 'unknown', last_checked_at: 'T30', last_confirmed_at: 'T20' };
+  for (const kind of ['held', 'overdue']) assert.deepEqual(run(kind, good), [after('T10'), 'Whether the hold is still in place. The last check found it in place T20.']);
+  assert.deepEqual(run('unknown', lost), [after('T10'), "Whether the hold is in place. A check found it in place T20. The last check, T30, couldn't confirm it."]);
+  // An older good check is not said to be later than the read.
+  assert.deepEqual(run('unknown', lost, { at: 'T25' }), [after('T25'), "Whether the hold is in place. The last check, T30, couldn't confirm it."]);
+  // The read came from the newest check, no check finished, or the check read another invoice.
+  for (const change of [{ at: 'T19', invoice: read }, { done: 0 }, { first: 'PI-9' }, { at: 'T20' }]) assert.deepEqual(run('held', good, change), [after(change.at ?? 'T10')]);
+  assert.deepEqual(run('released', good), [after('T10')]);
+  assert.deepEqual(run('none', good, { latest: false }), ["The invoice's state in the ERP. ARES shows no ERP read of this invoice."]);
+  assert.deepEqual(run('overdue', good, { unread: true }), ["Whether another case holds or checked this invoice since. Case case-two couldn't be read.",
+    "The invoice's ERP details after T10. ARES shows no newer ERP read in the cases that could be read.", 'Whether the hold is still in place. The last check found it in place T20.']);
+  assert.equal(run('none', good, { unread: true, latest: false })[1], "The invoice's state in the ERP. ARES shows no ERP read in the cases that could be read.");
+});
+
+function handoffConsts(): Record<string, unknown> {
+  const pick = (name: string) => source.slice(source.indexOf(`const ${name} = `), source.indexOf(';\n', source.indexOf(`const ${name} = `)) + 1);
+  const names = ['CHECK_LIMIT', 'SNAPSHOT_CASES', 'QUESTION_LIMIT', 'BRIEF_LIMIT', 'LINK_LIMIT', 'EXCERPTS', 'CUT_LINE', 'BRIEF_PARTS', 'toAnyone'];
+  return vm.runInNewContext(`${names.map(pick).join('\n')}({ ${names.join(', ')} })`) as Record<string, unknown>;
+}
+
+test('a prepared brief keeps every required fact inside the limits, marks what it cut and guesses nothing', () => {
+  const consts = handoffConsts();
   const long = (word: string) => `${word} `.repeat(80);
-  const finding = (id: string, severity: string) => ({ finding_id: id, severity, subject: `Subject ${id}`, observed_behavior: long('seen'), why: long('why'), uncertainty: `Unsure ${id}`, contrary_evidence: ['Against.'], authored_by_label: 'Ann', recorded_at: 'T1', evidence_refs: [`ref-${id}`] });
-  const check = (n: number, summary: string) => ({ next_check_owner_label: `Owner${n}`, created_at: `S${n}`, next_check: { summary, due_at: `D${n}` } });
-  const build = (findings: object[], checks: object[]) => take(['clip', 'findingsLine', 'recordedLine', 'isSimulated', 'preparedFacts'], {
-    ...words, FACT_SIZES, CUT_LINE, currentFindings: () => findings, recordedChecks: () => checks, recordedOwner: (entry: { next_check_owner_label: string }) => entry.next_check_owner_label,
-    waitingRequests: () => [], actionLabel: () => '', readWords: () => 'Not on hold',
-    briefOf: () => ({ recorded: long('fact'), never: 'Never.', question: 'Was it intended?', stake: 'Stake.', wait: 'Waiting cost.', checked: ['ARES: two checks.', `Zoltra, T0: ${long('said')}`], unknown: ['Why it changed.', 'Any payment.'], recommend: 'Ask Finance.', amounts: { textContent: 'Amounts warning.' }, latest: { read: {}, by: 'ARES', at: 'T2', caseId: 'case-other-1' }, protection: { kind: 'lapsed' } }),
-  }).preparedFacts as unknown as (item: object, all: object[], size?: object) => { text: string };
-  const item = { case_id: 'case-main-1', finding_id: 'top', owner_display_name: 'Case Owner', scope: { native_invoice_id: 'PI-1', org_id: 'org' }, evidence_refs: ['e1', 'e2', 'e3', 'e4'] };
-  const from = (record?: object) => [{ case_id: 'case-main-1', observation: { ref: 'obs', record } }];
-  const all = from({});
-  const busy = build([finding('new', 'low'), finding('mid', 'low'), finding('top', 'critical')], [check(1, long('bank')), check(2, long('letter'))]);
-  let last = Infinity;
-  for (const size of FACT_SIZES) {
-    const { text } = busy(item, all, size);
-    for (const need of ['Question: Was it intended?', 'Recorded: fact', 'At risk: Stake. Waiting cost.', 'Not known: Why it changed. Any payment.', 'Case owner: Case Owner.', 'Next step: Ask Finance.', 'critical: Subject top.', 'Not sure: Unsure top.', '1 more is in the case timeline',
-      'ARES: two checks.', 'Amounts warning.', 'Owner Owner1, due D1', 'Owner Owner2, due D2', 'case case-mai', 'case case-oth', 'record obs', 'on the case.', CUT_LINE]) assert.ok(text.includes(need), `${JSON.stringify(size)} lost ${need}\n${text}`);
-    assert.ok(text.length <= last); last = text.length;
+  const finding = (id: string, severity: string, subject = `Subject ${id}`) => ({ finding_id: id, severity, subject, observed_behavior: long('seen'), why: long('why'), uncertainty: `Unsure ${id}`, contrary_evidence: ['Against.'], authored_by_label: 'Ann', recorded_at: 'T1', evidence_refs: ['cited'] });
+  const check = (n: number, summary: string) => ({ next_check_owner_label: `Owner${n}`, next_check: { summary, due_at: `D${n}` } });
+  const item = { case_id: 'case-main-1', finding_id: 'top', evidence_refs: ['obs', 'added'] };
+  const at = '2026-12-23T13:25:00.123456Z';
+  const build = (findings: object[] | null, checks: object[] | null, change: object = {}, simulated: boolean | null = false, waiting: object[] = []) => (take(['clip', 'fitField', 'leadFindings', 'findingLines', 'doubtLines', 'recordedLines', 'recheckLine', 'preparedBrief'], {
+    ...words, ...consts, serverNow: () => 0, handoffForm: { ctx: { cases: ['open cases'] } }, withUnread: (all: object[], cases: string[]) => [...all, ...cases], currentFindings: () => findings, recordedChecks: () => checks, recordedOwner: (entry: { next_check_owner_label: string }) => entry.next_check_owner_label,
+    waitingRequests: () => waiting, readWords: () => 'Not on hold', boxTime: (text: string) => text, isSimulated: () => simulated,
+    briefOf: (_item: object, _obligation: object, all: unknown[]) => (assert.equal(all[1], 'open cases'), { recorded: '', question: 'Was it intended?', stake: 'Stake.', wait: 'Waiting cost.', checked: ['ARES: two checks.', `Zoltra, T0: ${long('said')}`], unknown: ['Why it changed.'], recommend: 'Hold is waiting for your decision.', amounts: { textContent: 'Amounts warning.' },
+      latest: { read: {}, by: 'Read by a check', at, caseId: 'case-main-1' }, protection: { kind: 'lapsed' }, ...change }),
+  }).preparedBrief!(item, [{ case_id: 'case-main-1', observation: { ref: 'obs' } }])) as Record<string, string> & { refs: string[]; decisions: string[] };
+  const busy = build([finding('new', 'low'), finding('mid', 'low', long('subject')), finding('top', 'critical', long('subject'))], [1, 2, 3, 4].map((n) => check(n, long('bank'))));
+  assert.deepEqual([busy.question, busy.effect, busy.at], ['Was it intended?', `Not on hold. Read by a check, ${words.formatTime(at)}.\nARES: two checks.`, '2026-12-23T13:25:00.123Z']);
+  for (const need of ['Stake. Waiting cost.', 'critical finding: subject', 'Zoltra, T0: said', 'Amounts warning.', 'in the case timeline', consts.CUT_LINE as string]) assert.ok(busy.risk!.includes(need), `${need}\n${busy.risk}`);
+  for (const need of ['Why it changed.', 'Not sure: Unsure top.', 'Against.']) assert.ok(busy.unknowns!.includes(need), need);
+  for (const need of ['Owner Owner1, due D1', 'Owner Owner3, due D3', '1 older check is', 'No ARES check is scheduled.', "doesn't record if it was done"]) assert.ok(busy.recommend!.includes(need), need);
+  for (const name of ['effect', 'risk', 'unknowns', 'recommend']) assert.ok(busy[name]!.length <= 1000, name);
+  // The receiver may not be the person who can decide.
+  assert.doesNotMatch(`${busy.recommend}${busy.check}`, /your decision/);
+  assert.deepEqual([...busy.refs], ['obs', 'cited', 'added']);
+  // Nothing checked stays empty. A failed read is never "none".
+  const quiet = build([], [], { latest: null }, true, [{ action_id: 'act-1' }]);
+  assert.deepEqual([quiet.effect, quiet.at, [...quiet.decisions]], ['', '', ['act-1']]);
+  assert.match(quiet.risk!, /^Simulated case from a test record, not real work\./);
+  assert.match(quiet.unknowns!, /No person has recorded a finding/);
+  assert.ok(!`${quiet.unknowns}${quiet.recommend}`.includes(consts.CUT_LINE as string));
+  const unread = build(null, null, {}, null).unknowns!;
+  assert.match(unread, /couldn't tell if this case is simulated[^]*Findings by people couldn't be read[^]*already handed over couldn't be read/);
+  assert.doesNotMatch(unread, /No person has recorded/);
+});
+
+test('a missed ARES check is called overdue, a coming one scheduled, and one ARES will run is never called unscheduled', () => {
+  const now = Date.parse('2026-12-26T10:00:00Z');
+  const { recheckLine } = take(['recheckLine'], { serverNow: () => now, formatTime: (text: string) => text });
+  const line = (kind: string, next_at: string | null, status = 'executed') => recheckLine!({ kind, action: { status, recheck: { next_at } } });
+  const past = '2026-12-26T09:59:59Z', coming = '2026-12-26T10:00:01Z', none = 'No ARES check is scheduled.';
+  for (const kind of ['held', 'overdue', 'unknown', 'unchecked']) {
+    assert.equal(line(kind, past), `ARES check overdue. It was due ${past}.`, kind);
+    assert.equal(line(kind, coming), `ARES check scheduled for ${coming}.`, kind);
+    assert.equal(line(kind, null), none, kind);
   }
-  assert.ok(!build([], [])(item, all, FACT_SIZES[0]).text.includes('more is in'));
-  // The receiver is told when a case is only a test, or when ARES can't tell.
-  for (const size of FACT_SIZES) {
-    const first = (record?: object) => busy(item, from(record), size).text.split('\n')[0]!;
-    assert.equal(first({}), 'PI-1, org');
-    assert.match(first({ record_kind: 'simulated_episode_source' }), /^PI-1, org\. Simulated case .* not real work\.$/);
-    assert.match(first(), /couldn't tell if this case is simulated/);
+  // ARES stops checking a hold that waits for a person, was lost or was released.
+  for (const kind of ['unknown', 'unchecked']) assert.equal(line(kind, past, 'needs_investigation'), none, kind);
+  for (const kind of ['lapsed', 'peer', 'released']) assert.equal(line(kind, past), none, kind);
+  assert.equal(recheckLine!({ kind: 'none', action: null }), none);
+  assert.equal(recheckLine!({ kind: 'unknown', action: null }), none);
+});
+
+const draft = (change: object = {}) => ({ receiver: 'bob', notes: '  Mine.\n', checks: [], brief: [{ case: 'c1', name: 'PI-1', question: ' Why? ', effect: '', at: '', risk: 'Risk.\n', unknowns: 'All.', decisions: ['a1'], recommend: 'Ask.', refs: ['r2', 'r1'], ...change }] });
+
+test('a brief is sent exactly as typed, and what is missing or no longer true is named', () => {
+  const storedTime = (text: string) => (/^\d{4}-/.test(text) ? '2026-12-02T10:00:00.000Z' : null);
+  const { handoffInput } = take(['caseSources', 'handoffInput'], { ...handoffConsts(), storedTime, waitingRequests: (entry: { actions: object[] }) => entry.actions });
+  const lists = { members: [{ principal_id: 'bob', active: true }], cases: [{ case_id: 'c1', evidence_refs: ['r1'] }], obligations: [{ case_id: 'c1', actions: [{ action_id: 'a1' }] }], found: new Map([['c1', [{ evidence_refs: ['r2'] }]]]) };
+  const run = (change: object = {}, given: object | null = lists) => handoffInput!(draft(change), 'id-1', given) as { input: object; problems: Array<{ part: string }> };
+  const parts = (change: object, given: object = lists) => run(change, given).problems.map((problem) => problem.part).join();
+  const { input, problems } = run();
+  assert.equal(problems.length, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(input)), { v: '1.0', request_id: 'id-1', receiver_principal_id: 'bob', notes: '  Mine.\n',
+    brief: [{ case_id: 'c1', question: ' Why? ', last_effect: null, last_effect_at: null, risk: 'Risk.\n', unknowns: 'All.', decision_ids: ['a1'], recommendation: 'Ask.', source_refs: ['r2', 'r1'] }] });
+  assert.equal(parts({ risk: ' \n' }), 'brief-0-risk');
+  assert.equal(parts({ effect: 'Held.' }), 'brief-0-at');
+  assert.equal(parts({ at: '2026-12-02 10:00' }), 'brief-0-effect');
+  assert.equal(parts({ effect: 'Held.', at: 'noon' }), 'brief-0-at');
+  assert.equal(parts({ decisions: ['gone'] }), 'brief-0-decisions');
+  assert.equal(parts({ refs: ['other'] }), 'brief-0-refs');
+  assert.equal(parts({ case: 'closed' }), 'brief-0-case');
+  // A list that failed to load proves nothing wrong.
+  assert.equal(parts({ decisions: ['gone'], refs: ['other'] }, { cases: lists.cases }), '');
+  const many = Array.from({ length: 101 }, (_, index) => ({ case_id: index === 100 ? 'c1' : `x${index}`, evidence_refs: ['r1', 'r2'] }));
+  assert.equal(parts({}, { cases: many }), 'brief-0-case');
+});
+
+test('a next check goes out exactly as it was carried or typed, and only a blank one is refused', () => {
+  const { handoffInput } = take(['caseSources', 'handoffInput'], { ...handoffConsts(), storedTime: () => '2026-12-02T10:00:00.000Z' });
+  const run = (summary: string) => handoffInput!({ receiver: 'bob', notes: 'n', brief: [], checks: [{ case: 'c1', summary, owner: 'bob', due: 'typed' }] }, 'id-1', null) as { input: { next_checks: Array<{ summary: string }> }; problems: Array<{ part: string }> };
+  for (const text of ['  Ask Finance.  ', '\n\tAsk Finance.\r\n\n  Then  call.\n ']) {
+    assert.equal(run(text).input.next_checks[0]!.summary, text);
+    assert.equal(run(text).problems.length, 0);
   }
-  const quiet = build([], [])(item, all, FACT_SIZES[FACT_SIZES.length - 1]).text;
-  assert.ok(quiet.includes('None recorded: findings by people, decision waiting, next ARES check, checks already handed over.') && quiet.includes('Case owner: Case Owner.') && quiet.includes('Sources: '), quiet);
+  for (const blank of ['', '  ', '\n\t ']) assert.deepEqual([...run(blank).problems].map((problem) => problem.part), ['check-0-summary']);
+});
+
+test('a receipt counts only when it matches, and new facts never replace what a person wrote', () => {
+  const { sameHandoff } = take(['sameHandoff'], {});
+  const sent = { receiver_principal_id: 'bob', notes: 'n ', brief: [{ case_id: 'c1', risk: 'r', source_refs: ['b', 'a'] }] };
+  assert.equal(sameHandoff!({ ...sent, handoff_id: 'h', brief: [{ source_refs: ['b', 'a'], risk: 'r', case_id: 'c1' }] }, sent), true);
+  for (const saved of [{ ...sent, notes: 'n' }, { ...sent, brief: [] }, { ...sent, brief: [{ ...sent.brief[0], source_refs: ['a', 'b'] }] }, { ...sent, next_checks: [{}] }]) assert.equal(sameHandoff!(saved, sent), false);
+  const { renewBrief } = take(['briefChanges', 'renewBrief'], handoffConsts());
+  const base = { question: 'q', effect: 'e', at: 't', risk: 'r', unknowns: 'u', decisions: ['a'], recommend: 'n', refs: ['x'] };
+  const now = { ...base, effect: 'e2', at: 't2', risk: 'r2', unknowns: 'u2', decisions: [] };
+  const entry = { ...base, risk: 'mine', at: 't9', base };
+  assert.deepEqual([...(renewBrief!(entry, now) as string[])], ['last checked effect', 'risk']);
+  assert.deepEqual([entry.risk, entry.effect, entry.at, entry.unknowns, entry.decisions.length], ['mine', 'e', 't9', 'u2', 0]);
 });
 
 test('a newer hold on the invoice is only called a hold while its own case confirms it', () => {

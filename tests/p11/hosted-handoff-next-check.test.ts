@@ -8,7 +8,7 @@ import { createHostedApp, HOSTED_LAB } from '../../apps/api/hosted.js';
 import { connector, disposableLab } from '../../apps/api/synthetic.js';
 import type { SourceRecord } from '../../packages/contracts/v1.js';
 import {
-  HandoffView, HandoffsRead, type HandoffInput,
+  HandoffView, HandoffsRead, type HandoffBrief, type HandoffInput,
 } from '../../packages/contracts/p10.js';
 
 const REDIRECT_URI = 'https://ares.zoltra.io/auth/callback';
@@ -327,6 +327,214 @@ test('P16C hosted shift handoff: exact-case next-check owner and due time surviv
       assert.equal(resolvedResponse.statusCode, 422, resolvedResponse.body);
       assert.deepEqual(resolvedResponse.json(), { error: 'invalid_next_check_case' });
       assert.equal(await countHandoffs(), beforeBad);
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P16C hosted shift handoff brief: busy multi-case facts, exact sources, readback, replay and refusal', async () => {
+  await disposableLab(async (store, pool: Pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: true,
+    });
+    try {
+      const senderUser: VerifiedZoltraUser = {
+        subject: 'zoltra-brief-sender', email: 'opal.brief@zoltra.test', email_verified: true,
+        givenName: 'Opal', familyName: 'Sender',
+      };
+      const receiverUser: VerifiedZoltraUser = {
+        subject: 'zoltra-brief-receiver', email: 'dara.brief@zoltra.test', email_verified: true,
+        givenName: 'Dara', familyName: 'Receiver',
+      };
+      const viewerUser: VerifiedZoltraUser = {
+        subject: 'zoltra-brief-viewer', email: 'vic.brief@zoltra.test', email_verified: true,
+        givenName: 'Vic', familyName: 'Viewer',
+      };
+      const sender = await signIn(hosted, provider, senderUser);
+      const receiver = await signIn(hosted, provider, receiverUser);
+      const viewer = await signIn(hosted, provider, viewerUser);
+      const meOf = async (cookie: string) => {
+        const response = await hosted.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie } });
+        assert.equal(response.statusCode, 200, response.body);
+        return response.json<{ principal_id: string; role: string; display_name: string }>();
+      };
+      const senderMe = await meOf(sender);
+      const receiverMe = await meOf(receiver);
+      const viewerMe = await meOf(viewer);
+      await pool.query("UPDATE memberships SET role='viewer' WHERE lab_id=$1 AND principal_id=$2",
+        [HOSTED_LAB, viewerMe.principal_id]);
+
+      const get = (url: string, cookie?: string) => hosted.inject({
+        method: 'GET', url, headers: cookie ? { cookie } : {},
+      });
+      const post = (url: string, cookie: string | null, payload: unknown) => hosted.inject({
+        method: 'POST', url, headers: cookie ? { cookie } : {}, payload: payload as Record<string, unknown>,
+      });
+
+      const obsA = await store.ingest(connector, disputeRecord('brief-a-1', 'INV-BRIEF-A'));
+      const obsB = await store.ingest(connector, disputeRecord('brief-b-1', 'INV-BRIEF-B'));
+      const openedA = await post('/api/v1/cases', sender, {
+        v: '1.0', request_id: 'hosted-brief-open-a', evidence_ref: obsA.ref,
+      });
+      assert.equal(openedA.statusCode, 201, openedA.body);
+      const caseA = openedA.json<{ case_id: string }>().case_id;
+      const openedB = await post('/api/v1/cases', sender, {
+        v: '1.0', request_id: 'hosted-brief-open-b', evidence_ref: obsB.ref,
+      });
+      assert.equal(openedB.statusCode, 201, openedB.body);
+      const caseB = openedB.json<{ case_id: string }>().case_id;
+
+      const countHandoffs = async () => (await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM p10_handoffs WHERE lab_id=$1', [HOSTED_LAB])).rows[0]!.n;
+      const notes = ('Busy shift note kept exactly. '.repeat(70)).slice(0, 2000);
+      assert.equal(notes.length, 2000);
+      const brief: HandoffBrief[] = [
+        {
+          case_id: caseA,
+          question: '  Did Finance confirm the supplier callback, and who owns the hold readback?\nSecond line kept exactly.  ',
+          last_effect: 'Hold recorded on INV-BRIEF-A at the last stored read; callback not yet confirmed.',
+          last_effect_at: '2026-12-23T08:53:00.000Z',
+          risk: 'Releasing the hold before Finance confirms the callback could pay a changed supplier payee.',
+          unknowns: 'Callback receipt is not recorded; no independent invoice read exists after 08:53 UTC.',
+          decision_ids: [],
+          recommendation: 'Keep the hold, confirm the callback with Finance, then recheck the invoice readback.',
+          source_refs: [obsA.ref],
+        },
+        {
+          case_id: caseB,
+          question: 'Should the second invoice stay paused while the payee check is open?',
+          last_effect: null,
+          last_effect_at: null,
+          risk: 'A second invoice may share the changed payee and wait for the same decision.',
+          unknowns: 'No effect has been recorded on this case yet.',
+          decision_ids: [],
+          recommendation: 'Check the billing dispute queue after the first decision is recorded.',
+          source_refs: [obsB.ref],
+        },
+      ];
+      const checks = [{
+        case_id: caseA,
+        summary: 'Confirm Finance received the supplier callback and check the hold readback.',
+        owner_principal_id: receiverMe.principal_id,
+        due_at: '2026-12-23T09:00:00.000Z',
+      }];
+      const input: HandoffInput = {
+        v: '1.0', request_id: 'hosted-handoff-brief',
+        receiver_principal_id: receiverMe.principal_id,
+        notes, next_checks: checks, brief,
+      };
+      const createdResponse = await post('/api/v1/handoffs', sender, input);
+      assert.equal(createdResponse.statusCode, 200, createdResponse.body);
+      assert.equal(createdResponse.headers['cache-control'], 'no-store');
+      const created = createdResponse.json<HandoffView>();
+      assert.ok(Value.Check(HandoffView, created));
+      assert.equal(Object.keys(created).length, 16);
+      assert.deepEqual(created.brief, brief);
+      assert.deepEqual(created.next_checks, checks);
+      assert.equal(created.notes, notes);
+      assert.equal(created.created_by, senderMe.principal_id);
+      assert.equal(created.receiver_principal_id, receiverMe.principal_id);
+      assert.equal(created.open_cases.some((item) => item.case_id === caseA), true);
+      assert.equal(created.open_cases.some((item) => item.case_id === caseB), true);
+      assert.equal(createdResponse.body.includes('opal.brief@zoltra.test'), false);
+      assert.equal(createdResponse.body.includes('dara.brief@zoltra.test'), false);
+      assert.equal(createdResponse.body.includes('zoltra-brief-sender'), false);
+      assert.equal(await countHandoffs(), 1);
+
+      const retried = await post('/api/v1/handoffs', sender, input);
+      assert.equal(retried.statusCode, 200, retried.body);
+      assert.deepEqual(retried.json(), created);
+      const conflicted = await post('/api/v1/handoffs', sender, {
+        ...input,
+        brief: [{ ...brief[0], question: 'Edited question under the same request id.' }, brief[1]],
+      });
+      assert.equal(conflicted.statusCode, 409, conflicted.body);
+      assert.deepEqual(conflicted.json(), { error: 'request_conflict' });
+      assert.equal(await countHandoffs(), 1);
+
+      const listResponse = await get('/api/v1/handoffs', receiver);
+      assert.equal(listResponse.statusCode, 200, listResponse.body);
+      assert.equal(listResponse.headers['cache-control'], 'no-store');
+      const listed = listResponse.json<HandoffsRead>();
+      assert.ok(Value.Check(HandoffsRead, listed));
+      assert.deepEqual(
+        listed.handoffs.find((item) => item.handoff_id === created.handoff_id), created);
+      const oneResponse = await get(`/api/v1/handoffs/${created.handoff_id}`, receiver);
+      assert.equal(oneResponse.statusCode, 200, oneResponse.body);
+      assert.equal(oneResponse.headers['cache-control'], 'no-store');
+      assert.deepEqual(oneResponse.json<HandoffView>(), created);
+      const viewerRead = await get(`/api/v1/handoffs/${created.handoff_id}`, viewer);
+      assert.equal(viewerRead.statusCode, 200, viewerRead.body);
+      assert.deepEqual(viewerRead.json<HandoffView>(), created);
+      const anonymousRead = await get('/api/v1/handoffs');
+      assert.equal(anonymousRead.statusCode, 401, anonymousRead.body);
+      assert.deepEqual(anonymousRead.json(), { error: 'no_session' });
+
+      const viewerWrite = await post('/api/v1/handoffs', viewer, input);
+      assert.equal(viewerWrite.statusCode, 403, viewerWrite.body);
+      assert.deepEqual(viewerWrite.json(), { error: 'membership_required' });
+      const viewerAck = await post(
+        `/api/v1/handoffs/${created.handoff_id}/acknowledgements`, viewer,
+        { v: '1.0', request_id: 'hosted-brief-ack-viewer' });
+      assert.equal(viewerAck.statusCode, 403, viewerAck.body);
+      assert.deepEqual(viewerAck.json(), { error: 'membership_required' });
+      const wrongReceiver = await post(
+        `/api/v1/handoffs/${created.handoff_id}/acknowledgements`, sender,
+        { v: '1.0', request_id: 'hosted-brief-ack-wrong' });
+      assert.equal(wrongReceiver.statusCode, 403, wrongReceiver.body);
+      assert.deepEqual(wrongReceiver.json(), { error: 'receiver_required' });
+
+      const beforeBad = await countHandoffs();
+      const bad = (requestId: string, briefValue: unknown) => ({
+        v: '1.0', request_id: requestId, receiver_principal_id: receiverMe.principal_id,
+        notes: 'Reject this brief handoff.', brief: briefValue,
+      });
+      const badRequests: Array<[string, unknown, number, string]> = [
+        ['hosted-brief-shape', 'not an array', 422, 'invalid_contract'],
+        ['hosted-brief-extra-key', [{ ...brief[0], extra: 'not allowed' }], 422, 'invalid_contract'],
+        ['hosted-brief-unknown-case',
+          [{ ...brief[0], case_id: randomUUID(), source_refs: [] }], 422, 'invalid_brief_case'],
+        ['hosted-brief-duplicate-case', [brief[0], { ...brief[1], case_id: caseA }],
+          422, 'invalid_brief'],
+        ['hosted-brief-other-case-source',
+          [{ ...brief[0], source_refs: [obsB.ref] }], 422, 'invalid_brief_source'],
+        ['hosted-brief-missing-source',
+          [{ ...brief[0], source_refs: [randomUUID()] }], 422, 'invalid_brief_source'],
+      ];
+      for (const [requestId, briefValue, status, error] of badRequests) {
+        const response = await post('/api/v1/handoffs', sender, bad(requestId, briefValue));
+        assert.equal(response.statusCode, status, `${requestId}: ${response.body}`);
+        assert.deepEqual(response.json(), { error }, requestId);
+      }
+      assert.equal(await countHandoffs(), beforeBad);
+
+      const ackInput = { v: '1.0', request_id: 'hosted-brief-ack' };
+      const ackedResponse = await post(
+        `/api/v1/handoffs/${created.handoff_id}/acknowledgements`, receiver, ackInput);
+      assert.equal(ackedResponse.statusCode, 200, ackedResponse.body);
+      assert.equal(ackedResponse.headers['cache-control'], 'no-store');
+      const acked = ackedResponse.json<HandoffView>();
+      assert.ok(Value.Check(HandoffView, acked));
+      assert.equal(acked.acknowledged, true);
+      assert.equal(acked.acknowledgement?.acknowledged_by, receiverMe.principal_id);
+      assert.deepEqual(acked.brief, brief);
+      assert.deepEqual(acked.next_checks, checks);
+      assert.equal(acked.notes, notes);
+      const ackRetry = await post(
+        `/api/v1/handoffs/${created.handoff_id}/acknowledgements`, receiver, ackInput);
+      assert.equal(ackRetry.statusCode, 200, ackRetry.body);
+      assert.deepEqual(ackRetry.json(), acked);
+      const secondAck = await post(
+        `/api/v1/handoffs/${created.handoff_id}/acknowledgements`, receiver,
+        { v: '1.0', request_id: 'hosted-brief-ack-2' });
+      assert.equal(secondAck.statusCode, 409, secondAck.body);
+      assert.deepEqual(secondAck.json(), { error: 'already_acknowledged' });
+      const viewerAckedRead = await get(`/api/v1/handoffs/${created.handoff_id}`, viewer);
+      assert.equal(viewerAckedRead.statusCode, 200, viewerAckedRead.body);
+      assert.deepEqual(viewerAckedRead.json<HandoffView>(), acked);
     } finally {
       await hosted.close();
     }

@@ -64,8 +64,9 @@ function findingV1View(finding: FindingView): FindingV1View {
 }
 
 // Manual v1 reads keep the original closed 14-key handoff shape. Structured
-// next-check facts stay on the stored record and HandoffView; projecting them
-// out here keeps old exact-key manual clients readable across mixed histories.
+// next-check and per-case brief facts stay on the stored record and
+// HandoffView; projecting them out here keeps old exact-key manual clients
+// readable across mixed histories.
 function handoffV1View(handoff: HandoffView): HandoffV1View {
   return {
     v: handoff.v, lab_id: handoff.lab_id, handoff_id: handoff.handoff_id,

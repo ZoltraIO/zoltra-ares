@@ -18,7 +18,7 @@
     "test:p07": "npm run build && node --test dist/tests/p07/catalog.test.js dist/tests/p07/coverage.test.js",
     "test:p08": "npm run build && node --test dist/tests/p08/actions.test.js",
     "test:p09": "npm run build && node --test dist/tests/p09/bridge.test.js",
-    "test:p10": "npm run build && node --test dist/tests/p10/intervene.test.js",
+    "test:p10": "npm run build && node --test dist/tests/p10/intervene.test.js dist/tests/p10/manual-handoffs-reader.test.js",
     "test:p11": "npm run build && node --test dist/tests/p11/explorer.test.js dist/tests/p11/identity.test.js dist/tests/p11/hosted.test.js dist/tests/p11/hosted-case-attach.test.js dist/tests/p11/hosted-case-disposition.test.js dist/tests/p11/hosted-case-findings.test.js dist/tests/p11/hosted-case-handoff-links.test.js dist/tests/p11/hosted-handoff-next-check.test.js dist/tests/p11/hosted-search.test.js dist/tests/p11/hosted-worker.test.js dist/tests/p11/hosted-obligation.test.js dist/tests/p11/hosted-inquiry-answer-facts.test.js dist/tests/p11/hosted-inquiry-coverage.test.js dist/tests/p11/hosted-inquiry-labels.test.js dist/tests/p11/hosted-case-attached-reviews.test.js dist/tests/p11/hosted-shift-facts.test.js dist/tests/p11/hosted-native.test.js dist/tests/p11/key-service.test.js",
     "test:p12": "npm run build && node --test dist/tests/p12/invitation.test.js dist/tests/p12/continuity.test.js",
     "test:p16": "npm run build && node --test dist/tests/p16/console.test.js",

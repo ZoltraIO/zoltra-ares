@@ -435,10 +435,32 @@ const HandoffNextChecks = Type.Optional(
   Type.Array(HandoffNextCheck, { maxItems: 20 }),
 );
 
+// Optional structured brief for one open case in the same handoff snapshot.
+// The analyst's text fields are stored exactly as supplied; last_effect and
+// last_effect_at are both recorded or both null, and decision_ids/source_refs
+// must name records linked to that exact case in the same lab.
+export const HandoffBrief = Type.Object({
+  case_id: Id,
+  question: Text(400),
+  last_effect: Type.Union([Text(1000), Type.Null()]),
+  last_effect_at: Type.Union([Time, Type.Null()]),
+  risk: Text(1000),
+  unknowns: Text(1000),
+  decision_ids: Type.Array(Id, { maxItems: 20 }),
+  recommendation: Text(1000),
+  source_refs: Type.Array(Id, { maxItems: 20 }),
+}, Closed);
+export type HandoffBrief = Static<typeof HandoffBrief>;
+
+const HandoffBriefs = Type.Optional(
+  Type.Array(HandoffBrief, { maxItems: 100 }),
+);
+
 export const HandoffInput = Type.Object({
   v: Version, request_id: Id, receiver_principal_id: Id,
   notes: Type.String({ minLength: 1, maxLength: 2000, pattern: '\\S' }),
   next_checks: HandoffNextChecks,
+  brief: HandoffBriefs,
 }, Closed);
 export type HandoffInput = Static<typeof HandoffInput>;
 
@@ -466,14 +488,16 @@ const HandoffV1Fields = {
 };
 
 // Original closed handoff shape kept by existing manual v1 reads. Structured
-// next-check facts stay on HandoffView and the stored record; manual v1 routes
-// project handoffs so old exact-key clients can read mixed histories.
+// next-check and per-case brief facts stay on HandoffView and the stored record;
+// manual v1 routes project handoffs so old exact-key clients can read mixed
+// histories.
 export const HandoffV1View = Type.Object(HandoffV1Fields, Closed);
 export type HandoffV1View = Static<typeof HandoffV1View>;
 
 export const HandoffView = Type.Object({
   ...HandoffV1Fields,
   next_checks: HandoffNextChecks,
+  brief: HandoffBriefs,
 }, Closed);
 export type HandoffView = Static<typeof HandoffView>;
 

@@ -688,6 +688,24 @@ function lossFoundElsewhere(obligation, action) {
     .reduce((last, entry) => (!last || laterChange(entry.conflict.appeared_at, last.conflict.appeared_at) ? entry : last), null);
 }
 
+// What became of the hold a newer case placed on the same invoice. Only the
+// newest one is followed, so this never leads back to the case that asked.
+function newerHold(newer, invoice, all) {
+  const theirs = protectionOf((all || []).find((entry) => entry.case_id === newer.caseId) || null, all);
+  const read = (theirs.conflict || {}).current_readback;
+  if (theirs.kind === 'held') return { state: 'held', label: 'Newer hold', also: '' };
+  if (theirs.kind === 'released') return { state: 'released', label: 'Not on hold', also: ', and that hold was released' };
+  if (theirs.kind === 'lapsed' && read && read.name === invoice && read.on_hold === false) return { state: 'lapsed', label: 'Not on hold', also: ', and a check found that hold gone too' };
+  return { state: 'unsure', label: 'Not confirmed', also: ", but that hold isn't confirmed now" };
+}
+
+const NEWER_ASKS = {
+  held: ['Another case has held this invoice since. Does this case still need work?', 'Held by a newer case'],
+  lapsed: ['A newer hold on this invoice was lost too. Does this case still need work?', 'Newer hold also lost'],
+  released: ['A newer hold on this invoice was released. Does this case still need work?', 'Newer hold released'],
+  unsure: ["A newer hold on this invoice isn't confirmed. Does this case still need work?", 'Newer hold not confirmed'],
+};
+
 function protectionOf(obligation, all) {
   if (!obligation) return { kind: 'unknown', label: 'Unknown', tone: 'warn', action: null, others: [], text: "Protection couldn't be loaded." };
   const invoice = obligation.native_invoice_id;
@@ -741,15 +759,17 @@ function protectionOf(obligation, all) {
         text: `The batch hold no longer covers ${changed} (${plainText(conflict.kind)}).` };
     }
     if (newer) {
-      return { ...base, newer, kind: 'superseded', label: 'Newer hold', tone: 'warn', at: conflict.observed_at,
-        text: 'A check found this hold gone. Another case has held the invoice since, so use that case for its current state.' };
+      const now = newerHold(newer, invoice, all);
+      return { ...base, newer, newerNow: now.state, kind: 'superseded', label: now.label, tone: 'warn', at: conflict.observed_at,
+        text: `A check found this hold gone. Another case has held the invoice since${now.also}. Use that case for its current state.` };
     }
     return { ...base, conflict, foundBy: moved ? moved.actionId : action.action_id, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
       text: CONFLICT_TEXT[conflict.kind] || `The hold no longer matches the invoice (${plainText(conflict.kind) || 'reason not recorded'}).` };
   }
   if (newer) {
-    return { ...base, newer, kind: 'superseded', label: 'Newer hold', tone: 'warn', at: recheck.last_checked_at,
-      text: 'Another case has held this invoice since. Use that case for its current state.' };
+    const now = newerHold(newer, invoice, all);
+    return { ...base, newer, newerNow: now.state, kind: 'superseded', label: now.label, tone: 'warn', at: recheck.last_checked_at,
+      text: `Another case has held this invoice since${now.also}. Use that case for its current state.` };
   }
   const checked = !checkedInstead(action, invoice) && (obligation.work_items || []).some((work) => work.kind === 'invoice.recheck'
     && work.action_id === action.action_id && work.status === 'completed');
@@ -810,9 +830,36 @@ function needOf(obligation, protection) {
   return null;
 }
 
+// Test episodes stored with a simulated source record. They are real rows, not
+// real work, so they are marked and never counted with it. Null means the
+// source record couldn't be read. That case stays listed and is never guessed.
+function isSimulated(obligation) {
+  const { record } = (obligation && obligation.observation) || {};
+  return record ? record.record_kind === 'simulated_episode_source' : null;
+}
+
+// Adds each case the obligations answer left out, marked unread, so a short
+// answer can't make a case, or the doubt about it, disappear.
+function withUnread(obligations, items) {
+  const read = new Set(obligations.map((entry) => entry.case_id));
+  return [...obligations, ...(items || []).filter((item) => !read.has(item.case_id) && read.add(item.case_id)).map((item) => ({
+    unread: true, case_id: item.case_id, case_revision: item.revision, case_status: item.status, owner: item.owner, owner_display_name: item.owner_display_name || item.owner,
+    org_id: item.scope.org_id, source: item.scope.source, native_invoice_id: item.scope.native_invoice_id, opened_at: item.opened_at,
+    assessed_severity: item.assessed_severity, finding_id: item.finding_id, observation: null, actions: [],
+  }))];
+}
+
+const unreadIn = (obligations) => obligations.filter((entry) => entry.unread).length;
+// "2+" when some cases couldn't be read, because more of them may need someone.
+const needsCount = (count, obligations) => `${count}${unreadIn(obligations) ? '+' : ''}`;
+function needsEmpty(obligations) {
+  const unread = unreadIn(obligations);
+  return unread ? `Nothing found in the cases that could be read. ${unread} couldn't be.` : QUEUE_EMPTY.needs;
+}
+
 // The one list behind Needs you in the queue, its count and Shift.
 function casesNeedingYou(obligations) {
-  return byUrgency(obligations.map((entry) => queueEntry(caseFromObligation(entry), entry, obligations)).filter((entry) => entry.need));
+  return byUrgency(obligations.filter((entry) => !entry.unread && !isSimulated(entry)).map((entry) => queueEntry(caseFromObligation(entry), entry, obligations)).filter((entry) => entry.need));
 }
 
 function lapseStep(isOpen) {
@@ -834,10 +881,15 @@ function nextStep(item, obligation, protection) {
   if (stuck && !forMe) return `Don't rely on the hold. Ask Finance to check the invoice.${alsoWaiting}`;
   if (any) {
     return `${actionLabel(forMe || any)} is waiting for ${forMe ? 'your decision' : 'another lab member'}.${
-      kind === 'superseded' ? ' Another case has held this invoice since.'
+      kind === 'superseded' ? ` Another case has held this invoice since.${protection.newerNow === 'held' ? '' : " Don't rely on that hold."}`
         : stuck || ['peer', 'overdue', 'unknown', 'unchecked'].includes(kind) ? " Don't rely on the current hold until someone checks it." : ''}`;
   }
-  if (kind === 'superseded') return 'Another case has held this invoice since. Use that case for its current state.';
+  if (kind === 'superseded') {
+    return { held: 'Another case has held this invoice since. Use that case for its current state.',
+      lapsed: "Follow up on the case with the newer hold. That hold was lost too. Closing this case won't restore either one.",
+      released: 'Read the case with the newer hold first. That hold was released through ARES.',
+      unsure: "Don't rely on the newer hold until a check confirms it. Follow it up on that case." }[protection.newerNow];
+  }
   if (['overdue', 'unknown', 'unchecked'].includes(kind)) return "Don't rely on the hold until a new check confirms it.";
   return isOpen ? 'Review the evidence and choose the next step.' : 'This case is resolved.';
 }
@@ -849,10 +901,27 @@ function attemptText(action) {
   return `${actionLabel(action)} requested ${formatTime(action.requested && action.requested.at)}: ${result}${detail}`;
 }
 
-function sourceFreshness(caseState) {
-  if (!caseState) return "Unknown. The source status couldn't be loaded.";
-  if (!caseState.source_read_at) return 'Unknown. No source read is recorded.';
-  return caseState.stale ? `Out of date. Last read ${formatTime(caseState.source_read_at)}.` : `Current. Last read ${formatTime(caseState.source_read_at)}.`;
+const SOURCE_WORDS = { fresh: ['Current', ''], stale: ['Out of date', 'warn-text'], unknown: ['No confirmed read', 'warn-text'], unavailable: ['Not collected', ''] };
+
+// The server's source_read_at is when the newest record about this item came
+// in. A quiet item is not a stale source, so the two are said separately.
+function sourceFreshness(name, newest) {
+  const { sources, at } = state.status;
+  const list = sources && Array.isArray(sources.sources) ? sources.sources : null;
+  const entry = (list || []).find((each) => each.source === name);
+  const [word] = entry ? SOURCE_WORDS[entry.state] || [capitalize(plainText(entry.state))] : [];
+  const read = entry ? `${name}: ${word.toLowerCase()}${entry.source_read_at ? `, last read ${whenAgo(entry.source_read_at)}` : ''}.`
+    : !at ? 'Checking when this source was last read.' : list ? `${name}: no read status recorded.` : "Source reads couldn't be checked.";
+  return `${read} ${newest === undefined ? "The newest record about this item couldn't be loaded." : newest ? `Newest record about this item came in ${formatTime(newest)}.` : 'No record about this item is stored.'}`;
+}
+
+// The source reads can arrive after the page, so this line is filled in again.
+function sourceFact(item, caseState) {
+  const name = item.scope.source;
+  const newest = caseState ? caseState.source_read_at || null : undefined;
+  const node = el('dd', { class: 'source-fact', text: sourceFreshness(name, newest) });
+  node.repaint = () => { const text = sourceFreshness(name, newest); if (node.textContent !== text) node.textContent = text; };
+  return node;
 }
 
 // Defender text can misstate an amount. The stored record is what counts.
@@ -1059,7 +1128,10 @@ function businessEffect(item, obligation, protection) {
   const read = conflict && conflict.current_readback;
   if (kind === 'none') return 'No hold from this case is stopping payment.';
   if (kind === 'released') return 'The hold no longer stops payment.';
-  if (kind === 'superseded') return "This case's hold doesn't decide whether payment is stopped. The newer one does.";
+  if (kind === 'superseded') {
+    if (protection.newerNow === 'held') return "This case's hold doesn't decide whether payment is stopped. The newer one does.";
+    return protection.newerNow === 'unsure' ? "Unknown. The newer hold isn't confirmed. Don't assume payment is stopped." : "Neither this case's hold nor the newer one is stopping payment.";
+  }
   if (kind === 'held') return 'The hold was stopping payment at the last check.';
   if (kind === 'peer') return `This invoice was still on hold at that check. The peer invoice was meant to stay payable${read && read.status ? `, and its status was ${read.status}` : ''}.`;
   if (kind !== 'lapsed') return "Unknown. Don't assume payment is stopped.";
@@ -1107,7 +1179,7 @@ function currentStateBlock(item, obligation, all, caseState, { owner = null } = 
       el('dt', { text: 'Next step' }), el('dd', { text: nextStep(item, obligation, protection) }),
       owner ? [el('dt', { text: 'Owner' }), el('dd', { text: item.status === 'open' ? owner : `${owner}. The case is resolved.` })] : null,
       el('dt', { text: 'Disputed amount' }), el('dd', { class: amount ? 'mono' : '', text: amount || (obligation ? 'Not recorded' : 'Unknown') }),
-      el('dt', { text: 'Source data' }), el('dd', { text: sourceFreshness(caseState) }),
+      el('dt', { text: 'Source data' }), sourceFact(item, caseState),
       protection.others.length ? el('dt', { text: protection.action ? 'Requests since this hold' : 'Requests' }) : null,
       protection.others.length ? el('dd', {}, protection.others.map((action) => el('p', { text: attemptText(action) }))) : null,
     ),
@@ -1194,7 +1266,7 @@ function questionOf(item, obligation, protection) {
   if (kind === 'unknown') return ['Is the hold in place? The last result is unknown.', 'Hold result unknown'];
   if (stuck) return ["The hold was placed, but a check of it didn't pass. Is it safe to rely on?", 'Hold needs a check'];
   if (any) return [`${actionLabel(any)} is waiting for another lab member. Who can decide it?`, `${actionLabel(any)} waiting`];
-  if (kind === 'superseded') return ['Another case has held this invoice since. Does this case still need work?', 'Held by a newer case'];
+  if (kind === 'superseded') return NEWER_ASKS[protection.newerNow];
   if (kind === 'overdue') return ['The next check of this hold is late. Is it still in place?', 'Hold check is late'];
   if (kind === 'unchecked') return ['No independent check has confirmed this hold. Is it in place?', 'Hold not checked'];
   if (item.status !== 'open') return ['This case is resolved.', 'Resolved'];
@@ -1246,7 +1318,7 @@ function checkedSoFar(item, obligation, protection) {
   return lines;
 }
 
-function stillUnknown(obligation, protection, latest) {
+function stillUnknown(obligation, protection, latest, all) {
   if (!obligation) return ['Everything about holds, checks and decisions on this case. Refresh to try again.'];
   const { kind, conflict } = protection;
   const open = [];
@@ -1254,8 +1326,10 @@ function stillUnknown(obligation, protection, latest) {
     const by = (conflict.current_readback || {}).modified_by;
     open.push(`Why the invoice changed. The ERP names ${by || 'no one'} and gives no reason.`);
   }
-  if (latest) open.push(`Anything after ${formatTime(latest.at)}. No newer check is recorded.`);
-  else open.push("The invoice's state in the ERP. No check is recorded.");
+  const unread = (all || []).filter((entry) => entry.unread && entry.org_id === obligation.org_id && entry.native_invoice_id === obligation.native_invoice_id);
+  if (unread.length) open.push(`Whether another case holds or checked this invoice since. Case ${unread.map((entry) => entry.case_id.slice(0, 8)).join(', ')} couldn't be read.`);
+  if (latest) open.push(`Anything after ${formatTime(latest.at)}. No newer check ${unread.length ? 'was found in the cases that could be read' : 'is recorded'}.`);
+  else open.push(`The invoice's state in the ERP. No check ${unread.length ? 'was found in the cases that could be read' : 'is recorded'}.`);
   const replies = repliesOf(obligation);
   if (!replies) open.push("What the customer was told. The replies couldn't be read.");
   else if (replies.some((reply) => replyState(reply).label !== 'Verified')) open.push(`What the customer was told. Replies: ${replySummary(obligation)}.`);
@@ -1281,7 +1355,7 @@ function briefOf(item, obligation, all) {
   return { item, obligation, protection, latest, question, short, next,
     tone: protection.tone || (forMe ? 'warn' : ''), label: protection.kind === 'lapsed' ? 'Protection lapsed' : forMe ? 'Decision needed' : protection.label,
     stake: atStake(item, obligation, latest), wait: ifYouWait(obligation, protection, latest),
-    checked: checkedSoFar(item, obligation, protection), unknown: stillUnknown(obligation, protection, latest),
+    checked: checkedSoFar(item, obligation, protection), unknown: stillUnknown(obligation, protection, latest, all),
     amounts: said ? amountNote(`${said.observed_behavior || ''} ${said.why || ''}`, obligation.observation && obligation.observation.record) : null,
     recommend: `${nextStep(item, obligation, protection)}${protection.kind !== 'lapsed' && forMe ? ' Compare the request with the evidence, then approve it or decline it with a reason.' : ''}` };
 }
@@ -1306,6 +1380,7 @@ function decisionBlock(brief, { spot, heading = 'h2', actions = [], line = null 
     el('p', { class: 'decide-top' },
       el('span', { class: `decide-label ${brief.tone}`, text: brief.label }),
       severityNode(item, spot),
+      isSimulated(brief.obligation) === false ? null : el('span', { class: 'sim-mark', text: isSimulated(brief.obligation) ? 'Simulated' : 'Type unknown' }),
       line,
       protection.changedAt ? el('span', { class: 'decide-age', title: formatTime(protection.changedAt), text: `Changed ${agoText(protection.changedAt)}` }) : null),
     el(heading, { id: `${spot}-question`, class: 'decide-question', text: brief.question }),
@@ -1378,15 +1453,15 @@ function paintStatus() {
   const facts = document.getElementById('strip-facts');
   if (!facts || !state.me) return;
   const { data } = state.arrivals;
-  const obligations = data && Array.isArray(data.obligations) ? data.obligations : null;
+  const obligations = data && Array.isArray(data.obligations) ? withUnread(data.obligations, data.cases) : null;
   const link = (id, href, text, tone) => el('a', { id, class: tone || '', href, text });
   const nodes = [];
   if (obligations) {
     const needing = casesNeedingYou(obligations);
     const lapsed = needing.filter(({ need }) => need.rank === 0).length;
-    const free = obligations.filter((entry) => entry.case_status === 'open' && entry.owner === 'admin').length;
+    const free = obligations.filter((entry) => entry.case_status === 'open' && entry.owner === 'admin' && !isSimulated(entry)).length;
     const late = obligations.filter((entry) => protectionOf(entry, obligations).kind === 'overdue').length;
-    nodes.push(link('strip-needs', '#/queue?view=needs', `${needing.length} ${needing.length === 1 ? 'needs' : 'need'} you`, needing.length ? 'danger' : ''));
+    nodes.push(link('strip-needs', '#/queue?view=needs', `${needsCount(needing.length, obligations)} ${needing.length === 1 && !unreadIn(obligations) ? 'needs' : 'need'} you`, needing.length ? 'danger' : unreadIn(obligations) ? 'warn' : ''));
     if (lapsed) nodes.push(el('span', { text: `${lapsed} lapsed` }));
     nodes.push(link('strip-unassigned', '#/queue?view=unassigned', `${free} unassigned`));
     if (late) nodes.push(link('strip-late', '#/actions', `${late} ${late === 1 ? 'check' : 'checks'} late`, 'warn'));
@@ -1403,6 +1478,7 @@ function paintStatus() {
   const button = document.getElementById('pause-toggle');
   button.textContent = paused ? 'Paused' : 'Pause';
   button.classList.toggle('paused', paused);
+  for (const node of document.querySelectorAll('.source-fact')) node.repaint();
   const panel = document.getElementById('shift-sources');
   if (panel && obligations) panel.replaceWith(sourcesSection(obligations));
 }
@@ -1480,7 +1556,7 @@ function parseHash(hash = window.location.hash) {
   if (parts[0] === 'queue') {
     const query = new URLSearchParams(queryPart);
     const view = query.get('view');
-    return { name: 'queue', view: QUEUE_VIEWS.some(([id]) => id === view) ? view : 'open', selected: query.get('case') || null };
+    return { name: 'queue', view: view === SIMULATED_VIEW || QUEUE_VIEWS.some(([id]) => id === view) ? view : 'open', selected: query.get('case') || null };
   }
   if (parts[0] === 'cases' && parts[1] && parts[2] === 'conversation') {
     return { name: 'conversation', id: decodeURIComponent(parts[1]) };
@@ -1880,7 +1956,8 @@ function shiftNeedsSection(obligations) {
   const needing = casesNeedingYou(obligations);
   const [first, ...rest] = needing;
   const shown = rest.slice(0, 4);
-  const node = section('Needs you', String(needing.length), first ? [
+  const unread = unreadIn(obligations);
+  const node = section('Needs you', needsCount(needing.length, obligations), first ? [
     decisionCard(first, obligations),
     ...shown.map(({ item, obligation, protection, need }) => {
       const brief = briefOf(item, obligation, obligations);
@@ -1891,7 +1968,8 @@ function shiftNeedsSection(obligations) {
       ], [severityNode(item, `needs-${item.case_id}`), el('span', { class: `pill ${need.rank === 0 ? 'danger' : 'warn'}`, text: need.label })]);
     }),
     needing.length > 1 ? el('p', { class: 'row-note' }, el('a', { class: 'state-link', href: '#/queue?view=needs', text: `Show all ${needing.length} in the queue` })) : null,
-  ] : el('p', { class: 'empty', text: QUEUE_EMPTY.needs }));
+    unread ? el('p', { class: 'row-note', text: `${unread} ${unread === 1 ? "case couldn't" : "cases couldn't"} be read, so more may need you. Refresh to try again.` }) : null,
+  ] : el('p', { class: 'empty', text: needsEmpty(obligations) }));
   node.id = 'shift-needs';
   node.dataset.cases = needing.map(({ item, need }) => `${item.case_id} ${need.label}`).sort().join();
   return node;
@@ -1921,7 +1999,11 @@ function waitingHandoffs(handoffs) {
 // Work the analyst may want next. Each line opens the list it was counted from.
 function shiftWorkSection(obligations, unclaimed) {
   if (!Array.isArray(obligations)) return null;
-  const open = obligations.filter((entry) => entry.case_status === 'open');
+  const everyOpen = obligations.filter((entry) => entry.case_status === 'open');
+  const open = everyOpen.filter((entry) => !isSimulated(entry));
+  const simulated = everyOpen.length - open.length;
+  const untyped = open.filter((entry) => isSimulated(entry) === null).length;
+  const unread = unreadIn(open);
   const mine = open.filter((entry) => entry.owner === state.me.principal_id);
   const free = open.filter((entry) => entry.owner === 'admin');
   const others = open.filter((entry) => waitingRequests(entry).length && !waitingForMe(entry).length);
@@ -1933,7 +2015,9 @@ function shiftWorkSection(obligations, unclaimed) {
     line('work-unassigned', '#/queue?view=unassigned', String(free.length), 'Unassigned', free.length ? oldest(free) : 'Every open case has an owner.'),
     others.length ? line('work-others', '#/actions', String(others.length), 'Waiting on others', 'Requests another lab member has to decide.') : null,
     line('work-zoltra', '#/queue?view=zoltra', '-', 'Zoltra handling', 'Counted when you open the list. Each case is read separately.'),
-    line('work-nocase', '#/search?view=nocase', unclaimed.length >= RECORDS_LISTED ? `${RECORDS_LISTED}+` : String(unclaimed.length), 'Records with no case', unclaimed.length ? `Newest received ${whenAgo(unclaimed[0].received_at)}.` : 'None waiting.')));
+    line('work-nocase', '#/search?view=nocase', unclaimed.length >= RECORDS_LISTED ? `${RECORDS_LISTED}+` : String(unclaimed.length), 'Records with no case', unclaimed.length ? `Newest received ${whenAgo(unclaimed[0].received_at)}.` : 'None waiting.'),
+    simulated ? line('work-simulated', '#/queue?view=simulated', String(simulated), 'Simulated', 'Test episodes. Not counted as open work.') : null,
+    untyped ? line('work-untyped', '#/queue', String(untyped), 'Type unknown', `Counted as open work, but may be simulated.${unread ? ` Holds and decisions on ${unread === untyped ? 'them' : `${unread} of them`} couldn't be read.` : ''}`) : null));
 }
 
 // Claiming stays one click away, but only for the newest few.
@@ -1989,7 +2073,7 @@ function shiftChecksSection(obligations, handoffs) {
 function sourcesSection(obligations) {
   const { sources, at } = state.status;
   const list = sources && Array.isArray(sources.sources) ? sources.sources : null;
-  const open = obligations.filter((entry) => entry.case_status === 'open');
+  const open = obligations.filter((entry) => entry.case_status === 'open' && !isSimulated(entry));
   const uses = (entry) => open.filter((other) => other.source === entry.source).length;
   // Sources that open cases depend on come first. The rest take one line.
   const used = (list || []).filter(uses);
@@ -2000,7 +2084,7 @@ function sourcesSection(obligations) {
     : !list ? el('p', { class: 'empty', text: "Source reads couldn't be checked. Refresh to try again." })
       : list.length ? [...used.map((entry) => {
         const count = uses(entry);
-        const [word, tone] = { fresh: ['Current', ''], stale: ['Out of date', 'warn-text'], unknown: ['No confirmed read', 'warn-text'], unavailable: ['Not collected', ''] }[entry.state] || [plainText(entry.state), 'warn-text'];
+        const [word, tone] = SOURCE_WORDS[entry.state] || [plainText(entry.state), 'warn-text'];
         return el('div', { class: 'side-item' },
           el('p', { class: 'row-title', text: entry.source }),
           el('p', {}, el('span', { class: tone, text: word }), entry.source_read_at ? `, last read ${whenAgo(entry.source_read_at)}.` : '.'),
@@ -2029,25 +2113,26 @@ function shiftContent(data, handoffs) {
   const cases = Array.isArray(data.cases) ? data.cases : [];
   const unclaimed = Array.isArray(data.unclaimed) ? data.unclaimed : [];
   const changes = Array.isArray(data.recent_changes) ? data.recent_changes : [];
+  const obligations = Array.isArray(data.obligations) ? withUnread(data.obligations, cases) : null;
   return el('div', { class: 'shift' },
     el('div', { class: 'shift-head' },
       el('h1', { text: 'Shift' }),
       el('p', {}, el('span', { id: 'shift-interval', text: intervalText() }), ' ', el('span', { id: 'shift-unseen', text: unseenText() }))),
     el('div', { class: 'shift-main' },
       waitingHandoffs(handoffs),
-      shiftNeedsSection(data.obligations),
-      shiftWorkSection(data.obligations, unclaimed),
+      shiftNeedsSection(obligations),
+      shiftWorkSection(obligations, unclaimed),
       shiftUnclaimedSection(unclaimed),
       section('Recent changes', changes.length ? `Newest ${Math.min(5, changes.length)}` : 'None', changes.length ? changes.slice(0, 5).map((item) => row([
         el('p', { text: `${item.principal_label} ${changeSummary(item.change)}` }),
-        el('p', { class: 'row-sub', text: formatTime(item.recorded_at) }),
+        el('p', { class: 'row-sub', text: [(cases.find((entry) => entry.case_id === item.case_id) || { scope: {} }).scope.native_invoice_id, formatTime(item.recorded_at)].filter(Boolean).join(' · ') }),
         ...(attachInput(item) ? [recordLine(attachInput(item).evidence_ref, `recent-${item.change.target || ''}-${item.revision}`), attachNoteLine(attachInput(item))].flat() : []),
-      ], item.change && item.change.target ? el('a', { id: `recent-${item.case_id}-${item.revision}`, class: 'state-link', href: caseHash(item.change.target), text: `Case ${String(item.change.target).slice(0, 8)}` }) : null))
+      ], el('a', { id: `recent-${item.case_id}-${item.revision}`, class: 'state-link', href: caseHash(item.case_id), text: `Case ${item.case_id.slice(0, 8)}` })))
         : el('p', { class: 'empty', text: 'No case activity yet.' }))),
     el('aside', { class: 'shift-side', 'aria-label': 'Shift status' },
       shiftOutcomesSection(data.obligations),
       shiftChecksSection(data.obligations, handoffs),
-      Array.isArray(data.obligations) ? sourcesSection(data.obligations) : null,
+      obligations ? sourcesSection(obligations) : null,
       shiftZoltraSection(data.defender, cases)));
 }
 
@@ -2117,13 +2202,17 @@ async function renderActionsView(token) {
 const QUEUE_VIEWS = [
   ['needs', 'Needs you'], ['open', 'All open'], ['mine', 'Mine'], ['unassigned', 'Unassigned'],
   ['zoltra', 'Zoltra handling'], ['unreviewed', 'Unreviewed'], ['resolved', 'Resolved']];
+// Reached by link from Shift and the lists that leave these out. It isn't a filter on live work.
+const SIMULATED_VIEW = 'simulated';
 const QUEUE_EMPTY = {
+  simulated: 'No open simulated cases.',
   needs: 'No lapsed holds, stuck holds or decisions waiting for you.',
   open: 'No open cases.', mine: 'You have no open cases.', unassigned: 'No unassigned cases.', resolved: 'No resolved cases.',
   zoltra: 'Zoltra has no unfinished reviews or questions on open cases.',
   unreviewed: 'Every open case has a finding or decision recorded by a person.',
 };
 const QUEUE_ABOUT = {
+  simulated: 'Open cases made from simulated test records. They stay out of the other lists and the counts.',
   zoltra: "Open cases where a Zoltra review or question isn't finished. Chat replies in progress aren't listed here.",
   unreviewed: "Open cases with no finding or decision recorded by a person. ARES doesn't record who has only read a case.",
 };
@@ -2142,9 +2231,10 @@ function onePane() {
   return window.matchMedia('(max-width: 959px)').matches;
 }
 
-function queueEntry(item, obligation, all) {
+function queueEntry(item, stored, all) {
+  const obligation = stored && !stored.unread ? stored : null;
   const protection = protectionOf(obligation, all);
-  return { item, obligation, protection, need: needOf(obligation, protection) };
+  return { item, obligation, protection, need: needOf(obligation, protection), simulated: isSimulated(obligation) };
 }
 
 function caseFromObligation(entry) {
@@ -2235,19 +2325,19 @@ function queueRow(entry, selected) {
   const main = need && need.rank === 1 ? { label: 'Decision', tone: 'warn' } : protection;
   // Work that needs a person keeps first place, even in these lists.
   const shown = note && !need ? note : main;
-  const under = !note ? status : need ? note.label : note.under || main.label;
+  const under = !note ? (entry.simulated ? 'Simulated' : entry.simulated === null ? 'Type unknown' : status) : need ? note.label : note.under || main.label;
   const age = ageText(item.opened_at);
   const [question, short] = questionOf(item, obligation, protection);
   return el('div', {
     class: `q-row${selected ? ' selected' : ''}`, role: 'option', id: `row-${item.case_id}`,
     'aria-selected': selected ? 'true' : 'false', tabindex: selected ? '0' : '-1',
-    'aria-label': `${invoice}, ${item.scope.org_id}, case ${item.case_id.slice(0, 8)}. ${short}. ${status}. ${shown.label}. ${note ? `${under}. ` : ''}Owner ${item.owner_display_name}. Age ${age}. Severity ${severityOf(item).word.toLowerCase()}.`,
+    'aria-label': `${invoice}, ${item.scope.org_id}, case ${item.case_id.slice(0, 8)}. ${short}. ${status}. ${shown.label}. ${note ? `${under}. ` : ''}Owner ${item.owner_display_name}. Age ${age}. Severity ${severityOf(item).word.toLowerCase()}.${entry.simulated ? ' Simulated.' : entry.simulated === null ? ' Type unknown.' : ''}`,
     dataset: { caseId: item.case_id },
   },
   severityNode(item),
   el('span', { class: 'q-cell' },
     el('span', { class: 'q-main', text: short, title: question }),
-    el('span', { class: 'q-sub', text: `${invoice} · ${item.case_id.slice(0, 8)}`, title: `${invoice}, case ${item.case_id}` })),
+    el('span', { class: 'q-sub', text: `${invoice} · ${item.case_id.slice(0, 8)}`, title: `${invoice}, case ${item.case_id}${entry.simulated ? ', simulated' : ''}` })),
   el('span', { class: 'q-cell' },
     el('span', { class: 'q-owner', text: item.owner_display_name, title: item.owner_display_name }),
     el('span', { class: 'q-sub', text: item.scope.org_id, title: item.scope.org_id })),
@@ -2319,7 +2409,7 @@ function queuePreview(entry, all, caseState) {
       siblings.map((other) => el('p', {}, el('button', {
         class: 'link mono', type: 'button', text: other.case_id.slice(0, 8), 'aria-label': `Preview case ${other.case_id.slice(0, 8)}`,
         onclick: () => { void selectCase(other.case_id, { focus: 'preview' }); },
-      }), ` ${questionOf(caseFromObligation(other), other, protectionOf(other, all))[1]}, opened ${formatTime(other.opened_at)}, owner ${other.owner_display_name}`))) : null,
+      }), ` ${other.unread ? "Couldn't be read" : questionOf(caseFromObligation(other), other, protectionOf(other, all))[1]}, opened ${formatTime(other.opened_at)}, owner ${other.owner_display_name}`))) : null,
     el('section', { class: 'p-part' }, el('h3', { text: 'What the records show' }), joinedFacts(item, obligation, all)),
     el('section', { class: 'p-part' }, el('h3', { text: 'What opened this case' }), sourceRecord(obligation && obligation.observation)),
     el('section', { class: 'p-part' }, el('h3', { text: 'Zoltra\'s latest statement' }),
@@ -2529,8 +2619,31 @@ function queueDivider() {
 }
 
 
+// What this list couldn't read, and where that leaves the cases in it.
+function queueUnread(queue) {
+  const { view, entries, obligations } = queue;
+  const allOpen = () => el('a', { id: 'queue-all', class: 'state-link', href: queueHash('open'), text: 'Show all open cases' });
+  const node = (...parts) => el('p', { id: 'queue-unread', class: 'q-warn', role: 'status' }, parts);
+  if (!obligations) {
+    const lost = "Protection and decisions couldn't be loaded. This list can't show what needs you. ";
+    return view === 'needs' ? node(lost, 'Refresh to try again. ', allOpen())
+      : node(lost, "ARES can't tell which cases are simulated, so none are left out. Refresh to try again.");
+  }
+  const cases = (count, one, many) => `${count} ${count === 1 ? `case ${one}` : `cases ${many}`}`;
+  if (view === 'needs') {
+    const unread = unreadIn(obligations);
+    return unread ? node(`${cases(unread, "couldn't", "couldn't")} be read, so more may need you. Refresh to try again. `, allOpen()) : null;
+  }
+  const unread = entries.filter((entry) => !entry.obligation).length;
+  const untyped = entries.filter((entry) => entry.obligation && entry.simulated === null).length;
+  if (!unread && !untyped) return null;
+  return node([unread ? `${cases(unread, "couldn't", "couldn't")} be read. Holds, decisions and type are unknown.` : '',
+    untyped ? `${cases(untyped, 'has', 'have')} no source record, so the type is unknown.` : '',
+    view === SIMULATED_VIEW ? 'Listed here because they may be simulated.' : 'They may be simulated.', 'Refresh to try again.'].filter(Boolean).join(' '));
+}
+
 function renderQueue(queue) {
-  const needs = queue.needs === null ? '?' : String(queue.needs);
+  const needs = queue.needs === null ? '?' : needsCount(queue.needs, queue.obligations);
   const tabs = el('nav', { class: 'q-tabs', 'aria-label': 'Queue filters' }, QUEUE_VIEWS.map(([id, label]) => el('a', {
     id: `filter-${id}`, class: `q-tab${queue.view === id ? ' active' : ''}`, href: queueHash(id, queue.selected),
     'aria-current': queue.view === id ? 'true' : undefined,
@@ -2550,8 +2663,9 @@ function renderQueue(queue) {
       el('div', { class: 'q-tools' },
         el('h1', { id: 'queue-title', class: 'sr-only', tabindex: '-1', text: 'Queue' }), tabs,
         el('button', { id: 'preview-show', class: 'strip-button q-hide', type: 'button', text: 'Show preview', onclick: () => { togglePreview(); } })),
-      queue.obligations ? null : el('p', { class: 'q-warn', role: 'status', text: "Protection and decisions couldn't be loaded. This list can't show what needs you." }),
-      QUEUE_ABOUT[queue.view] ? el('p', { id: 'queue-about', class: 'q-about', text: `${QUEUE_ABOUT[queue.view]}${unread ? ` ${unread} ${unread === 1 ? "case couldn't" : "cases couldn't"} be checked.` : ''}` }) : null,
+      queueUnread(queue),
+      queue.left ? el('p', { id: 'queue-left', class: 'q-about' }, `${queue.left} simulated ${queue.left === 1 ? "case isn't" : "cases aren't"} listed here. `, queue.view === 'resolved' ? null : el('a', { id: 'queue-simulated', class: 'state-link', href: queueHash(SIMULATED_VIEW), text: 'Show simulated cases' })) : null,
+      QUEUE_ABOUT[queue.view] && (queue.obligations || queue.view !== SIMULATED_VIEW) ? el('p', { id: 'queue-about', class: 'q-about', text: `${QUEUE_ABOUT[queue.view]}${unread ? ` ${unread} ${unread === 1 ? "case couldn't" : "cases couldn't"} be checked.` : ''}` }) : null,
       el('p', { id: 'queue-away', class: 'q-warn', hidden: 'hidden', text: "The case you're previewing isn't in this list. It stays open until you pick another." }),
       el('div', { class: 'q-head' }, queueOrder(false), ['Case', 'Owner', queue.view === 'zoltra' ? 'Zoltra' : queue.view === 'unreviewed' ? 'Review' : 'Protection', 'Age'].map((text) => el('span', { text }))),
       el('div', {
@@ -2565,7 +2679,7 @@ function renderQueue(queue) {
           const node = event.target.closest('.q-row');
           if (node) window.location.hash = `#/cases/${encodeURIComponent(node.dataset.caseId)}`;
         },
-      }, rows.length ? rows : el('p', { class: 'empty', text: queue.view === 'needs' && !queue.obligations ? "Can't tell what needs you right now." : queue.noneOpen ? QUEUE_EMPTY.open : QUEUE_EMPTY[queue.view] })),
+      }, rows.length ? rows : el('p', { class: 'empty', text: queue.view === 'needs' ? (queue.obligations ? needsEmpty(queue.obligations) : "Can't tell what needs you right now.") : queue.noneOpen ? QUEUE_EMPTY.open : QUEUE_EMPTY[queue.view] })),
     ),
     queueDivider(),
     el('section', {
@@ -2581,20 +2695,22 @@ function renderQueue(queue) {
 
 async function renderQueueView(token) {
   const route = parseHash();
-  const deep = Boolean(QUEUE_ABOUT[route.view]);
-  const listed = route.view === 'needs' || deep ? 'open' : route.view;
+  const simulatedOnly = route.view === SIMULATED_VIEW;
+  const deep = Boolean(QUEUE_ABOUT[route.view]) && !simulatedOnly;
+  const listed = route.view === 'needs' || deep || simulatedOnly ? 'open' : route.view;
   const [result, obligationsResult] = await Promise.all([
     api(`/api/v1/queue?view=${encodeURIComponent(listed)}`), api('/api/v1/obligations').catch(() => ({ ok: false })),
   ]);
   if (token !== state.renderToken) return null;
   if (!result.ok) throw new Error(errorMessage(result, 'Queue could not be loaded.'));
+  const items = Array.isArray(result.data.items) ? result.data.items : [];
   const obligations = obligationsResult.ok && obligationsResult.data && Array.isArray(obligationsResult.data.obligations)
-    ? obligationsResult.data.obligations : null;
+    ? withUnread(obligationsResult.data.obligations, [...items, ...((state.arrivals.data && state.arrivals.data.cases) || [])]) : null;
   const byCase = new Map((obligations || []).map((entry) => [entry.case_id, entry]));
   const needing = casesNeedingYou(obligations || []);
-  const items = Array.isArray(result.data.items) ? result.data.items : [];
   let entries = route.view === 'needs' ? sortQueue(needing)
-    : sortQueue(items.map((item) => queueEntry(item, byCase.get(item.case_id) || null, obligations)));
+    : sortQueue(items.map((item) => queueEntry(item, byCase.get(item.case_id) || null, obligations))).filter((entry) => entry.simulated === null || entry.simulated === simulatedOnly);
+  const left = route.view === 'needs' || simulatedOnly ? 0 : items.length - entries.length;
   if (deep) {
     entries = await readEachCase(entries, route.view, token);
     if (token !== state.renderToken) return null;
@@ -2602,7 +2718,7 @@ async function renderQueueView(token) {
   // The selection is read again here because it can change while loading.
   const chosen = parseHash().selected;
   const selected = chosen || (entries.length && !onePane() ? entries[0].item.case_id : null);
-  const queue = { view: route.view, entries, obligations, needs: obligations ? needing.length : null, selected, load: 0, states: new Map(), noneOpen: deep && !items.length };
+  const queue = { view: route.view, entries, obligations, needs: obligations ? needing.length : null, selected, load: 0, states: new Map(), noneOpen: deep && items.length === left, left };
   const node = renderQueue(queue);
   return { node, after: () => {
     const arriving = !state.queue;
@@ -2848,7 +2964,7 @@ function paintInterval() {
 // One entry per case, or per record that has no case. The keys name each
 // change, so a change is announced once and not on every check.
 function newsOf(obligations, unclaimed) {
-  const cases = obligations.map((obligation) => {
+  const cases = obligations.filter((obligation) => !isSimulated(obligation)).map((obligation) => {
     const item = caseFromObligation(obligation);
     const protection = protectionOf(obligation, obligations);
     const need = needOf(obligation, protection);
@@ -2952,7 +3068,7 @@ async function checkArrivals() {
   if (handoff && arrivals.visit.handoffAt === undefined) void handoff.then(moveFloor);
   if (!used) return;
   // A page loaded after this check was sent is newer than its answer.
-  if (run.token === state.renderToken) updatePageInPlace(data.obligations);
+  if (run.token === state.renderToken) updatePageInPlace(withUnread(data.obligations, data.cases));
   paintArrivals();
 }
 
@@ -3049,9 +3165,9 @@ function updatePageInPlace(obligations) {
   if (shift) {
     const changed = shift.dataset.cases !== needing.join();
     const shown = shift.dataset.cases ? shift.dataset.cases.split(',').length : 0;
-    shift.querySelector('.section-head span').textContent = changed ? `${needing.length} now. Refresh to update this list.` : String(shown);
+    shift.querySelector('.section-head span').textContent = changed ? `${needsCount(needing.length, obligations)} now. Refresh to update this list.` : needsCount(shown, obligations);
     const empty = shift.querySelector('.empty');
-    if (empty) empty.textContent = needing.length ? NEEDS_BEHIND : QUEUE_EMPTY.needs;
+    if (empty) empty.textContent = needing.length ? NEEDS_BEHIND : needsEmpty(obligations);
   }
   const queue = state.queue;
   const rows = document.getElementById('queue-rows');
@@ -3060,15 +3176,17 @@ function updatePageInPlace(obligations) {
   queue.obligations = obligations;
   queue.needs = needing.length;
   const count = document.getElementById('queue-count');
-  count.textContent = String(needing.length);
+  count.textContent = needsCount(needing.length, obligations);
   count.classList.toggle('some', needing.length > 0);
-  document.getElementById('filter-needs').setAttribute('aria-label', `Needs you, ${needing.length}`);
+  document.getElementById('filter-needs').setAttribute('aria-label', `Needs you, ${needsCount(needing.length, obligations)}`);
   const empty = rows.querySelector('.empty');
-  if (empty && queue.view === 'needs') empty.textContent = needing.length ? NEEDS_BEHIND : QUEUE_EMPTY.needs;
+  if (empty && queue.view === 'needs') empty.textContent = needing.length ? NEEDS_BEHIND : needsEmpty(obligations);
   queue.entries = queue.entries.map((entry) => {
     const latest = byCase.get(entry.item.case_id);
-    return latest ? { ...queueEntry(caseFromObligation(latest), latest, obligations), note: entry.note } : entry;
+    return latest ? { ...queueEntry(latest.unread ? entry.item : caseFromObligation(latest), latest, obligations), note: entry.note } : entry;
   });
+  const [was, now] = [document.getElementById('queue-unread'), queueUnread(queue)];
+  if (was && now) was.replaceWith(now); else if (was) was.remove(); else if (now) document.querySelector('.q-tools').after(now);
   const label = (node) => node.getAttribute('aria-label').replace(/ Age [^.]*\./, '');
   for (const entry of queue.entries) {
     const node = document.getElementById(`row-${entry.item.case_id}`);
@@ -3594,8 +3712,8 @@ function caseStateSection(item, caseState, pausesState) {
   const incident = stateData.incident || {};
   const waiting = Array.isArray(stateData.waiting_action_ids) ? stateData.waiting_action_ids : [];
   const rows = [
-    el('dt', { text: 'Source data' }), el('dd', { text: sourceFreshness(caseState) }),
-    el('dt', { text: 'Zoltra' }), el('dd', { text: zoltraStatus() ? `${contactOf(zoltraStatus()).text}.` : `${capitalize(plainText(stateData.defender_connection || 'unknown'))}. The time of that contact isn't recorded here.` }),
+    el('dt', { text: 'Source data' }), sourceFact(item, caseState),
+    el('dt', { text: 'Zoltra' }), el('dd', { text: `${contactOf(caseState ? { connection: stateData.defender_connection, checked_at: stateData.defender_checked_at } : zoltraStatus()).text}.` }),
     el('dt', { text: 'Waiting on decision' }), el('dd', { text: !caseState ? NOT_LOADED : stateData.worker_waiting_on_decision ? `Yes - ${waiting.join(', ') || 'action pending'}` : 'No' }),
     el('dt', { text: 'Incident' }), el('dd', { text: !caseState ? NOT_LOADED : incident.sustained ? `Ongoing (${(incident.basis || []).map(plainText).join(', ')})` : 'No ongoing incident' }),
     el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
@@ -5651,12 +5769,16 @@ function conversationComposer(caseId, conversation, caseInfo) {
   );
 }
 
+function caseChoice(entry) {
+  return `${entry.scope.native_invoice_id} (${entry.scope.org_id}), case ${entry.case_id.slice(0, 8)}`;
+}
+
 function scopeSelect(cases, current, onChange) {
   const select = el('select', { 'aria-label': 'Conversation case', onchange: (event) => { onChange(event.target.value); } },
     el('option', { value: '', text: 'Choose a case...' }),
     ...(Array.isArray(cases) ? cases : []).map((entry) => el('option', {
       value: entry.case_id,
-      text: `${entry.scope.native_invoice_id} (${entry.scope.org_id})`,
+      text: caseChoice(entry),
     })),
   );
   select.value = current || '';
@@ -8023,12 +8145,16 @@ function authorityDefaults() {
   };
 }
 
+function authorityName(id) {
+  return (state.authority && state.authority.names && state.authority.names.get(id)) || id;
+}
+
 function grantHistoryTable(revisions) {
   const list = Array.isArray(revisions) ? revisions : [];
   if (!list.length) return el('p', { class: 'empty', text: 'No revision history recorded.' });
   return el('div', { class: 'stack' }, list.slice().reverse().map((entry) => el('p', {
     class: 'row-sub',
-    text: `Revision ${entry.revision}, ${plainText(entry.change_kind)} by ${entry.author} at ${formatTime(entry.recorded_at)} - status ${entry.grant.status}, limit ${entry.grant.limit.max_amount} USD, until ${formatTime(entry.grant.valid_until)}${entry.grant.revoked ? `, revoked: ${entry.grant.revoked.reason}` : ''}`,
+    text: `Revision ${entry.revision}, ${plainText(entry.change_kind)} by ${authorityName(entry.author)} at ${formatTime(entry.recorded_at)} - status ${entry.grant.status}, limit ${entry.grant.limit.max_amount} USD, until ${formatTime(entry.grant.valid_until)}${entry.grant.revoked ? `, revoked: ${entry.grant.revoked.reason}` : ''}`,
   })));
 }
 
@@ -8037,7 +8163,7 @@ function precedentHistoryView(revisions) {
   if (!list.length) return el('p', { class: 'empty', text: 'No precedent history recorded.' });
   return el('div', { class: 'stack' }, list.slice().reverse().map((entry) => el('p', {
     class: 'row-sub',
-    text: `Revision ${entry.revision}, ${plainText(entry.change_kind)} by ${entry.author} at ${formatTime(entry.recorded_at)} - ${entry.instruction} (identities ${entry.identities.join(', ') || 'none'}; ${entry.valid_from} to ${entry.valid_until})${entry.revoked ? ` - revoked: ${entry.revoked.reason}` : ''}`,
+    text: `Revision ${entry.revision}, ${plainText(entry.change_kind)} by ${authorityName(entry.author)} at ${formatTime(entry.recorded_at)} - ${entry.instruction} (identities ${entry.identities.join(', ') || 'none'}; ${entry.valid_from} to ${entry.valid_until})${entry.revoked ? ` - revoked: ${entry.revoked.reason}` : ''}`,
   })));
 }
 
@@ -8082,7 +8208,7 @@ function grantRows(auth) {
     return el('tr', { dataset: { grant: grant.grant_id, state: now.label } },
       el('td', {},
         el('p', { class: 'row-title', text: grant.grant_id }),
-        el('p', { class: 'row-sub', text: `revision ${grant.revision} · owner ${grant.grant_owner}` }),
+        el('p', { class: 'row-sub', text: `revision ${grant.revision} · owner ${authorityName(grant.grant_owner)}`, title: grant.grant_owner }),
         el('p', { class: 'row-sub', text: `updated ${formatTime(grant.updated_at)}` }),
       ),
       el('td', {},
@@ -8188,7 +8314,7 @@ function precedentForm(auth) {
   const caseIds = [];
   for (const entry of openCases) if (!caseIds.includes(entry.case_id)) caseIds.push(entry.case_id);
   for (const id of form.affected_cases || []) if (!caseIds.includes(id)) caseIds.push(id);
-  const caseLabel = new Map(openCases.map((entry) => [entry.case_id, `${entry.scope.native_invoice_id} (${entry.scope.org_id})`]));
+  const caseLabel = new Map(openCases.map((entry) => [entry.case_id, caseChoice(entry)]));
   return el('form', {
     class: 'form',
     onsubmit: (event) => {
@@ -8300,12 +8426,12 @@ function precedentRows(auth) {
       el('p', { class: 'row-title', text: precedent.instruction }),
       el('p', { class: 'row-sub', text: `${precedent.precedent_id} revision ${precedent.revision} - ${precedent.operation} - ${precedent.org_id} - identities ${precedent.identities.join(', ') || 'none'}` }),
       el('p', { class: 'row-sub', text: `Exception: ${precedent.exception}` }),
-      el('p', { class: 'row-sub', text: `Valid ${formatTime(precedent.valid_from)} to ${formatTime(precedent.valid_until)} - affected cases ${precedent.affected_cases.join(', ') || 'any'} - author ${precedent.author}` }),
+      el('p', { class: 'row-sub', text: `Valid ${formatTime(precedent.valid_from)} to ${formatTime(precedent.valid_until)} - affected cases ${precedent.affected_cases.join(', ') || 'any'} - author ${authorityName(precedent.author)}` }),
       precedent.restrictions_applied.length
         ? el('p', { class: 'row-sub', text: `Restrictions applied: ${precedent.restrictions_applied.map((item) => `${item.grant_id} rev ${item.from_revision} to ${item.to_revision}`).join(', ')}` })
         : null,
       precedent.revoked
-        ? el('p', { class: 'row-sub', text: `Revoked by ${precedent.revoked.by} at ${formatTime(precedent.revoked.at)}: ${precedent.revoked.reason}` })
+        ? el('p', { class: 'row-sub', text: `Revoked by ${authorityName(precedent.revoked.by)} at ${formatTime(precedent.revoked.at)}: ${precedent.revoked.reason}` })
         : null,
     ], [el('span', { class: `pill ${now.tone}`, text: now.label })].concat(controls));
   });
@@ -8332,7 +8458,7 @@ function renderAuthority(auth) {
   el('select', { name: 'check_case', 'aria-label': 'Case for precedent check' },
     checkCases.map((entry) => el('option', {
       value: entry.case_id,
-      text: `${entry.scope.native_invoice_id} (${entry.scope.org_id})`,
+      text: caseChoice(entry),
       selected: auth.checkCase === entry.case_id ? 'selected' : undefined,
     }))),
   el('input', { name: 'identities', maxlength: '300', value: auth.checkIdentities || '', placeholder: 'Identities, comma separated', 'aria-label': 'Precedent check identities' }),
@@ -8351,8 +8477,8 @@ function renderAuthority(auth) {
 }
 
 async function renderAuthorityView(token) {
-  const [grantsResult, precedentsResult, queueResult] = await Promise.all([
-    api('/api/v1/authority'), api('/api/v1/precedents'), api('/api/v1/queue?view=open'),
+  const [grantsResult, precedentsResult, queueResult, membersResult] = await Promise.all([
+    api('/api/v1/authority'), api('/api/v1/precedents'), api('/api/v1/queue?view=open'), api('/api/v1/members', { quiet: true }).catch(() => ({ ok: false })),
   ]);
   if (token !== state.renderToken) return null;
   if (!grantsResult.ok) throw new Error(errorMessage(grantsResult, 'Authority could not be loaded.'));
@@ -8369,6 +8495,7 @@ async function renderAuthorityView(token) {
     ...read, failed: false,
     precedents: precedentsResult.ok && Array.isArray(precedentsResult.data.precedents) ? precedentsResult.data.precedents : [],
     openCases,
+    names: new Map((membersResult.ok && Array.isArray(membersResult.data.members) ? membersResult.data.members : []).map((entry) => [entry.principal_id, entry.display_name])),
   };
   authorityRead.at = Date.now();
   if (!auth.form) auth.form = authorityDefaults();

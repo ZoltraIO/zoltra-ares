@@ -112,3 +112,54 @@ test('a prepared handoff keeps every required fact at every size, and marks what
   const quiet = build([], [])(item, all, FACT_SIZES[FACT_SIZES.length - 1]).text;
   assert.ok(quiet.includes('None recorded: findings by people, decision waiting, next ARES check, checks already handed over.') && quiet.includes('Case owner: Case Owner.') && quiet.includes('Sources: '), quiet);
 });
+
+test('a newer hold on the invoice is only called a hold while its own case confirms it', () => {
+  const lost = (change: object = {}) => ({ kind: 'lapsed', conflict: { current_readback: { name: 'PI-1', on_hold: false, ...change } } });
+  const of = (theirs: object) => (take(['newerHold'], { protectionOf: () => theirs }).newerHold!({ caseId: 'b' }, 'PI-1', [{ case_id: 'b' }]) as { state: string; label: string });
+  assert.deepEqual([of({ kind: 'held' }).state, of({ kind: 'held' }).label], ['held', 'Newer hold']);
+  assert.deepEqual([of(lost()).state, of(lost()).label], ['lapsed', 'Not on hold']);
+  assert.equal(of({ kind: 'released' }).state, 'released');
+  // A loss on another invoice, an edit under a hold, and every unconfirmed state prove neither.
+  for (const theirs of [lost({ name: 'PI-2' }), lost({ on_hold: true }), { kind: 'lapsed' }, ...['peer', 'overdue', 'unknown', 'unchecked', 'none'].map((kind) => ({ kind }))]) {
+    assert.deepEqual([of(theirs).state, of(theirs).label], ['unsure', 'Not confirmed'], JSON.stringify(theirs));
+  }
+});
+
+test('simulated episodes never count as work that needs someone', () => {
+  const entry = (id: string, record: unknown) => ({ case_id: id, observation: record === undefined ? null : { record } });
+  const { isSimulated, casesNeedingYou } = take(['isSimulated', 'casesNeedingYou'], {
+    byUrgency: (list: unknown) => list, caseFromObligation: (each: unknown) => each, queueEntry: (item: { case_id: string }) => ({ id: item.case_id, need: { rank: 0 } }),
+  });
+  const list = [entry('sim', { record_kind: 'simulated_episode_source' }), entry('native', { record_kind: 'native_observation' }), entry('dispute', {}), entry('unread', undefined)];
+  // A record that couldn't be read is unknown, never "not simulated".
+  assert.deepEqual(list.map((each) => isSimulated!(each)), [true, false, false, null]);
+  assert.equal(isSimulated!(null), null);
+  assert.deepEqual([...(casesNeedingYou!(list) as Array<{ id: string }>)].map((each) => each.id), ['native', 'dispute', 'unread']);
+});
+
+test('a source read and the newest record about an item are separate facts', () => {
+  const start = source.indexOf('const SOURCE_WORDS = {');
+  const { SOURCE_WORDS } = vm.runInNewContext(`${source.slice(start, source.indexOf(';\n', start) + 1)}({ SOURCE_WORDS })`) as { SOURCE_WORDS: object };
+  const say = (status: object, newest?: string | null) => take(['sourceFreshness'], { ...words, SOURCE_WORDS, state: { status } }).sourceFreshness!('erp', newest) as string;
+  const read = (state: string, at: string | null) => ({ at: 1, sources: { sources: [{ source: 'erp', state, source_read_at: at }] } });
+  // An old record on a source read just now is quiet, not stale.
+  assert.equal(say(read('fresh', 'NOW'), 'OLD'), 'erp: current, last read NOW. Newest record about this item came in OLD.');
+  assert.equal(say(read('unknown', null), 'NEW'), 'erp: no confirmed read. Newest record about this item came in NEW.');
+  assert.match(say({ at: 1, sources: null }, 'OLD'), /^Source reads couldn't be checked\./);
+  assert.match(say({ at: 1, sources: { sources: [] } }, null), /no read status recorded\. No record about this item is stored\./);
+  assert.match(say({}, undefined), /^Checking when .* couldn't be loaded\.$/);
+});
+
+test('a case the obligations answer left out stays, marked unread, and is never counted as fine', () => {
+  const item = (case_id: string) => ({ case_id, revision: 0, status: 'open', owner: 'ann', scope: { org_id: 'org', source: 'erp', native_invoice_id: 'PI-1' }, opened_at: 'T', assessed_severity: 'high', finding_id: 'f' });
+  const read = { case_id: 'a', observation: { record: {} } };
+  const { withUnread, isSimulated, casesNeedingYou } = take(['withUnread', 'isSimulated', 'casesNeedingYou'], {
+    byUrgency: (list: unknown) => list, caseFromObligation: (each: unknown) => each, queueEntry: (each: { case_id: string }) => ({ id: each.case_id, need: { rank: 0 } }),
+  });
+  const all = withUnread!([read], [item('a'), item('b'), item('b')]) as Array<{ case_id: string; unread?: boolean; assessed_severity?: string }>;
+  assert.deepEqual([...all].map((each) => [each.case_id, each.unread]).flat(), ['a', undefined, 'b', true]);
+  assert.equal(all[0], read);
+  assert.equal(all[1]!.assessed_severity, 'high');
+  assert.equal(isSimulated!(all[1]), null);
+  assert.deepEqual([...(casesNeedingYou!(all) as Array<{ id: string }>)].map((each) => each.id), ['a']);
+});

@@ -411,6 +411,7 @@ h1:focus, h2:focus { outline: none; }
 .q-list { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--rule); }
 .q-tools { display: flex; align-items: center; gap: 2px 10px; min-height: 52px; flex: none; padding: 6px 12px 6px 16px; border-bottom: 1px solid var(--rule); }
 .q-tools h1 { font: 700 16px/22px var(--display); }
+.sim-mark { padding: 0 6px; border: 1px solid currentColor; border-radius: 4px; font-size: 12px; }
 .q-tabs { display: flex; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .q-tabs::-webkit-scrollbar { display: none; }
 .q-tab { flex: none; padding: 6px 5px; border-radius: 5px; color: var(--second); font: 600 13px/18px var(--body); }

@@ -337,12 +337,17 @@ function readDraft(draft) {
   return readKey(draftKey(draft));
 }
 
-function writeDraft(draft, text) {
+// A resolution draft also keeps the disposition its author picked, and the
+// exact request last sent from it until that request is found in the history.
+function writeDraft(draft, text, pick) {
   const key = draftKey(draft);
   const prior = readKey(key);
   state.signOutWarned = false;
-  storeKey(key, text ? {
+  const choice = pick ?? (prior ? prior.choice : undefined);
+  storeKey(key, text || choice ? {
     text,
+    choice,
+    sent: prior ? prior.sent : undefined,
     base: prior ? prior.base : draft.base ?? null,
     saved: prior ? prior.saved : draft.saved ?? null,
     protection: prior ? prior.protection : draft.protection ?? null,
@@ -357,6 +362,22 @@ function clearDraft(draft, submitted, saved) {
     return;
   }
   storeKey(draftKey(draft), null);
+}
+
+// The case history is the only proof of a save: this exact request, by me.
+function resolutionRecorded(data, caseId, sent) {
+  if (!state.me || !data || !data.case || data.case.case_id !== caseId || data.case.status !== 'resolved' || !Array.isArray(data.changes)) return false;
+  return data.changes.some((entry) => entry && entry.principal_id === state.me.principal_id && entry.change && entry.change.input
+    && Object.keys(sent).every((name) => entry.change.input[name] === sent[name]));
+}
+
+// This exact decision is recorded. Anything changed since it was sent, even
+// only the disposition, is a newer draft and stays.
+function settleResolution(draft, sent) {
+  const kept = readDraft(draft);
+  if (!kept) return;
+  const same = kept.choice === sent.disposition && kept.text.trim() === sent.reason;
+  storeKey(draftKey(draft), same ? null : { ...kept, sent: undefined });
 }
 
 // What moved since the text was written: the record, its protection, or a
@@ -415,7 +436,7 @@ function draftsFor(scope) {
   return draftKeys().filter((key) => key.startsWith(owner)).map((key) => {
     const [caseId, kind, ref] = key.slice(owner.length).split('|').map(decodeURIComponent);
     return { scope: caseId, kind, ref, ...readKey(key) };
-  }).filter((entry) => entry.text && !['handoff receiver', 'attach case'].includes(entry.kind) && (!scope || entry.scope === scope)
+  }).filter((entry) => (entry.text || entry.choice) && !['handoff receiver', 'attach case'].includes(entry.kind) && (!scope || entry.scope === scope)
     && (entry.kind !== HANDOFF_DRAFT.kind || parseHandoff(entry.text).notes || parseHandoff(entry.text).checks.length));
 }
 
@@ -437,9 +458,10 @@ function keptDraftsSection(caseId, formsLoaded) {
   ) : el('div', { class: 'kept-draft' },
     el('p', { class: 'row-title', text: capitalize(entry.kind) }),
     el('p', { class: 'row-sub', text: why(entry) }),
-    el('textarea', { readonly: 'readonly', 'aria-label': `Unsent ${entry.kind}`, value: words(entry) }),
+    entry.choice ? el('p', { text: `You had chosen: ${dispositionName(entry.choice)}` }) : null,
+    entry.text ? el('textarea', { readonly: 'readonly', 'aria-label': `Unsent ${entry.kind}`, value: words(entry) }) : null,
     el('div', { class: 'decision-actions' },
-      el('button', {
+      entry.text && el('button', {
         class: 'button secondary', type: 'button', text: 'Copy text',
         onclick: async (event) => {
           const box = event.currentTarget.closest('.kept-draft').querySelector('textarea');
@@ -1100,12 +1122,30 @@ function row(main, actions) {
   );
 }
 
+// The four dispositions the server accepts. The order is not a suggestion, and
+// none is ever picked for the analyst.
+const DISPOSITIONS = {
+  confirmed_incident: ['Confirmed incident', 'Something harmful or unauthorized happened.'],
+  benign: ['Benign', 'The activity was legitimate.'],
+  routine_dispute: ['Routine dispute', 'An ordinary billing dispute.'],
+  inconclusive: ['Inconclusive', "The evidence can't settle it, and you don't expect more."],
+};
+
+// A value this page doesn't know is shown as stored, never as one of the four.
+function dispositionName(value) {
+  if (Object.hasOwn(DISPOSITIONS, value)) return DISPOSITIONS[value][0];
+  return value ? `Not recognized (${value})` : 'Not recorded';
+}
+
 function changeSummary(change) {
   const input = change && typeof change === 'object' ? change.input : null;
   if (!input || typeof input !== 'object') return 'recorded a change';
   if (input.kind === 'attach') return 'added evidence to the case';
   if (!('kind' in input) && 'evidence_ref' in input) return 'opened the case from evidence';
-  if (input.kind === 'resolve') return 'resolved the case';
+  if (input.kind === 'resolve') {
+    return Object.hasOwn(DISPOSITIONS, input.disposition) ? `resolved the case as ${dispositionName(input.disposition).toLowerCase()}`
+      : `resolved the case. Disposition: ${dispositionName(input.disposition).toLowerCase()}`;
+  }
   if (input.kind === 'takeover') return 'took over the case';
   return 'recorded a case change';
 }
@@ -3051,7 +3091,7 @@ function findingToModel(finding) {
     techniques: (finding.supported_mappings || []).map((mapping) => ({ id: mapping.technique_id, tactic: `${mapping.framework}:${mapping.tactic_id}`, why: mapping.why, refs: [...mapping.evidence_refs] })),
     response: response.summary || '', actions: [...(response.action_ids || [])],
     todo: (finding.remaining_obligations || []).map((entry) => ({ summary: entry.summary, owner: entry.owner_principal_id || '', due: entry.due_at || '' })),
-    owner: finding.owner_principal_id || '',
+    owner: finding.owner_principal_id || '', hadTodo: Boolean((finding.remaining_obligations || []).length),
     // Recorded as an empty list, which is not the same as not recorded.
     none: LISTED.filter((field) => finding[field] && !finding[field].length) };
 }
@@ -3150,7 +3190,8 @@ function findingToInput(model, id) {
     if (summary) todo.push({ summary, owner_principal_id: entry.owner || null, due_at: due });
     else if (entry.owner || entry.due) need(`todo-${index}-summary`, 'Say what is still to do, or remove that entry.');
   });
-  if (todo.length) input.remaining_obligations = todo;
+  // Taking every entry off a correction is a recorded change, not silence.
+  if (todo.length || model.hadTodo) input.remaining_obligations = todo;
   if (model.owner) input.owner_principal_id = model.owner;
   for (const field of model.none) if (input[field] === undefined) input[field] = [];
   return { input, problems };
@@ -4238,6 +4279,49 @@ function timelineSection(input, control) {
   return node;
 }
 
+// Open items from findings. Only a correction that records its own list, even an
+// empty one, changes an earlier list. A correction that says nothing about open
+// items leaves them standing. An item copied along unchanged stays its first writer's.
+function openFindingItems(findings) {
+  const byId = new Map(findings.map((finding) => [finding.finding_id, finding]));
+  const key = (entry) => JSON.stringify([entry.summary, entry.owner_principal_id, entry.due_at]);
+  const replaced = (finding) => (finding.correction_ids || []).map((id) => byId.get(id)).filter(Boolean)
+    .some((later) => later.remaining_obligations !== undefined || replaced(later));
+  const items = new Map();
+  for (const finding of findings) {
+    if (!(finding.remaining_obligations || []).length || replaced(finding)) continue;
+    for (const entry of finding.remaining_obligations) {
+      let from = finding;
+      for (let at = byId.get(finding.corrects_finding_id); at; at = byId.get(at.corrects_finding_id)) {
+        if (at.remaining_obligations === undefined) continue;
+        if (!at.remaining_obligations.some((earlier) => key(earlier) === key(entry))) break;
+        from = at;
+      }
+      items.set(`${from.finding_id}|${key(entry)}`, { from, entry });
+    }
+  }
+  return [...items.values()];
+}
+
+// What people wrote down as still to do. Resolving finishes none of it, so it
+// stays listed beside the resolution.
+function stillToDo({ findings, handoffs, isOpen, person }) {
+  const items = [
+    ...openFindingItems(findings || []).map(({ from, entry }) => ({ to: `event-finding-${from.finding_id}`, link: 'Go to the finding', by: person(from.authored_by),
+      text: entry.summary, owner: entry.owner_principal_id ? person(entry.owner_principal_id) : '', due: entry.due_at })),
+    ...(handoffs || []).map((entry) => ({ to: `event-handoff-${entry.handoff_id}`, link: 'Go to the handoff', by: entry.created_by_label || person(entry.created_by), text: entry.next_check.summary,
+      owner: entry.next_check_owner_label || person(entry.next_check.owner_principal_id), due: entry.next_check.due_at })),
+  ];
+  const missing = !findings || !handoffs;
+  if (!items.length && !missing) return null;
+  return el('div', { id: 'still-to-do', class: 'still-to-do' },
+    items.length ? el('p', { text: `Recorded as still to do. Resolving the case ${isOpen ? "doesn't" : "didn't"} finish these, and ARES doesn't record when they are done.` }) : null,
+    items.length ? el('ul', {}, items.map((item, index) => el('li', {}, `${item.text} `,
+      el('span', { class: 'row-sub', text: `${item.owner ? `For ${item.owner}` : 'No one named'}. ${item.due ? `Due ${formatTime(item.due)}` : 'No due time recorded'}. Written by ${item.by}. ` }),
+      jumpTo(item.to, item.link, `todo-${index}`)))) : null,
+    missing ? el('p', { text: "Findings or handoffs couldn't be loaded, so there may be more to do. Refresh to try again." }) : null);
+}
+
 function renderCase(data, ctx) {
   state.shownDrafts = new Set();
   const item = data.case;
@@ -4255,11 +4339,15 @@ function renderCase(data, ctx) {
   const drafts = ctx.drafts;
   const links = ctx.links;
 
+  const resolvedBy = item.status === 'resolved' ? changes.findLast((change) => change.change && change.change.input && change.change.input.kind === 'resolve') : null;
+  const resolution = resolvedBy ? resolvedBy.change.input : null;
+
   const summary = el('dl', { class: 'kv' },
     el('dt', { text: 'Subject' }), el('dd', { text: item.scope.native_invoice_id }),
     el('dt', { text: 'Organization' }), el('dd', { text: item.scope.org_id }),
     el('dt', { text: 'Source' }), el('dd', { text: item.scope.source }),
     el('dt', { text: 'Status' }), el('dd', {}, el('span', { class: `pill ${item.status}`, text: item.status === 'open' ? 'Open' : 'Resolved' })),
+    item.status === 'resolved' ? [el('dt', { text: 'Disposition' }), el('dd', { text: resolution ? dispositionName(resolution.disposition) : NOT_LOADED })] : null,
     el('dt', { text: 'Owner' }), el('dd', { text: owner }),
     el('dt', { text: 'Revision' }), el('dd', { text: String(item.revision) }),
     el('dt', { text: 'Case ID' }), el('dd', { class: 'mono', text: item.case_id }),
@@ -4300,33 +4388,63 @@ function renderCase(data, ctx) {
 
   const protection = obligation ? protectionOf(obligation, ctx.allObligations).label : undefined;
   const resolveDraft = { scope: item.case_id, kind: 'resolution reason', ref: item.case_id, base: item.revision, protection };
+  const written = readDraft(resolveDraft);
+  // An earlier save was never confirmed. This read may settle it.
+  const sent = written && written.sent;
+  if (sent && resolutionRecorded(data, item.case_id, sent)) {
+    settleResolution(resolveDraft, sent);
+    setNotice(`Case resolved as ${dispositionName(sent.disposition).toLowerCase()}.`, 'ok');
+  }
+  const todo = stillToDo({ findings: ctx.findings, handoffs: Array.isArray(data.handoff_next_checks) ? data.handoff_next_checks : null,
+    isOpen: item.status === 'open', person: personIn(labels) });
   const takeoverDraft = { scope: item.case_id, kind: 'takeover reason', ref: item.case_id, base: item.revision, protection };
   const resolveForm = canResolve
     ? el('form', {
       class: 'form',
       onsubmit: (event) => {
         event.preventDefault();
-        const reasonInput = event.currentTarget.elements.reason;
+        const { disposition: picked, reason: reasonInput } = event.currentTarget.elements;
+        const disposition = picked.value;
         const reason = reasonInput.value.trim();
+        if (!disposition) {
+          setNotice('Choose a disposition before resolving the case.', 'error');
+          return;
+        }
         if (!reason) {
           setNotice('Enter a reason before resolving the case.', 'error');
           return;
         }
         if (draftIsStale(resolveDraft)) { setNotice(STALE_DRAFT, 'error'); return; }
-        void resolveCase(item.case_id, item.revision, reason);
+        void resolveCase(item.case_id, item.revision, disposition, reason);
       },
     },
+    el('fieldset', {
+      class: 'fieldset',
+      // Enter on a choice must not resolve the case. That takes the button.
+      onkeydown: (event) => { if (event.key === 'Enter') event.preventDefault(); },
+    },
+    el('legend', { text: 'Disposition' }),
+    Object.entries(DISPOSITIONS).map(([value, [name, hint]]) => el('label', { class: 'check' },
+      el('input', { id: `resolve-as-${value}`, type: 'radio', name: 'disposition', value, required: 'required', checked: written && written.choice === value ? 'checked' : undefined,
+        onchange: () => { writeDraft(resolveDraft, document.getElementById('resolve-reason').value, value); } }),
+      el('span', {}, name, el('span', { class: 'hint', text: hint }))))),
     el('label', { for: 'resolve-reason', text: 'Resolution reason' }),
     draftField(el('textarea', { id: 'resolve-reason', name: 'reason', maxlength: '400', required: 'required', placeholder: 'For example: Payee change confirmed with the supplier.' }), resolveDraft),
     draftNote(resolveDraft, 'case'),
     el('div', { class: 'actions' },
       el('button', { class: 'button', type: 'submit', text: resolving ? 'Resolving...' : 'Resolve case', disabled: resolving ? 'disabled' : undefined }),
-      el('span', { class: 'hint', text: 'Your name and reason are saved in the case history.' }),
+      el('span', { class: 'hint', text: 'Your name, disposition and reason are saved in the case history.' }),
     ),
     protection === 'Lapsed' ? el('p', { class: 'hint', text: "The hold has lapsed. Closing the case won't restore it, so it stays in Needs you." }) : null,
   )
     : item.status === 'resolved'
-      ? el('p', { class: 'empty', text: 'This case is resolved.' })
+      ? resolution
+        ? el('dl', { id: 'resolution', class: 'kv' },
+          el('dt', { text: 'Disposition' }), el('dd', { text: dispositionName(resolution.disposition) }),
+          el('dt', { text: 'Reason' }), el('dd', { text: resolution.reason }),
+          el('dt', { text: 'Resolved by' }), el('dd', { text: resolvedBy.principal_label || labels[resolvedBy.principal_id] || 'Lab member' }),
+          el('dt', { text: 'When' }), el('dd', {}, `${formatTime(resolvedBy.recorded_at)} `, jumpTo(`event-change-${resolvedBy.revision}`, 'Go to it in the timeline', 'resolution')))
+        : el('p', { class: 'empty', text: "This case is resolved, but its disposition couldn't be read. Refresh to try again." })
       : !state.me.can_write
         ? el('p', { class: 'empty', text: 'Your role is read only.' })
         : el('p', { class: 'empty', text: 'Only the case owner can resolve it. An operator can take it over.' });
@@ -4374,6 +4492,7 @@ function renderCase(data, ctx) {
     }));
   }
   resolutionParts.push(takeoverForm);
+  resolutionParts.push(todo);
   resolutionParts.push(resolveForm);
   const stateSection = caseStateSection(item, caseState, pausesState);
   const actionSection = caseActionSection(item, obligation, approvals, drafts);
@@ -4410,7 +4529,7 @@ function renderCase(data, ctx) {
     caseLinksSection(links),
     actionSection,
     casePrecedentSection(item),
-    section('Resolution', canResolve ? 'Owner decision' : 'Read only', resolutionParts),
+    section('Resolution', canResolve ? 'Owner decision' : item.status === 'resolved' ? 'Recorded' : 'Read only', resolutionParts),
   );
 }
 
@@ -4498,23 +4617,33 @@ async function loadCaseEvidence(caseId, evidenceRef) {
   await rerender();
 }
 
-async function resolveCase(caseId, revision, reason) {
+async function resolveCase(caseId, revision, disposition, reason) {
+  if (state.resolving) return;
   state.resolving = true;
-  const result = await api(`/api/v1/cases/${encodeURIComponent(caseId)}/changes`, {
-    method: 'POST',
-    body: {
-      v: '1.0', request_id: requestId(), expected_revision: revision,
-      kind: 'resolve', disposition: 'routine_dispute', reason,
-    },
-  });
+  const draft = { scope: caseId, kind: 'resolution reason', ref: caseId, base: revision };
+  const kept = readDraft(draft) || { text: reason, choice: disposition, base: revision, saved: null, protection: null };
+  // The same decision sent again is the same request, so it can't be recorded twice.
+  const again = kept.sent && kept.sent.expected_revision === revision && kept.sent.disposition === disposition && kept.sent.reason === reason;
+  const body = again ? kept.sent : { v: '1.0', request_id: requestId(), expected_revision: revision, kind: 'resolve', disposition, reason };
+  storeKey(draftKey(draft), { ...kept, sent: body });
+  const path = `/api/v1/cases/${encodeURIComponent(caseId)}`;
+  const lost = () => ({ ok: false, status: 0, data: null });
+  const result = await api(`${path}/changes`, { method: 'POST', body }).catch(lost);
+  const { data } = result;
+  const refused = result.status >= 400 && result.status < 500 && data && typeof data.error === 'string';
+  // Whatever the reply says, the history decides whether it was saved.
+  const read = refused ? null : await api(path).catch(lost);
   state.resolving = false;
-  if (!result.ok) {
-    setNotice(errorMessage(result, 'The case could not be resolved.'), 'error');
-    await rerender();
-    return;
+  if (read && read.ok && resolutionRecorded(read.data, caseId, body)) {
+    settleResolution(draft, body);
+    setNotice(`Case resolved as ${dispositionName(disposition).toLowerCase()}.`, 'ok');
+  } else if (refused) {
+    setNotice(data.error === 'case_revision_conflict'
+      ? 'This case changed before you resolved it, so nothing was recorded. Your disposition and reason are kept.'
+      : errorMessage(result, 'The case could not be resolved.'), 'error');
+  } else {
+    setNotice("ARES didn't confirm this. Check the case's status before you try again. Your disposition and reason are kept, and trying again won't record it twice.", 'error');
   }
-  clearDraft({ scope: caseId, kind: 'resolution reason', ref: caseId }, reason);
-  setNotice('Case resolved.', 'ok');
   await rerender();
 }
 

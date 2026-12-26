@@ -70,9 +70,21 @@ let openedRevision = manual ? null : 0;
 // The analyst's choice in the disposition form. Only the analyst sets it, on this screen. A reload, a new
 // case or a demo reset starts blank, even when a reason draft is kept; the draft stays readable instead.
 let choice = null;
+// The disposition last chosen with the kept draft. Shown beside the draft, never selected from it.
+let draftChoice = null;
 // Set when the analyst chose to leave the case open. It records nothing and lives only on this screen.
 let keptOpen = null;
 const chosen = () => choice;
+// The four dispositions the API accepts. A value this page doesn't know is shown as stored.
+const DISPOSITIONS = {
+  confirmed_incident: ['Confirmed incident', 'Something harmful or unauthorized happened.'],
+  benign: ['Benign', 'The activity was legitimate.'],
+  routine_dispute: ['Routine dispute', 'An ordinary billing dispute.'],
+  inconclusive: ['Inconclusive', "The evidence can't settle it, and you don't expect more."],
+};
+const isDisposition = (value) => Object.hasOwn(DISPOSITIONS, value ?? '');
+const dispositionName = (value) => isDisposition(value) ? DISPOSITIONS[value][0] : `Not recognized (${esc(value)})`;
+const dispositionOf = (item) => dispositionName(item.change.input.disposition);
 // What the dispute record does not contain. These come from the record's shape, not from a guess.
 const GAPS = ['Why the dispute was raised', 'Whether a payment or approval changed'];
 // A decision that was sent and not yet read back: { input, phase, attempts, refused, checkedAt, snapshot }.
@@ -87,6 +99,7 @@ function loadSaved() {
   draftKey = key;
   outstandingKey = `ares-outstanding:${who.principal_id}:${caseId}`;
   draft = '';
+  draftChoice = null;
   choice = null;
   keptOpen = null;
   outstanding = null;
@@ -94,13 +107,14 @@ function loadSaved() {
   draftSurvivesReload = true;
   try {
     const saved = sessionStorage.getItem(draftKey);
+    // The demo keeps its reason as plain text, so a draft from an earlier version of this page still opens.
+    const { text, revision, disposition } = manual ? parseSaved(saved) ?? {}
+      : { text: saved, disposition: sessionStorage.getItem(`${draftKey}:disposition`) };
+    if (typeof text === 'string') draft = text;
+    if (draft && isDisposition(disposition)) draftChoice = disposition;
     if (manual) {
-      const { text, revision } = parseSaved(saved) ?? {};
-      if (typeof text === 'string') draft = text;
       if (Number.isInteger(revision)) openedRevision = revision;
       outstanding = restoreOutstanding(parseSaved(sessionStorage.getItem(outstandingKey)));
-    } else {
-      draft = saved ?? '';
     }
   } catch { draftSurvivesReload = false; }
 }
@@ -121,9 +135,12 @@ function restoreOutstanding(saved) {
 
 function setDraft(value) {
   draft = value;
+  draftChoice = !value ? null : isDisposition(choice) ? choice : draftChoice;
   try {
-    if (value) sessionStorage.setItem(draftKey, manual ? JSON.stringify({ text: value, revision: openedRevision }) : value);
+    if (value) sessionStorage.setItem(draftKey, manual ? JSON.stringify({ text: value, revision: openedRevision, disposition: draftChoice }) : value);
     else sessionStorage.removeItem(draftKey);
+    if (!manual && draftChoice) sessionStorage.setItem(`${draftKey}:disposition`, draftChoice);
+    else if (!manual) sessionStorage.removeItem(`${draftKey}:disposition`);
     draftSurvivesReload = true;
   } catch { draftSurvivesReload = false; }
 }
@@ -508,7 +525,9 @@ function reconcile() {
 }
 
 function keepDraft(input) {
-  if (!draft.trim()) setDraft(input.reason);
+  if (draft.trim() && draft.trim() !== input.reason) return;
+  draftChoice = input.disposition;
+  setDraft(input.reason);
 }
 
 // Called only from the Record disposition and Send the same request again buttons.
@@ -652,7 +671,7 @@ function shiftScreen() {
         <section class="side">
           <h2>${words.latest}</h2>
           ${done ? `${simulatedLine}
-            ${facts([['Disposition', 'Routine dispute'], ['Recorded', clockTime(done.recorded_at)], ['Revision', mono(done.revision)]])}
+            ${facts([['Disposition', dispositionOf(done)], ['Recorded', clockTime(done.recorded_at)], ['Revision', mono(done.revision)]])}
             <p><a class="text-link" href="${links.investigation()}" data-key="open-case">Open case</a></p>`
       : `<p class="quiet">${!isOpen() ? notReadBack : 'None yet.'}</p>
             ${isOpen() ? '' : `<p><a class="text-link" href="${links.investigation()}" data-key="open-case">Open case</a></p>`}`}
@@ -693,7 +712,7 @@ function queueScreen({ params }) {
     ['Severity', 'Not set'], ['Owner', mono(item.owner)], ['Revision', mono(item.revision)],
   ])}
     <section class="block"><h3>Disposition</h3>
-      ${done ? `<p>Routine dispute ${simulated}</p><p class="quiet breakable">${esc(done.change.input.reason)}</p>`
+      ${done ? `<p>${dispositionOf(done)} ${simulated}</p><p class="quiet breakable">${esc(done.change.input.reason)}</p>`
     : `<p class="quiet">${!isOpen() ? notReadBack : 'None yet.'}</p>`}${unfinished()}</section>
     <section class="block"><h3>Linked evidence</h3>${evidenceLink('preview-evidence')}</section>
     <div class="actions"><a class="button primary" href="${links.investigation()}" data-key="open-case">Open investigation</a></div>`;
@@ -773,7 +792,7 @@ function summaryPanel() {
   const claim = (label, value, id) => `<div><dt>${label}</dt><dd><span>${value}</span>${id ? cite(id) : ''}</dd></div>`;
   return `<section class="state-line">
       <h2>Current state</h2>
-      <p>${isOpen() ? `Open. ${mono(view.case.owner)} owns this case.` : `Resolved at revision ${mono(view.case.revision)}${decision() ? ' as a routine dispute.' : `. ${notReadBack}`}`}</p>
+      <p>${isOpen() ? `Open. ${mono(view.case.owner)} owns this case.` : `Resolved at revision ${mono(view.case.revision)}${decision() ? `. Disposition: ${dispositionOf(decision())}.` : `. ${notReadBack}`}`}</p>
     </section>
     <section class="block"><h2>What the source recorded</h2>
       <p class="quiet">From billing record ${mono(record.native_id)}.</p>
@@ -795,7 +814,7 @@ function summaryPanel() {
 // The analyst's conclusion, kept apart from what the source recorded.
 function findingSummary() {
   const done = decision();
-  if (done) return `<p>Resolved as a routine dispute by ${mono(done.principal_id)} at revision ${mono(done.revision)}. ${simulated}</p>
+  if (done) return `<p><strong>${dispositionOf(done)}</strong>. Resolved by ${mono(done.principal_id)} at revision ${mono(done.revision)}. ${simulated}</p>
     <p class="quiet">Their reason, in their words:</p><blockquote>${esc(done.change.input.reason)}</blockquote>`;
   if (!isOpen()) return `<p class="quiet">${notReadBack}</p>`;
   if (keptOpen?.revision === view.case.revision) return `<p>None recorded. You chose to leave the case open at ${clockTime(keptOpen.at)}.</p>`;
@@ -830,7 +849,7 @@ function timelinePanel() {
         <div>
           <p class="timeline-title"><strong>${changeTitle(input)}</strong>${simulated}</p>
           <p class="quiet">${mono(by)} · ${stamp(when)}</p>
-          ${input.kind === 'resolve' ? `<p>Routine dispute</p><blockquote>${esc(input.reason)}</blockquote>`
+          ${input.kind === 'resolve' ? `<p>Disposition: ${dispositionName(input.disposition)}</p><blockquote>${esc(input.reason)}</blockquote>`
     : input.kind === 'takeover' ? `<p>Taken over by ${mono(by)}</p><blockquote>${esc(input.reason)}</blockquote>`
       : input.kind === 'attach' ? attachedRecord(input)
         : Object.hasOwn(input, 'kind') ? '' : `<p>${words.opened}</p>
@@ -914,7 +933,7 @@ function evidencePanel(found) {
   </section>`;
 }
 
-const savedDraft = (text) => `<label for="saved-draft">Your draft</label>
+const savedDraft = (text, disposition = draftChoice) => `${disposition ? `<p data-key="draft-choice">You chose: <strong>${dispositionName(disposition)}</strong></p>` : ''}<label for="saved-draft">Your draft</label>
       <textarea id="saved-draft" data-key="saved-draft" rows="4" readonly>${esc(text)}</textarea>
       <p class="quiet" id="copy-status" role="status"></p>`;
 const copyButton = '<button type="button" data-action="copy" data-key="copy">Copy draft</button>';
@@ -923,14 +942,14 @@ const copyButton = '<button type="button" data-action="copy" data-key="copy">Cop
 function outstandingPanel() {
   const { input, phase: sent, refused, checkedAt, snapshot } = outstanding;
   const request = [['Request', mono(input.request_id)], ['Sent against', `Revision ${mono(input.expected_revision)}`],
-    ['Disposition', 'Routine dispute']];
+    ['Disposition', dispositionName(input.disposition)]];
   const noStorage = outstandingSurvivesReload ? ''
     : "<p>This browser can't save the request. Keep this tab open until the result is confirmed.</p>";
   if (sent === 'sending') return `<div class="receipt">
       <h3 tabindex="-1" data-key="outcome">Sending your decision</h3>
       <p>Waiting for confirmation.</p>
       ${facts(request)}${noStorage}
-      ${savedDraft(input.reason)}
+      ${savedDraft(input.reason, null)}
       <p class="quiet">If you stop waiting, the request may still be recorded.</p>
       <div class="actions"><button type="button" data-action="stop" data-key="stop">Stop waiting</button></div></div>`;
   if (sent === 'committed') return `<div class="receipt">
@@ -948,7 +967,7 @@ function outstandingPanel() {
       <h3 tabindex="-1" data-key="outcome">This decision is unconfirmed</h3>
       <p>${known}</p>
       ${facts(request)}${noStorage}
-      ${savedDraft(input.reason)}
+      ${savedDraft(input.reason, null)}
       <div class="actions">
         <button type="button" class="primary" data-action="check" data-key="check">Check the case</button>
         <button type="button" data-action="retry" data-key="retry">Retry</button>
@@ -965,7 +984,8 @@ function dispositionPanel() {
     body = outstandingPanel();
   } else if (blocked) {
     const explain = done && done.change.input.reason === draft.trim() && manual
-      ? 'This case is already resolved. The recorded reason is the same as your draft.'
+      && (!draftChoice || draftChoice === done.change.input.disposition)
+      ? 'This case is already resolved. The recorded disposition and reason are the same as your draft.'
       : `This case is ${isOpen() ? 'at a newer revision' : 'already resolved'}. Your draft was not recorded.`;
     body = `<div class="conflict">
       <h3 tabindex="-1" data-key="outcome">This case changed before you saved</h3>
@@ -974,7 +994,7 @@ function dispositionPanel() {
       ${facts([
     ['You opened', openedRevision === null ? 'Not known' : `Revision ${mono(openedRevision)}`],
     ['Latest', `Revision ${mono(view.case.revision)}${done ? `, ${clockTime(done.recorded_at)}` : ''}`],
-    ['What changed', done ? 'Status: open to resolved<br>Disposition: routine dispute'
+    ['What changed', done ? `Status: open to resolved<br>Disposition: ${dispositionOf(done)}`
       : isOpen() ? 'Not read yet' : 'Status: open to resolved<br>Disposition: not read yet'],
   ])}
       ${draft ? savedDraft(draft) : ''}
@@ -988,7 +1008,7 @@ function dispositionPanel() {
       ${simulatedLine}
       <h3 tabindex="-1" data-key="outcome">Disposition recorded. Case resolved at revision ${done.revision}.</h3>
       ${facts([
-    ['Disposition', 'Routine dispute'], ['Reason', `<span class="breakable">${esc(done.change.input.reason)}</span>`],
+    ['Disposition', dispositionOf(done)], ['Reason', `<span class="breakable">${esc(done.change.input.reason)}</span>`],
     ['Recorded by', mono(done.principal_id)], ['Recorded', stamp(done.recorded_at)], ['Request', mono(done.change.input.request_id)],
   ])}
       <p class="quiet">${words.receipt}</p>
@@ -1006,18 +1026,18 @@ function dispositionPanel() {
       <fieldset class="choices">
         <legend>Your finding</legend>
         ${[['open', 'Leave open', "The evidence isn't enough yet."],
-    ['resolve', 'Resolve as a routine dispute', 'Records your finding and closes the case.']].map(([value, label, hint]) =>
+    ...Object.entries(DISPOSITIONS).map(([value, [name, hint]]) => [value, `Resolve as ${name.toLowerCase()}`, hint])].map(([value, label, hint]) =>
     `<label class="choice"><input type="radio" name="choice" value="${value}" data-key="choice-${value}" ${chosen() === value ? 'checked' : ''}>
           <span><strong>${label}</strong><span class="quiet">${hint}</span></span></label>`).join('')}
       </fieldset>
-      ${chosen() === 'resolve' ? resolveFields() : chosen() === 'open' ? `<div class="open-note">
+      ${isDisposition(chosen()) ? resolveFields() : chosen() === 'open' ? `<div class="open-note">
         <p>The case stays open with ${mono(view.case.owner)}.</p>
         <p>Still unknown:</p>
         <ul class="gaps">${GAPS.map((gap) => `<li>${gap}</li>`).join('')}</ul>
         ${draft.trim() ? `<p class="quiet">Your reason draft is kept. ${draftStatus()}.</p>` : ''}
         <button type="submit" class="primary wide" data-key="keep-open">Keep open</button></div>`
     : draft.trim() ? `<div class="kept-draft" data-key="kept-draft">
-        <p>Your reason draft is kept. Choose Resolve as a routine dispute to use it.</p>
+        <p>Your reason draft is kept.${draftChoice ? ` You had chosen ${dispositionName(draftChoice)}.` : ''} Choose how to resolve the case to use it.</p>
         <blockquote>${esc(draft)}</blockquote></div>` : ''}
     </form>`;
   }
@@ -1850,7 +1870,7 @@ function fixtureCase({ case: kase, changes }) {
       <div class="timeline-mark mono">r${revision}</div><div>
         <p class="timeline-title"><strong>${changeTitle(input)}</strong></p>
         <p class="quiet">${mono(by)} · ${stamp(when)}</p>
-        ${input.kind === 'resolve' ? `<blockquote>${esc(input.reason)}</blockquote>`
+        ${input.kind === 'resolve' ? `<p>Disposition: ${dispositionName(input.disposition)}</p><blockquote>${esc(input.reason)}</blockquote>`
     : input.kind === 'takeover' ? `<p>Taken over by ${mono(by)}</p><blockquote>${esc(input.reason)}</blockquote>`
       : input.kind === 'attach' ? attachedRecord(input)
         : Object.hasOwn(input, 'kind') ? '' : `<p>Opened from one evidence record.</p>
@@ -2868,7 +2888,7 @@ const actions = {
     dialog.showModal();
   },
   simulate() {
-    const result = store.resolve('simulated-elsewhere', view.case.revision, 'Simulated change made from the demo controls.');
+    const result = store.resolve('simulated-elsewhere', view.case.revision, 'routine_dispute', 'Simulated change made from the demo controls.');
     demoNote = result.status === 200
       ? `Change simulated. This view still shows revision ${view.case.revision}.`
       : 'The case has already changed. Record your disposition or refresh to see it.';
@@ -2878,7 +2898,7 @@ const actions = {
     store.reset();
     readCase();
     keptOpen = null;
-    choice = null; // a fresh case never inherits a conclusion; a kept draft stays readable until Resolve is chosen
+    choice = null; // a fresh case never inherits a conclusion; a kept draft stays readable until a disposition is chosen
     demoNote = 'Case reset to revision 0. Your draft is kept.';
     refresh('demo-note');
   },
@@ -2922,6 +2942,7 @@ document.addEventListener('change', (event) => {
   }
   if (event.target.name !== 'choice') return;
   choice = event.target.value;
+  if (isDisposition(choice) && draft) setDraft(draft);
   refresh(`choice-${choice}`);
 });
 
@@ -3215,6 +3236,7 @@ document.addEventListener('submit', (event) => {
     }
     // Only the Record disposition button records. It exists only once Resolve is chosen.
     if (event.submitter?.dataset.key !== 'record') return;
+    if (!isDisposition(choice)) return;
     const reason = draft.trim();
     if (!reason) {
       showError($('#reason'), $('#reason-error'), 'Enter a reason.');
@@ -3223,12 +3245,12 @@ document.addEventListener('submit', (event) => {
     }
     if (manual) {
       // The revision on screen when the button was pressed, and a new request ID for this decision.
-      outstanding = { input: manual.newDecision(view.case.revision, reason), phase: 'sending', attempts: 0,
+      outstanding = { input: manual.newDecision(view.case.revision, choice, reason), phase: 'sending', attempts: 0,
         refused: false, checkedAt: null, snapshot: null };
       send();
       return;
     }
-    const result = store.resolve(`local-${Date.now()}`, view.case.revision, reason);
+    const result = store.resolve(`local-${Date.now()}`, view.case.revision, choice, reason);
     if (result.status === 200) setDraft('');
     demoNote = '';
     readCase();

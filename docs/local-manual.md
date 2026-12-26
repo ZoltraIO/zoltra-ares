@@ -40,7 +40,7 @@ The tests use PostgreSQL and the same in-process API as the manual command. The 
 | `GET /api/v1/observations/:id` | Read an immutable observation in the selected lab |
 | `GET /api/v1/evidence` | Read by organization, source and native invoice ID; use `next_after` as `after` |
 | `POST /api/v1/cases`, `GET /api/v1/cases/:id` | Open the one case for a stored evidence record and read case history |
-| `POST /api/v1/cases/:id/changes` | Case owner records a revision-checked disposition (`kind: "resolve"`), or an operator/owner lab member attaches one exact stored observation to an open case (`kind: "attach"`); repeat the same request ID and body to read the original receipt |
+| `POST /api/v1/cases/:id/changes` | Case owner records a revision-checked disposition (`kind: "resolve"`, with `disposition` one of `confirmed_incident`, `benign`, `routine_dispute` or `inconclusive`), or an operator/owner lab member attaches one exact stored observation to an open case (`kind: "attach"`); repeat the same request ID and body to read the original receipt |
 | `Store.ingest` | In-process connector boundary; scope comes from its bound identity, not the payload |
 | `ExampleDefender` | Read-only contract fixture for one observation; no server, action requests, case changes or live work |
 

@@ -118,9 +118,19 @@ export const CaseSnapshot = Type.Object({
   outstanding_action_ids: Type.Array(Id, { maxItems: 0 }),
 }, Closed);
 export const OpenCase = Type.Object({ v: Version, request_id: Id, evidence_ref: Id }, Closed);
+// Resolution dispositions are a closed set. The original routine-dispute value
+// stays valid and stored unchanged; the other values let an elevated case close
+// with a truthful disposition instead of forcing routine_dispute.
+export const CaseDisposition = Type.Union([
+  Type.Literal('routine_dispute'),
+  Type.Literal('benign'),
+  Type.Literal('confirmed_incident'),
+  Type.Literal('inconclusive'),
+]);
+export type CaseDisposition = Static<typeof CaseDisposition>;
 export const ResolveCase = Type.Object({
   v: Version, request_id: Id, expected_revision: Revision, kind: Type.Literal('resolve'),
-  disposition: Type.Literal('routine_dispute'), reason: Reason,
+  disposition: CaseDisposition, reason: Reason,
 }, Closed);
 export const TakeoverCase = Type.Object({
   v: Version, request_id: Id, expected_revision: Revision, kind: Type.Literal('takeover'),

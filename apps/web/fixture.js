@@ -47,12 +47,12 @@ function createFixtureStore() {
     readObservation: () => structuredClone({ record, ref: FIXTURE.observationRef, received_at: receivedAt }),
     findEvidence: (query) => Object.keys(subject).every((key) => subject[key] === query[key])
       ? [FIXTURE.observationRef] : [],
-    resolve(requestId, expectedRevision, reason) {
+    resolve(requestId, expectedRevision, disposition, reason) {
       if (current.status !== 'open' || current.revision !== expectedRevision)
         return { status: 409, body: structuredClone({ error: 'case_revision_conflict', current }) };
       current = { ...current, revision: current.revision + 1, status: 'resolved' };
       append(requestId, FIXTURE.caseId, {
-        expected_revision: expectedRevision, kind: 'resolve', disposition: 'routine_dispute', reason,
+        expected_revision: expectedRevision, kind: 'resolve', disposition, reason,
       });
       return { status: 200, body: structuredClone(current) };
     },

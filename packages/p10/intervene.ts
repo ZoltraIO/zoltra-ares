@@ -1424,7 +1424,7 @@ export class Intervene {
 
   private async handoffSnapshot(
     db: PoolClient, labId: string, notes: string,
-  ): Promise<Omit<HandoffView, 'v' | 'lab_id' | 'handoff_id' | 'created_by' | 'receiver_principal_id' | 'created_at' | 'acknowledged' | 'acknowledgement' | 'next_checks'>> {
+  ): Promise<Omit<HandoffView, 'v' | 'lab_id' | 'handoff_id' | 'created_by' | 'receiver_principal_id' | 'created_at' | 'acknowledged' | 'acknowledgement' | 'next_checks' | 'brief'>> {
     const { rows: caseRows } = await db.query<{
       case_id: string; revision: number; owner: string; status: 'open' | 'resolved';
       org_id: string; native_invoice_id: string; opened_at: Date;
@@ -1523,6 +1523,89 @@ export class Intervene {
     if (owners.length !== ownerIds.length) throw new Rejection(422, 'invalid_owner');
   }
 
+  // Optional per-case brief entries name an exact open case from the same
+  // immutable snapshot, pending decisions from that snapshot for that exact
+  // case, and stored lab observations linked to that exact case (opening
+  // evidence, an attach change, or a recorded finding citing the ref). Analyst
+  // text is stored exactly as supplied; validation never fills a missing field
+  // or invents a link.
+  private async validateBrief(
+    db: PoolClient, labId: string, openCases: HandoffOpenCase[],
+    waitingDecisions: HandoffWaitingDecision[], brief: HandoffInput['brief'],
+  ): Promise<void> {
+    if (!brief || brief.length === 0) return;
+    const seenCases = new Set<string>();
+    for (const entry of brief) {
+      if (seenCases.has(entry.case_id)) throw new Rejection(422, 'invalid_brief');
+      seenCases.add(entry.case_id);
+      if ((entry.last_effect === null) !== (entry.last_effect_at === null)) {
+        throw new Rejection(422, 'invalid_brief');
+      }
+      if (entry.last_effect_at !== null && !isUtc(entry.last_effect_at)) {
+        throw new Rejection(422, 'invalid_brief');
+      }
+      if (new Set(entry.decision_ids).size !== entry.decision_ids.length ||
+          new Set(entry.source_refs).size !== entry.source_refs.length) {
+        throw new Rejection(422, 'invalid_brief');
+      }
+    }
+    const openCaseIds = new Set(openCases.map((item) => item.case_id));
+    if (!brief.every((entry) => openCaseIds.has(entry.case_id))) {
+      throw new Rejection(422, 'invalid_brief_case');
+    }
+    const pendingByCase = new Map<string, Set<string>>();
+    for (const decision of waitingDecisions) {
+      const ids = pendingByCase.get(decision.case_id) ?? new Set<string>();
+      ids.add(decision.action_id);
+      pendingByCase.set(decision.case_id, ids);
+    }
+    for (const entry of brief) {
+      const pending = pendingByCase.get(entry.case_id);
+      if (!entry.decision_ids.every((id) => pending?.has(id))) {
+        throw new Rejection(422, 'invalid_brief_decision');
+      }
+    }
+    const caseIds: string[] = [];
+    const refs: string[] = [];
+    for (const entry of brief) {
+      for (const ref of entry.source_refs) {
+        caseIds.push(entry.case_id);
+        refs.push(ref);
+      }
+    }
+    if (refs.length) {
+      const { rows } = await db.query<{ case_id: string; ref: string }>(`
+        WITH wanted(case_id, ref) AS (
+          SELECT * FROM unnest($2::text[], $3::text[]) AS item(case_id, ref)
+        )
+        SELECT DISTINCT w.case_id, w.ref
+        FROM wanted w
+        WHERE EXISTS (
+          SELECT 1 FROM observations o WHERE o.lab_id=$1 AND o.ref::text = w.ref
+        ) AND (
+          EXISTS (
+            SELECT 1 FROM cases c
+            WHERE c.lab_id=$1 AND c.case_id::text = w.case_id
+              AND c.evidence_ref::text = w.ref
+          ) OR EXISTS (
+            SELECT 1 FROM case_changes h
+            WHERE h.lab_id=$1 AND h.case_id::text = w.case_id
+              AND h.change->'input'->>'kind' = 'attach'
+              AND h.change->'input'->>'evidence_ref' = w.ref
+          ) OR EXISTS (
+            SELECT 1 FROM p10_findings f
+            WHERE f.lab_id=$1 AND f.case_id::text = w.case_id
+              AND jsonb_typeof(f.body->'evidence_refs') = 'array'
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(f.body->'evidence_refs') AS cited(ref)
+                WHERE cited.ref = w.ref
+              )
+          )
+        )`, [labId, caseIds, refs]);
+      if (rows.length !== refs.length) throw new Rejection(422, 'invalid_brief_source');
+    }
+  }
+
   private buildHandoffView(
     base: HandoffView, ack: { principal_id: string; acknowledged_at: Date } | null,
   ): HandoffView {
@@ -1568,6 +1651,9 @@ export class Intervene {
       const nextChecks = input.next_checks;
       await this.validateNextChecks(
         db, actor.labId, snapshot.open_cases, nextChecks);
+      const brief = input.brief;
+      await this.validateBrief(
+        db, actor.labId, snapshot.open_cases, snapshot.waiting_decisions, brief);
       const at = this.now();
       const handoffId = `hnd-${randomUUID()}`;
       const view: HandoffView = {
@@ -1578,6 +1664,16 @@ export class Intervene {
           next_checks: nextChecks.map((check) => ({
             case_id: check.case_id, summary: check.summary,
             owner_principal_id: check.owner_principal_id, due_at: check.due_at,
+          })),
+        } : {}),
+        ...(brief !== undefined ? {
+          brief: brief.map((entry) => ({
+            case_id: entry.case_id, question: entry.question,
+            last_effect: entry.last_effect, last_effect_at: entry.last_effect_at,
+            risk: entry.risk, unknowns: entry.unknowns,
+            decision_ids: [...entry.decision_ids],
+            recommendation: entry.recommendation,
+            source_refs: [...entry.source_refs],
           })),
         } : {}),
         acknowledged: false, acknowledgement: null,

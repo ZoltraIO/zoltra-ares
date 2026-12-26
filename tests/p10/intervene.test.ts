@@ -14,7 +14,7 @@ import {
   FindingsReadV1, FindingView, GrantHistoryRead, HandoffOpenCase, HandoffV1View, HandoffView,
   HandoffsRead, HandoffsReadV1, PrecedentHistoryRead,
   PrecedentMatchView, PrecedentPreview, PrecedentView, PrecedentsRead, TakeoverView,
-  type DraftInput, type FindingInput, type HandoffInput, type PrecedentCheckInput,
+  type DraftInput, type FindingInput, type HandoffBrief, type HandoffInput, type PrecedentCheckInput,
   type PrecedentInput, type PrecedentPreviewInput, type PrecedentRevisionInput,
   type PrecedentRevokeInput, type TakeoverInput,
 } from '../../packages/contracts/p10.js';
@@ -2160,6 +2160,318 @@ test('P10 backend: intervene, save context, findings, chat, drafts, handoff, sta
         UPDATE p10_handoffs
         SET result = jsonb_set(result, '{next_checks,0,summary}', '"rewritten"')
         WHERE lab_id='copperline' AND handoff_id=$1`, [replayHandoff.handoff_id]), /immutable/);
+    });
+
+    await t.test('shift handoff brief: busy multi-case facts, exact sources, readback, replay and refusal', async () => {
+      const receiverActor = { labId: 'copperline', principalId: 'operator2' } as const;
+      const briefCaseA = await openCase('PI-BRIEF-A-0001', 'p10-brief-open-a');
+      const attachedObs = await store.ingest(connector, record('PI-BRIEF-A-ATTACHED', '-attached'));
+      const citedObs = await store.ingest(connector, record('PI-BRIEF-A-CITED', '-cited'));
+      const unlinkedObs = await store.ingest(connector, record('PI-BRIEF-UNLINKED'));
+      const briefCaseB = await openCase('PI-BRIEF-B-0002', 'p10-brief-open-b');
+      const closedBriefCase = await openCase('PI-BRIEF-CLOSED-0003', 'p10-brief-open-closed');
+      await pool.query(
+        "UPDATE cases SET status='resolved' WHERE lab_id='copperline' AND case_id=$1::uuid",
+        [closedBriefCase.snapshot.case_id]);
+      const otherObs = await store.ingest(
+        { labId: 'other-lab', connectorId: 'stub' }, record('PI-BRIEF-OTHER-0001'));
+      const otherCase = await call<CaseSnapshot>(outsider, {
+        method: 'POST', url: '/api/v1/cases',
+        payload: { v: '1.0', request_id: 'p10-brief-other-open', evidence_ref: otherObs.ref },
+      }, 201);
+      await pool.query(`
+        INSERT INTO memberships(lab_id, principal_id, role) VALUES
+          ('copperline','brief-owner','operator')
+        ON CONFLICT (lab_id, principal_id) DO NOTHING`);
+
+      // A case's linked source records include its opening evidence, an exact
+      // attached record, and a record cited by a finding written on that case.
+      const attached = await call<CaseSnapshot>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${briefCaseA.snapshot.case_id}/changes`,
+        payload: {
+          v: '1.0', request_id: 'p10-brief-attach', expected_revision: 0,
+          kind: 'attach', evidence_ref: attachedObs.ref, note: 'Attached record for the shift brief.',
+        },
+      }, 200);
+      assert.ok(attached.evidence_refs.includes(attachedObs.ref));
+      const finding = await call<FindingView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${briefCaseA.snapshot.case_id}/findings`,
+        payload: {
+          v: '1.0', request_id: 'p10-brief-finding',
+          subject: 'Changed supplier payee on the held invoice',
+          observed_behavior: 'Billing shows a changed payee on PI-BRIEF-A-0001 pending a wider hold.',
+          severity: 'high',
+          why: 'Finance may release a changed-payee invoice without confirming the callback.',
+          contrary_evidence: [],
+          uncertainty: 'The callback receipt has not been read back.',
+          evidence_refs: [citedObs.ref],
+        },
+      }, 200);
+      assert.ok(finding.evidence_refs.includes(citedObs.ref));
+
+      const notes = ('Manual shift note. '.repeat(120)).slice(0, 2000);
+      assert.equal(notes.length, 2000);
+      const briefA: HandoffBrief = {
+        case_id: briefCaseA.snapshot.case_id,
+        question: '  Did Finance mean to release the changed-payee invoice, and who owns the callback check?\nSecond line kept exactly.  ',
+        last_effect: 'Hold still present on the invoice at the last recorded read; supplier callback not yet confirmed by Finance.',
+        last_effect_at: '2026-12-22T05:53:00.000Z',
+        risk: 'Releasing the hold before Finance confirms the callback could pay a changed supplier payee.',
+        unknowns: 'Callback receipt is not recorded; no newer independent invoice read exists after 05:53 UTC.',
+        decision_ids: [],
+        recommendation: 'Keep the hold, confirm the callback with Finance, then recheck the invoice readback.',
+        source_refs: [briefCaseA.ref, attachedObs.ref, citedObs.ref],
+      };
+      const briefB: HandoffBrief = {
+        case_id: briefCaseB.snapshot.case_id,
+        question: 'Should the second invoice stay paused while the payee check is open?',
+        last_effect: null,
+        last_effect_at: null,
+        risk: 'A second invoice may share the changed payee and wait for the same decision.',
+        unknowns: 'No effect has been recorded on this case yet.',
+        decision_ids: [],
+        recommendation: 'Check the billing dispute queue after the first decision is recorded.',
+        source_refs: [briefCaseB.ref],
+      };
+      const briefG: HandoffBrief = {
+        case_id: caseG.snapshot.case_id,
+        question: 'Should the wider two-invoice hold be approved or narrowed?',
+        last_effect: 'Case remains paused while the batch hold waits for a decision.',
+        last_effect_at: '2026-12-22T05:54:00.000Z',
+        risk: 'Two supplier payments may be delayed while the wider scope waits.',
+        unknowns: 'Decision has not been recorded.',
+        decision_ids: [waitingActionId],
+        recommendation: 'Record the decision on the pending batch hold before midnight.',
+        source_refs: [caseG.ref],
+      };
+      const brief = [briefA, briefB, briefG];
+      const checks = [
+        {
+          case_id: briefCaseA.snapshot.case_id,
+          summary: 'Confirm Finance received the supplier callback and recheck the hold readback.',
+          owner_principal_id: 'operator2',
+          due_at: '2026-12-22T08:00:00.000Z',
+        },
+        {
+          case_id: briefCaseB.snapshot.case_id,
+          summary: 'Check the billing queue for a second changed-payee invoice.',
+          owner_principal_id: 'brief-owner',
+          due_at: '2026-12-22T08:30:00.000Z',
+        },
+      ];
+      const input: HandoffInput = {
+        v: '1.0', request_id: 'p10-handoff-brief-1',
+        receiver_principal_id: 'operator2', notes, next_checks: checks, brief,
+      };
+      const created = await call<HandoffView>(analyst, {
+        method: 'POST', url: '/api/v1/handoffs', payload: input,
+      }, 200);
+      assert.ok(Value.Check(HandoffView, created));
+      assert.equal(Object.keys(created).length, 16);
+      assert.deepEqual(created.brief, brief);
+      assert.deepEqual(created.next_checks, checks);
+      assert.equal(created.notes, notes);
+      assert.equal(Object.hasOwn(handoff, 'brief'), false);
+
+      const stored = await pool.query<{
+        result: HandoffView; request: { notes?: unknown; brief?: unknown; next_checks?: unknown };
+      }>(`
+        SELECT result, request FROM p10_handoffs
+        WHERE lab_id='copperline' AND handoff_id=$1`, [created.handoff_id]);
+      assert.equal(stored.rows.length, 1);
+      assert.deepEqual(stored.rows[0]?.result.brief, brief);
+      assert.deepEqual(stored.rows[0]?.request.brief, brief);
+      assert.equal(stored.rows[0]?.request.notes, notes);
+      assert.deepEqual(stored.rows[0]?.result.next_checks, checks);
+      const legacyStored = await pool.query<{ result: Record<string, unknown> }>(`
+        SELECT result FROM p10_handoffs
+        WHERE lab_id='copperline' AND handoff_id=$1`, [handoff.handoff_id]);
+      assert.equal(Object.hasOwn(legacyStored.rows[0]!.result, 'brief'), false);
+      assert.equal(Object.hasOwn(legacyStored.rows[0]!.result, 'next_checks'), false);
+
+      // Same request and exact brief replay; any edited text or reordered
+      // sources under the same request id conflicts.
+      assert.deepEqual(await call<HandoffView>(analyst, {
+        method: 'POST', url: '/api/v1/handoffs', payload: input,
+      }, 200), created);
+      await refuse(analyst, {
+        method: 'POST', url: '/api/v1/handoffs',
+        payload: {
+          ...input,
+          brief: [{ ...briefA, question: 'Edited question under the same request id.' }, briefB, briefG],
+        },
+      }, 409, 'request_conflict');
+      await refuse(analyst, {
+        method: 'POST', url: '/api/v1/handoffs',
+        payload: {
+          ...input,
+          brief: [{ ...briefA, source_refs: [briefCaseA.ref, citedObs.ref, attachedObs.ref] }, briefB, briefG],
+        },
+      }, 409, 'request_conflict');
+
+      // Receiver and viewer read the exact brief back; another lab cannot read
+      // the handoff and read-only members cannot acknowledge it.
+      assert.deepEqual(await intervene.getHandoff(receiverActor, created.handoff_id), created);
+      const listed = await intervene.listHandoffs(receiverActor);
+      assert.ok(Value.Check(HandoffsRead, listed));
+      assert.deepEqual(
+        listed.handoffs.find((item) => item.handoff_id === created.handoff_id), created);
+      assert.deepEqual(await intervene.getHandoff(
+        { labId: 'copperline', principalId: 'viewer' }, created.handoff_id), created);
+      await refuse(outsider, `/api/v1/handoffs/${created.handoff_id}`, 404, 'handoff_not_found');
+      await refuse(analyst, {
+        method: 'POST', url: `/api/v1/handoffs/${created.handoff_id}/acknowledgements`,
+        payload: { v: '1.0', request_id: 'p10-brief-ack-wrong' },
+      }, 403, 'receiver_required');
+      await refuse(reader, {
+        method: 'POST', url: `/api/v1/handoffs/${created.handoff_id}/acknowledgements`,
+        payload: { v: '1.0', request_id: 'p10-brief-ack-viewer' },
+      }, 403, 'membership_required');
+
+      // Manual v1 reads keep the closed 14-key shape and omit the brief.
+      const manualList = await call<HandoffsReadV1>(operator2, '/api/v1/handoffs', 200);
+      assert.ok(Value.Check(HandoffsReadV1, manualList));
+      const projected = manualList.handoffs.find((item) => item.handoff_id === created.handoff_id);
+      assert.ok(projected);
+      assert.equal(Object.keys(projected).length, 14);
+      assert.equal(Object.hasOwn(projected, 'brief'), false);
+      assert.equal(Object.hasOwn(projected, 'next_checks'), false);
+      const manualOne = await call<HandoffV1View>(
+        operator2, `/api/v1/handoffs/${created.handoff_id}`, 200);
+      assert.ok(Value.Check(HandoffV1View, manualOne));
+      assert.equal(Object.keys(manualOne).length, 14);
+      assert.equal(Object.hasOwn(manualOne, 'brief'), false);
+      assert.equal(manualOne.notes, notes);
+
+      // Receiver acknowledgement keeps the exact brief on complete reads and
+      // the legacy projection on manual v1 replies; retries stay idempotent.
+      const manualAck = await call<HandoffV1View>(operator2, {
+        method: 'POST', url: `/api/v1/handoffs/${created.handoff_id}/acknowledgements`,
+        payload: { v: '1.0', request_id: 'p10-brief-ack-1' },
+      }, 200);
+      assert.ok(Value.Check(HandoffV1View, manualAck));
+      assert.equal(manualAck.acknowledged, true);
+      assert.equal(manualAck.acknowledgement?.acknowledged_by, 'operator2');
+      assert.equal(Object.keys(manualAck).length, 14);
+      assert.equal(Object.hasOwn(manualAck, 'brief'), false);
+      assert.equal(Object.hasOwn(manualAck, 'next_checks'), false);
+      const acked = await intervene.getHandoff(receiverActor, created.handoff_id);
+      assert.ok(Value.Check(HandoffView, acked));
+      assert.equal(acked.acknowledged, true);
+      assert.deepEqual(acked.brief, brief);
+      assert.deepEqual(acked.next_checks, checks);
+      assert.equal(acked.notes, notes);
+      assert.deepEqual(await intervene.acknowledgeHandoff(
+        receiverActor, created.handoff_id, { v: '1.0', request_id: 'p10-brief-ack-1' }), acked);
+      await assert.rejects(
+        intervene.acknowledgeHandoff(receiverActor, created.handoff_id,
+          { v: '1.0', request_id: 'p10-brief-ack-2' }),
+        (error: unknown) => error instanceof Rejection && error.status === 409 &&
+          error.code === 'already_acknowledged');
+
+      // Replay after a referenced check owner is later revoked still returns
+      // the stored brief, checks and acknowledgement state unchanged.
+      await pool.query(`
+        UPDATE memberships SET revoked_at=now()
+        WHERE lab_id='copperline' AND principal_id='brief-owner'`);
+      assert.deepEqual(await call<HandoffView>(analyst, {
+        method: 'POST', url: '/api/v1/handoffs', payload: input,
+      }, 200), acked);
+      await assert.rejects(pool.query(`
+        UPDATE p10_handoffs
+        SET result = jsonb_set(result, '{brief,0,question}', '"rewritten"')
+        WHERE lab_id='copperline' AND handoff_id=$1`, [created.handoff_id]), /immutable/);
+
+      const countHandoffs = async () => (await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM p10_handoffs WHERE lab_id='copperline'`)).rows[0]!.n;
+      const beforeBad = await countHandoffs();
+      const attempt = (requestId: string, briefValue: unknown) => ({
+        method: 'POST' as const, url: '/api/v1/handoffs',
+        payload: {
+          v: '1.0', request_id: requestId, receiver_principal_id: 'operator2',
+          notes: 'Reject this brief handoff.', brief: briefValue,
+        },
+      });
+      const { risk: _risk, ...briefWithoutRisk } = briefA;
+      await refuse(analyst, attempt('p10-brief-bad-shape', 'not an array'),
+        422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-missing', [briefWithoutRisk]),
+        422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-extra', [{ ...briefA, extra: 'not allowed' }]),
+        422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-long-question',
+        [{ ...briefA, question: 'q'.repeat(401) }]), 422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-long-effect',
+        [{ ...briefA, last_effect: 'e'.repeat(1001) }]), 422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-offset',
+        [{ ...briefA, last_effect_at: '2026-12-22T05:53:00+00:00' }]), 422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-case-id',
+        [{ ...briefA, case_id: 'bad case id' }]), 422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-decisions-limit',
+        [{ ...briefA, decision_ids: Array.from({ length: 21 }, (_, index) => `act-${index}`) }]),
+      422, 'invalid_contract');
+      await refuse(analyst, attempt('p10-brief-bad-sources-limit',
+        [{ ...briefA, source_refs: Array.from({ length: 21 },
+          (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`) }]),
+      422, 'invalid_contract');
+
+      await refuse(analyst, attempt('p10-brief-dup-case',
+        [briefA, { ...briefB, case_id: briefCaseA.snapshot.case_id }]), 422, 'invalid_brief');
+      await refuse(analyst, attempt('p10-brief-effect-missing-time',
+        [{ ...briefA, last_effect_at: null }]), 422, 'invalid_brief');
+      await refuse(analyst, attempt('p10-brief-time-missing-effect',
+        [{ ...briefB, last_effect: 'Recorded effect without its time.' }]), 422, 'invalid_brief');
+      await refuse(analyst, attempt('p10-brief-bad-calendar',
+        [{ ...briefA, last_effect_at: '2026-02-30T05:53:00.000Z' }]), 422, 'invalid_brief');
+      await refuse(analyst, attempt('p10-brief-dup-decision',
+        [{ ...briefG, decision_ids: [waitingActionId, waitingActionId] }]), 422, 'invalid_brief');
+      await refuse(analyst, attempt('p10-brief-dup-source',
+        [{ ...briefA, source_refs: [briefCaseA.ref, briefCaseA.ref] }]), 422, 'invalid_brief');
+
+      const unknownCase = '11111111-1111-4111-8111-111111111111';
+      await refuse(analyst, attempt('p10-brief-unknown-case',
+        [{ ...briefA, case_id: unknownCase, decision_ids: [], source_refs: [] }]),
+      422, 'invalid_brief_case');
+      await refuse(analyst, attempt('p10-brief-closed-case',
+        [{ ...briefA, case_id: closedBriefCase.snapshot.case_id, decision_ids: [],
+          source_refs: [closedBriefCase.ref] }]), 422, 'invalid_brief_case');
+      await refuse(analyst, attempt('p10-brief-cross-lab-case',
+        [{ ...briefA, case_id: otherCase.case_id, decision_ids: [], source_refs: [otherObs.ref] }]),
+      422, 'invalid_brief_case');
+      await refuse(analyst, attempt('p10-brief-other-case-decision',
+        [{ ...briefA, decision_ids: [waitingActionId] }]), 422, 'invalid_brief_decision');
+      await refuse(analyst, attempt('p10-brief-unknown-decision',
+        [{ ...briefA, decision_ids: ['act-does-not-exist'] }]), 422, 'invalid_brief_decision');
+      await refuse(analyst, attempt('p10-brief-other-case-source',
+        [{ ...briefA, source_refs: [briefCaseB.ref] }]), 422, 'invalid_brief_source');
+      await refuse(analyst, attempt('p10-brief-unlinked-source',
+        [{ ...briefA, source_refs: [unlinkedObs.ref] }]), 422, 'invalid_brief_source');
+      await refuse(analyst, attempt('p10-brief-cross-lab-source',
+        [{ ...briefA, source_refs: [otherObs.ref] }]), 422, 'invalid_brief_source');
+      await refuse(analyst, attempt('p10-brief-missing-source',
+        [{ ...briefA, source_refs: ['00000000-0000-4000-8000-000000000000'] }]),
+      422, 'invalid_brief_source');
+      await refuse(analyst, attempt('p10-brief-mixed-bad-source',
+        [{ ...briefA, source_refs: [briefCaseA.ref, briefCaseB.ref, unlinkedObs.ref] }]),
+      422, 'invalid_brief_source');
+
+      // Another lab's writer cannot name this lab's case in its own brief.
+      await refuse(outsider, {
+        method: 'POST', url: '/api/v1/handoffs',
+        payload: {
+          v: '1.0', request_id: 'p10-brief-outsider', receiver_principal_id: 'outsider',
+          notes: 'Cross-lab brief must be refused.', brief: [briefA],
+        },
+      }, 422, 'invalid_brief_case');
+      // The service itself also rejects a malformed brief without an HTTP route.
+      await assert.rejects(
+        intervene.createHandoff(operator, {
+          v: '1.0', request_id: 'p10-brief-direct-bad', receiver_principal_id: 'operator2',
+          notes: 'Direct malformed brief.', brief: [{ ...briefA, question: '' }],
+        }),
+        (error: unknown) => error instanceof Rejection && error.status === 422 &&
+          error.code === 'invalid_handoff');
+      assert.equal(await countHandoffs(), beforeBad);
     });
 
     await t.test('stale and sustained thresholds stay distinct from pause, defender and waiting states', async () => {

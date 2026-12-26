@@ -2740,9 +2740,9 @@ export async function createHostedApp(options: HostedAppOptions) {
     });
   });
 
-  // Shift handoffs keep the complete P10 snapshot and structured next checks on
-  // the hosted path. The manual v1 routes project handoffs to the original
-  // closed 14-key shape for existing exact-key clients.
+  // Shift handoffs keep the complete P10 snapshot, structured next checks and
+  // optional per-case brief on the hosted path. The manual v1 routes project
+  // handoffs to the original closed 14-key shape for existing exact-key clients.
   app.get('/api/v1/handoffs', async (req, reply) => {
     const actor = await requireActor(req, reply);
     if (!actor) return;

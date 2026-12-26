@@ -3625,8 +3625,8 @@ function findingChanges(finding, before) {
 // Every entry says who it comes from, so a person's note, a Zoltra statement
 // and a system's record can't be taken for each other.
 const VOICES = {
-  record: 'Source record', erp: 'ERP', ares: 'ARES', check: 'ARES check', person: 'Analyst', zoltra: 'Zoltra', auto: 'Automated', reply: 'Customer reply',
-  unnamed: 'No name saved', unknown: 'Author unknown',
+  record: 'Source record', erp: 'ERP', ares: 'ARES', check: 'ARES check', person: 'Analyst', zoltra: 'Zoltra', reply: 'Customer reply',
+  unnamed: 'No name saved', unknown: 'Author unknown', unsourced: 'Source not recorded',
 };
 
 function showEntry(node) {
@@ -4034,6 +4034,17 @@ function recordedAuthor(entry) {
   return { name: 'An unknown author', voice: 'unknown', note: quiet("ARES couldn't confirm who recorded this.") };
 }
 
+// When an answer was saved and what wrote it, from that answer's own fields. The
+// question's and conclusion's times and authors are never used in their place.
+function answerFacts(question) {
+  const at = Number.isFinite(Date.parse(question.answer_recorded_at)) ? question.answer_recorded_at : null;
+  const voice = ['zoltra', 'ares'].includes(question.answer_source) ? question.answer_source : 'unsourced';
+  const gaps = [
+    at ? null : "The time of this answer isn't recorded, so it's shown with its question.",
+    voice === 'unsourced' ? "The record doesn't say whether Zoltra or ARES itself wrote this answer." : null].filter(Boolean);
+  return { at, voice, note: gaps.length ? el('p', { class: 'row-sub', text: gaps.join(' ') }) : null };
+}
+
 function inquiryEvents({ item, inquiries }) {
   return (inquiries || []).flatMap((inquiry) => {
     const id = `event-inquiry-${inquiry.inquiry_id}`;
@@ -4042,10 +4053,14 @@ function inquiryEvents({ item, inquiries }) {
     const asked = { id, at: inquiry.recorded_at, voice: asker.voice, title: `${asker.name} asked ${questions.length === 1 ? '1 question' : `${questions.length} questions`}`, body: [
       asker.note,
       questions.map((question) => el('p', { text: `${question.question}${question.result ? '' : question.rejection ? (question.rejection.reason === 'child_error' ? ' The answer failed.' : ` No answer was accepted (${plainText(question.rejection.reason)}).`) : ' No answer yet.'}` }))] };
-    const answers = questions.map((question, index) => (question.result ? { id: `${id}-${index}`, near: inquiry.recorded_at, voice: 'auto', title: `Answer: ${question.question}`, body: [
-      el('p', { class: 'row-sub', text: "Shown with its question. The record doesn't say when it was answered, or whether Zoltra or ARES itself wrote it." }),
-      statement([['Answer', question.result.finding], ['Not sure about', question.result.uncertainty],
-        ['Based on', citeLine(question.result.evidence_refs, `${inquiry.inquiry_id}-${index}`, item.evidence_refs)]])] } : null)).filter(Boolean);
+    const answers = questions.flatMap((question, index) => {
+      if (!question.result) return [];
+      const { at, voice, note } = answerFacts(question);
+      return [{ id: `${id}-${index}`, at, near: inquiry.recorded_at, voice, title: `Answer: ${question.question}`, body: [
+        note,
+        statement([['Answer', question.result.finding], ['Not sure about', question.result.uncertainty],
+          ['Based on', citeLine(question.result.evidence_refs, `${inquiry.inquiry_id}-${index}`, item.evidence_refs)]])] }];
+    });
     const { synthesis } = inquiry;
     const writer = synthesis ? recordedAuthor(synthesis) : null;
     return [asked, ...answers, synthesis ? { id: `${id}-end`, at: synthesis.recorded_at, voice: writer.voice, title: `${writer.name} wrote a conclusion from the answers`, body: [

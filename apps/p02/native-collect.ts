@@ -8,6 +8,9 @@ import {
   collectNativeSource, loadNativeConfig, NATIVE_SOURCES, type NativeSourceName,
 } from '../connector/native-sources.js';
 import { syncAndReportRead } from '../connector/native-sensors.js';
+import {
+  safeCollectorFailure, safeCollectorReason, safeSourceFailureReason,
+} from '../connector/source-failure.js';
 
 function report(payload: object) {
   console.log(JSON.stringify(payload));
@@ -53,8 +56,8 @@ async function main() {
   const config = await loadNativeConfig(configPath);
   let failed = false;
   for (const source of selected) {
+    const sourceConfig = config.sources[source];
     try {
-      const sourceConfig = config.sources[source];
       if (!sourceConfig) throw new Error('source_not_configured');
       const stream = await collectNativeSource(source, config);
       const counts = summary(stream);
@@ -73,8 +76,23 @@ async function main() {
       });
     } catch (error) {
       failed = true;
-      const message = error instanceof Error ? error.message.slice(0, 160) : 'unknown_error';
-      report({ status: 'source_failed', source, reason: message });
+      const reason = safeCollectorReason(error);
+      // Record the failed poll attempt so a quiet or stopped source can be told
+      // apart from one whose connector keeps failing. If this report cannot be
+      // delivered, the server facts stay missing instead of being invented.
+      let attemptRecorded: boolean | null = null;
+      if (!dryRun && sourceConfig) {
+        try {
+          const client = await configuredHttpsConnector(
+            config.origin, sourceConfig.state_dir, sourceConfig.token);
+          await client.reportFailure(source, safeSourceFailureReason(error));
+          attemptRecorded = true;
+        } catch { attemptRecorded = false; }
+      }
+      report({
+        status: 'source_failed', source, reason,
+        ...(attemptRecorded === null ? {} : { attempt_recorded: attemptRecorded }),
+      });
     }
   }
   report({ status: failed ? 'failed' : 'done', sources: selected });
@@ -82,9 +100,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  const message = error instanceof Error ? error.message.slice(0, 120) : 'unknown_error';
-  report({ status: message === 'invalid_settings' || message.startsWith('invalid_native') ||
-    message === 'invalid_private_file' || message === 'invalid_secret_file'
-    ? 'invalid_settings' : 'failed', reason: message });
+  report(safeCollectorFailure(error));
   process.exitCode = 1;
 });

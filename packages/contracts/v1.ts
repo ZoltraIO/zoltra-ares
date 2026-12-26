@@ -100,9 +100,34 @@ export const ConnectorSourceRead = Type.Object({ v: Version }, Closed);
 export const ConnectorSourceReadAck = Type.Object({
   v: Version, source: Id, read_at: Time,
 }, Closed);
+// A connector reports a failed source poll attempt for the source bound to its
+// own scoped bearer token. The request carries only a closed safe reason code,
+// never raw collector error text; the server stamps attempted_at and never
+// accepts a source name or time.
+export const SOURCE_FAILURE_REASONS = [
+  'source_not_configured',
+  'config_invalid',
+  'credential_unavailable',
+  'source_unreachable',
+  'source_timeout',
+  'source_auth_failed',
+  'source_http_error',
+  'source_response_invalid',
+  'source_data_invalid',
+  'source_read_failed',
+] as const;
+export type SourceFailureReason = (typeof SOURCE_FAILURE_REASONS)[number];
+const SourceFailureReasonSchema = Type.Union(SOURCE_FAILURE_REASONS.map((reason) => Type.Literal(reason)));
+export const ConnectorSourceFailure = Type.Object({
+  v: Version, reason: SourceFailureReasonSchema,
+}, Closed);
+export const ConnectorSourceFailureAck = Type.Object({
+  v: Version, source: Id, attempted_at: Time,
+}, Closed);
 export type ConnectorUpload = Static<typeof ConnectorUpload>;
 export type ConnectorAck = Static<typeof ConnectorAck>;
 export type ConnectorSourceReadAck = Static<typeof ConnectorSourceReadAck>;
+export type ConnectorSourceFailureAck = Static<typeof ConnectorSourceFailureAck>;
 
 export const EvidenceQuery = Type.Object({
   ...Subject.properties,

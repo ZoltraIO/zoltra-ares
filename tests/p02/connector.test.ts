@@ -7,13 +7,17 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { Value } from '@sinclair/typebox/value';
 import { connectorSocketName, listenConnector, observationPath, workClaimPath } from '../../apps/api/connector.js';
-import { sourceReadPath } from '../../apps/connector/boundary.js';
+import { sourceFailurePath, sourceReadPath } from '../../apps/connector/boundary.js';
 import { localConnector, readCheckpoint } from '../../apps/connector/local.js';
 import { createHttpNative } from '../../apps/connector/native.js';
+import { readPrivateFile } from '../../apps/connector/native-sources.js';
+import { safeSourceFailureReason } from '../../apps/connector/source-failure.js';
 import { connector, disposableLab, invoice, operator } from '../../apps/api/synthetic.js';
 import { InvoiceObservation } from '../../packages/contracts/p03.js';
 import { Store } from '../../packages/core/store.js';
-import type { ConnectorAck, ConnectorUpload } from '../../packages/contracts/v1.js';
+import {
+  ConnectorSourceFailure, SOURCE_FAILURE_REASONS, type ConnectorAck, type ConnectorUpload,
+} from '../../packages/contracts/v1.js';
 import { ERP_TOKENS, ErpFixture, baseConfig, makeErpDocuments } from '../p03/fixture.js';
 
 const fixtureToken = 'fixture-only-p02';
@@ -191,6 +195,112 @@ test('connector reports a confirmed source read for its bound token', async () =
     await rmdir(directory);
     await rmdir(state);
   }
+});
+
+test('connector reports a failed source attempt for its bound token', async () => {
+  const directory = await mkdtemp('/tmp/ares-p02-failure-');
+  const state = await mkdtemp('/tmp/ares-p02-failure-state-');
+  const requests: Array<{ method?: string; url?: string; authorization?: string; body: unknown }> = [];
+  let replySource = 'erp';
+  let replyAttemptedAt = '2026-12-23T01:02:04.000Z';
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      requests.push({
+        method: req.method, url: req.url, authorization: req.headers.authorization,
+        body: JSON.parse(raw),
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ v: '1.0', source: replySource, attempted_at: replyAttemptedAt }));
+    });
+  });
+  try {
+    await new Promise<void>((resolve) => server.listen(join(directory, connectorSocketName), resolve));
+    const client = await localConnector(directory, state, fixtureToken);
+    const ack = await client.reportFailure('erp', 'source_unreachable');
+    assert.deepEqual(ack, { v: '1.0', source: 'erp', attempted_at: replyAttemptedAt });
+    assert.deepEqual(requests, [{
+      method: 'POST', url: sourceFailurePath, authorization: `Bearer ${fixtureToken}`,
+      body: { v: '1.0', reason: 'source_unreachable' },
+    }]);
+    await assert.rejects(client.reportFailure('bad source', 'source_unreachable'),
+      { message: 'Invalid source identifier' });
+    for (const reason of [
+      '', '   ', 'erp_unreachable', 'ENOENT: no such file or directory, open /private/fictional/path',
+      'Authorization: Bearer sk-live-fictional-secret', 'line\nbreak', 'x'.repeat(161),
+      'nul\u0000byte', 'bell\u0007byte', 'esc\u001b[31mred', 'del\u007fbyte', 'c1\u0085byte',
+      'line\u2028sep', 'SOURCE_UNREACHABLE', 'source_unreachable ',
+    ]) {
+      await assert.rejects(client.reportFailure('erp', reason), { message: 'Invalid source failure' });
+    }
+    assert.equal(requests.length, 1, 'invalid reasons never reach the network');
+    replySource = 'mail';
+    await assert.rejects(client.reportFailure('erp', 'source_unreachable'),
+      { message: 'Invalid source failure acknowledgment' });
+    assert.equal(requests.length, 2);
+    replySource = 'erp';
+    replyAttemptedAt = 'not-a-time';
+    await assert.rejects(client.reportFailure('erp', 'source_unreachable'),
+      { message: 'Invalid source failure acknowledgment' });
+    assert.equal(requests.length, 3);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())));
+    for (const name of await readdir(directory)) await unlink(join(directory, name));
+    for (const name of await readdir(state)) await unlink(join(state, name));
+    await rmdir(directory);
+    await rmdir(state);
+  }
+});
+
+test('collector failures map to closed safe reason codes without leaking private paths or messages', async () => {
+  const privatePath = '/private/fictional/copperline/erp-credential-do-not-share';
+  const sensitive = 'Authorization: Bearer sk-live-fictional-secret-token';
+  const missingFile = Object.assign(
+    new Error(`ENOENT: no such file or directory, open '${privatePath}'`), { code: 'ENOENT' });
+  const cases: Array<[unknown, string]> = [
+    [new Error('source_not_configured'), 'source_not_configured'],
+    [new Error('invalid_native_config'), 'config_invalid'],
+    [new Error('invalid_private_file'), 'credential_unavailable'],
+    [new Error('private_file_unavailable'), 'credential_unavailable'],
+    [new Error('erp_timeout'), 'source_timeout'],
+    [Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }), 'source_timeout'],
+    [new Error('erp_read_401'), 'source_auth_failed'],
+    [new Error('zammad_read_403'), 'source_auth_failed'],
+    [new Error('erp_read_503'), 'source_http_error'],
+    [new Error('erp_invalid_json'), 'source_response_invalid'],
+    [new Error('mail_response_too_large'), 'source_response_invalid'],
+    [new Error('native_record_invalid'), 'source_data_invalid'],
+    [Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:5432'), { code: 'ECONNREFUSED' }), 'source_unreachable'],
+    [Object.assign(new Error('fetch failed'), { cause: { code: 'ENOTFOUND' } }), 'source_unreachable'],
+    [missingFile, 'source_unreachable'],
+    [new Error(`ENOENT: no such file or directory, open '${privatePath}'`), 'source_read_failed'],
+    [new Error(sensitive), 'source_read_failed'],
+    [new Error(`failed reading ${privatePath}: ${sensitive}`), 'source_read_failed'],
+    ['not an error', 'source_read_failed'],
+    [null, 'source_read_failed'],
+  ];
+  for (const [error, expected] of cases) {
+    const reason = safeSourceFailureReason(error);
+    assert.equal(reason, expected);
+    assert.ok((SOURCE_FAILURE_REASONS as readonly string[]).includes(reason));
+    assert.equal(reason.includes(privatePath), false);
+    assert.equal(reason.includes('sk-live-fictional'), false);
+  }
+  for (const reason of SOURCE_FAILURE_REASONS) {
+    assert.equal(Value.Check(ConnectorSourceFailure, { v: '1.0', reason }), true, reason);
+  }
+  assert.equal(Value.Check(ConnectorSourceFailure, { v: '1.0', reason: 'erp_unreachable' }), false);
+  assert.equal(Value.Check(ConnectorSourceFailure, { v: '1.0', error: 'source_unreachable' }), false);
+  // A missing private file never propagates the OS error or its path.
+  await assert.rejects(readPrivateFile(privatePath), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'private_file_unavailable');
+    assert.equal(error.message.includes(privatePath), false);
+    return true;
+  });
 });
 
 test('checkpoint accepts the JSON wire value for negative zero, but not a changed acknowledgment', async () => {

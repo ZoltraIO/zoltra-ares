@@ -79,9 +79,12 @@ async function makeViewer(hosted: Hosted, pool: Pool, cookie: string): Promise<s
   return id;
 }
 
-type HostedSynthesis = InquirySynthesisView & { recorded_by_label: string };
+type HostedLabelSource = 'profile' | 'fallback';
+type HostedSynthesis = InquirySynthesisView & {
+  recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
+};
 type HostedInquiry = Omit<InquiryView, 'synthesis'> & {
-  recorded_by_label: string;
+  recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
   synthesis: HostedSynthesis | null;
 };
 type HostedInquiriesRead = Omit<InquiriesRead, 'inquiries'> & {
@@ -93,9 +96,15 @@ function contractInquiriesRead(read: HostedInquiriesRead): InquiriesRead {
   return {
     v: read.v, case_id: read.case_id,
     inquiries: read.inquiries.map((inquiry) => {
-      const { recorded_by_label: _recordedByLabel, synthesis, ...contract } = inquiry;
+      const {
+        recorded_by_label: _recordedByLabel, recorded_by_label_source: _recordedBySource,
+        synthesis, ...contract
+      } = inquiry;
       if (!synthesis) return { ...contract, synthesis: null };
-      const { recorded_by_label: _synthesisLabel, ...contractSynthesis } = synthesis;
+      const {
+        recorded_by_label: _synthesisLabel, recorded_by_label_source: _synthesisSource,
+        ...contractSynthesis
+      } = synthesis;
       return { ...contract, synthesis: contractSynthesis };
     }),
   };

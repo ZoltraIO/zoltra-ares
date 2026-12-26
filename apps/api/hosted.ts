@@ -315,17 +315,21 @@ type ProfileRow = {
   display_name: string | null;
 };
 
+type LabelSource = 'profile' | 'fallback';
+type ResolvedMemberLabel = { label: string; source: LabelSource };
+
 type HostedRole = SessionActor['role'];
 
+function cleanProfileNamePart(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!trimmed || /@/.test(trimmed) || /^user_/i.test(trimmed) || /^https?:\/\//i.test(trimmed)) return '';
+  return [...trimmed].slice(0, 60).join('');
+}
+
 export function defaultDisplayName(givenName: string | null | undefined, familyName: string | null | undefined, principalId: string): string {
-  const clean = (value: string | null | undefined) => {
-    if (typeof value !== 'string') return '';
-    const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!trimmed || /@/.test(trimmed) || /^user_/i.test(trimmed) || /^https?:\/\//i.test(trimmed)) return '';
-    return [...trimmed].slice(0, 60).join('');
-  };
-  const given = clean(givenName);
-  const family = clean(familyName);
+  const given = cleanProfileNamePart(givenName);
+  const family = cleanProfileNamePart(familyName);
   if (given && family) return `${given} ${[...family][0]!.toUpperCase()}`;
   if (given) return given;
   if (family) return family;
@@ -340,10 +344,22 @@ function fallbackMemberLabel(principalId: string): string {
   return defaultDisplayName(null, null, principalId);
 }
 
+// Resolve the visible label and where it came from in one place, so provenance
+// is never guessed by comparing label text. A label from a saved display name
+// or saved given/family name is "profile"; a generated stand-in for a member
+// with no usable saved name, or an id with no membership, is "fallback".
+function resolvedProfileLabel(principalId: string, row: ProfileRow | undefined): ResolvedMemberLabel {
+  if (!row) return { label: fallbackMemberLabel(principalId), source: 'fallback' };
+  if (row.display_name) return { label: row.display_name, source: 'profile' };
+  const hasSavedName = Boolean(cleanProfileNamePart(row.given_name) || cleanProfileNamePart(row.family_name));
+  return {
+    label: defaultDisplayName(row.given_name, row.family_name, principalId),
+    source: hasSavedName ? 'profile' : 'fallback',
+  };
+}
+
 function profileLabel(principalId: string, row: ProfileRow | undefined): string {
-  if (!row) return fallbackMemberLabel(principalId);
-  if (row.display_name) return row.display_name;
-  return defaultDisplayName(row.given_name, row.family_name, principalId);
+  return resolvedProfileLabel(principalId, row).label;
 }
 
 function namesFromUser(user: VerifiedZoltraUser): { given: string | null; family: string | null } {
@@ -1390,17 +1406,24 @@ export async function createHostedApp(options: HostedAppOptions) {
     return row;
   }
 
-  async function labelsFor(lab: string, principalIds: string[]): Promise<Record<string, string>> {
+  async function resolvedLabelsFor(lab: string, principalIds: string[]): Promise<Record<string, ResolvedMemberLabel>> {
     const unique = [...new Set(principalIds.filter((id) => typeof id === 'string' && id))];
-    const labels: Record<string, string> = {};
-    if (!unique.length) return labels;
+    const resolved: Record<string, ResolvedMemberLabel> = {};
+    if (!unique.length) return resolved;
     const { rows } = await options.pool.query<ProfileRow>(`
       SELECT m.principal_id, p.given_name, p.family_name, p.display_name
       FROM memberships m
       LEFT JOIN hosted_profiles p ON p.lab_id=m.lab_id AND p.principal_id=m.principal_id
       WHERE m.lab_id=$1 AND m.principal_id = ANY($2::text[])`, [lab, unique]);
     const byId = new Map(rows.map((row) => [row.principal_id, row]));
-    for (const id of unique) labels[id] = profileLabel(id, byId.get(id));
+    for (const id of unique) resolved[id] = resolvedProfileLabel(id, byId.get(id));
+    return resolved;
+  }
+
+  async function labelsFor(lab: string, principalIds: string[]): Promise<Record<string, string>> {
+    const resolved = await resolvedLabelsFor(lab, principalIds);
+    const labels: Record<string, string> = {};
+    for (const [id, entry] of Object.entries(resolved)) labels[id] = entry.label;
     return labels;
   }
 
@@ -2543,10 +2566,13 @@ export async function createHostedApp(options: HostedAppOptions) {
   });
 
   // Hosted inquiry reads keep the complete manual InquiriesRead contract fields
-  // and add server-resolved labels for the exact recorded inquiry and synthesis
-  // authors, matching the hosted finding label convention. Labels use the
-  // existing membership/profile lookup for this lab; unknown ids fall back to
-  // the same generic member label and no email or identity subject is returned.
+  // and add server-resolved labels plus label provenance for the exact recorded
+  // inquiry and synthesis authors, matching the hosted finding label convention.
+  // Labels use the existing membership/profile lookup for this lab; unknown ids
+  // fall back to the same generic member label and no email or identity subject
+  // is returned. recorded_by_label_source is "profile" when the label came from
+  // saved profile data and "fallback" when it is the generic stand-in, derived
+  // from that same lookup rather than by comparing label text.
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/inquiries', async (req, reply) => {
     const actor = await requireActor(req, reply);
     if (!actor) return;
@@ -2569,22 +2595,34 @@ export async function createHostedApp(options: HostedAppOptions) {
       inquiry.recorded_by,
       ...(inquiry.synthesis ? [inquiry.synthesis.recorded_by] : []),
     ]);
-    const labels = await labelsFor(actor.labId, labelIds);
+    const resolved = await resolvedLabelsFor(actor.labId, labelIds);
+    const labels: Record<string, string> = {};
+    for (const [id, entry] of Object.entries(resolved)) labels[id] = entry.label;
+    const authorLabel = (principalId: string): ResolvedMemberLabel =>
+      resolved[principalId] ?? { label: fallbackMemberLabel(principalId), source: 'fallback' };
     return reply.send({
       ...body,
       labels,
-      inquiries: body.inquiries.map((inquiry) => ({
-        ...inquiry,
-        recorded_by_label: labels[inquiry.recorded_by]
-          ?? fallbackMemberLabel(inquiry.recorded_by),
-        ...(inquiry.synthesis ? {
-          synthesis: {
-            ...inquiry.synthesis,
-            recorded_by_label: labels[inquiry.synthesis.recorded_by]
-              ?? fallbackMemberLabel(inquiry.synthesis.recorded_by),
-          },
-        } : {}),
-      })),
+      inquiries: body.inquiries.map((inquiry) => {
+        const recordedBy = authorLabel(inquiry.recorded_by);
+        const synthesisRow = inquiry.synthesis;
+        const synthesis = synthesisRow
+          ? (() => {
+              const synthesisRecordedBy = authorLabel(synthesisRow.recorded_by);
+              return {
+                ...synthesisRow,
+                recorded_by_label: synthesisRecordedBy.label,
+                recorded_by_label_source: synthesisRecordedBy.source,
+              };
+            })()
+          : null;
+        return {
+          ...inquiry,
+          recorded_by_label: recordedBy.label,
+          recorded_by_label_source: recordedBy.source,
+          ...(synthesis ? { synthesis } : {}),
+        };
+      }),
     });
   });
 

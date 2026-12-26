@@ -370,6 +370,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .conv-full { max-width: 760px; }
 .lapse-box { border-left: 3px solid var(--danger); padding: 10px 12px; margin: 10px 16px; background: var(--recess); border-radius: 0 8px 8px 0; }
 .lapse-box p { color: var(--second); }
+.lapse-box.expected { border-left-color: var(--edge); }
 .coverage-tactic { border-bottom: 1px solid var(--rule); }
 .coverage-tactic:last-of-type { border-bottom: 0; }
 .coverage-tactic-button {

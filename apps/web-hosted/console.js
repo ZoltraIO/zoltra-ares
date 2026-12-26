@@ -630,6 +630,69 @@ const CONFLICT_TEXT = {
   edited: 'The invoice was edited after the hold. The hold is no longer confirmed.',
 };
 
+// ERP revision times can differ by less than a millisecond.
+function laterChange(a, b) {
+  const [x, y] = [Date.parse(a), Date.parse(b)];
+  return x > y || (x === y && String(a).length === String(b).length && a > b);
+}
+
+// Every change a check recorded, with the hold whose check found it.
+function foundChanges(obligation) {
+  const found = (obligation.owner_notifications || []).filter((note) => note.kind === 'protection_lapsed' && note.payload && note.payload.conflict)
+    .map((note) => ({ actionId: note.action_id, noticeId: note.notification_id, conflict: note.payload.conflict }));
+  for (const action of (obligation.actions || []).filter((entry) => entry.request)) {
+    const { conflict } = action.recheck || {};
+    if (conflict && !found.some((entry) => entry.actionId === action.action_id && entry.conflict.appeared_at === conflict.appeared_at)) {
+      found.push({ actionId: action.action_id, conflict });
+    }
+  }
+  return found;
+}
+
+function targetOf(action, invoice) {
+  return ((action && action.targets) || []).find((entry) => entry.invoice_name === invoice) || null;
+}
+
+function releaseOf(obligation, holdId) {
+  return (obligation.actions || []).find((other) => wasReleased(other, obligation.native_invoice_id) && other.request.hold_action_id === holdId) || null;
+}
+
+// Why a recorded change is not a loss: 'release' when the check found only what
+// an ARES release had done, even a later release of a newer hold, 'newer' when a released hold's check found the exact
+// ERP change that placed a newer ARES hold. Anything else stays a loss.
+function explainedBy(obligation, conflict, holdId) {
+  const invoice = obligation.native_invoice_id;
+  const release = releaseOf(obligation, holdId);
+  if (!conflict || !release) return null;
+  if (followsRelease(conflict, release, invoice)) return 'release';
+  // The same exact match, for a newer ARES hold that was released as well.
+  if ((obligation.actions || []).some((other) => wasReleased(other, invoice) && (obligation.actions || []).some((hold) => tookEffect(hold, invoice)
+    && hold.action_id === other.request.hold_action_id) && followsRelease(conflict, other, invoice))) return 'release';
+  const freed = targetOf(release, invoice).after;
+  const read = conflict.current_readback;
+  if (!freed || freed.name !== invoice || freed.on_hold !== false || !read || read.name !== invoice || read.on_hold !== true) return null;
+  return (obligation.actions || []).some((other) => {
+    const after = tookEffect(other, invoice) && other.action_id !== holdId ? targetOf(other, invoice).after : null;
+    return after && after.name === invoice && after.on_hold === true && after.modified_at === conflict.appeared_at
+      && laterChange(after.modified_at, freed.modified_at);
+  }) ? 'newer' : null;
+}
+
+// A change to this invoice that another hold's check found after this hold was
+// placed. The older hold may have been released long ago, but its check still
+// read the invoice, so what it found is a loss of the hold in place by then.
+function lossFoundElsewhere(obligation, action) {
+  const invoice = obligation.native_invoice_id;
+  const target = targetOf(action, invoice);
+  const placed = target && ((target.after && target.after.modified_at) || target.completed_at);
+  if (!placed) return null;
+  return foundChanges(obligation).filter(({ actionId, conflict }) => actionId !== action.action_id
+    && (conflict.current_readback || {}).name === invoice && laterChange(conflict.appeared_at, placed)
+    // Not a loss if it is exactly what a release of either hold had done.
+    && !explainedBy(obligation, conflict, action.action_id) && !explainedBy(obligation, conflict, actionId))
+    .reduce((last, entry) => (!last || laterChange(entry.conflict.appeared_at, last.conflict.appeared_at) ? entry : last), null);
+}
+
 function protectionOf(obligation, all) {
   if (!obligation) return { kind: 'unknown', label: 'Unknown', tone: 'warn', action: null, others: [], text: "Protection couldn't be loaded." };
   const invoice = obligation.native_invoice_id;
@@ -637,7 +700,11 @@ function protectionOf(obligation, all) {
     .sort((a, b) => requestedAt(a) - requestedAt(b));
   const action = actions.filter((entry) => tookEffect(entry, invoice)).at(-1) || null;
   const later = actions.filter((entry) => entry !== action && (!action || requestedAt(entry) > requestedAt(action)));
-  const last = later.filter((entry) => resultUnknown(entry, invoice) || wasReleased(entry, invoice)).at(-1) || null;
+  // A release of an older hold says nothing about a hold placed after it.
+  const endsHold = (entry) => wasReleased(entry, invoice) && (!action || entry.request.hold_action_id === action.action_id
+    || Date.parse(targetOf(entry, invoice).completed_at) >= Date.parse(targetOf(action, invoice).completed_at));
+  const last = later.filter((entry) => resultUnknown(entry, invoice) || endsHold(entry)).at(-1) || null;
+  const elsewhere = action ? lossFoundElsewhere(obligation, action) : null;
   const released = last && wasReleased(last, invoice) ? last : null;
   const base = { action, others: later };
   if (last && !released) {
@@ -645,15 +712,22 @@ function protectionOf(obligation, all) {
       // A person is needed once it is not simply in progress, or if the hold
       // before it had already lapsed.
       stuck: !['requested', 'dispatching'].includes(last.status) || !(serverNow() - Date.parse(last.updated_at) < IN_PROGRESS_MS)
-        || Boolean(action && action.recheck && action.recheck.conflict),
+        || Boolean(elsewhere || (action && action.recheck && action.recheck.conflict)),
       text: `A ${isRelease(last) ? 'release' : action ? 'newer hold' : 'hold'} was requested and its result isn't known.` };
   }
   if (!action) return { ...base, kind: 'none', label: 'No hold', tone: '', text: 'No hold has taken effect on this case.' };
   if (released) {
-    return { ...base, kind: 'released', label: 'Released', tone: '', at: released.updated_at, text: 'The hold was released through ARES.' };
+    const freed = targetOf(released, invoice).after;
+    const since = freed ? foundChanges(obligation).filter(({ conflict }) => (conflict.current_readback || {}).name === invoice
+      && laterChange(conflict.appeared_at, freed.modified_at)).at(-1) : null;
+    return { ...base, kind: 'released', label: 'Released', tone: '', at: released.updated_at,
+      text: `The hold was released through ARES.${since ? ` The invoice changed again after that. A check found the change ${formatTime(since.conflict.observed_at)}.` : ''}` };
   }
   const recheck = action.recheck || {};
-  const conflict = recheck.conflict || null;
+  const own = recheck.conflict || null;
+  const ownIsMine = own && ((own.current_readback || {}).name || invoice) === invoice;
+  const moved = elsewhere && (!ownIsMine || laterChange(elsewhere.conflict.appeared_at, own.appeared_at)) ? elsewhere : null;
+  const conflict = moved ? moved.conflict : own;
   const newer = (all || []).flatMap((entry) => (entry.case_id !== obligation.case_id && entry.org_id === obligation.org_id
     ? (entry.actions || []).filter((other) => tookEffect(other, invoice) && requestedAt(other) > requestedAt(action))
       .map((other) => ({ other, caseId: entry.case_id })) : []))
@@ -668,14 +742,14 @@ function protectionOf(obligation, all) {
     }
   } else if (conflict) {
     if (changed !== invoice) {
-      return { ...base, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
+      return { ...base, conflict, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
         text: `The batch hold no longer covers ${changed} (${plainText(conflict.kind)}).` };
     }
     if (newer) {
       return { ...base, newer, kind: 'superseded', label: 'Newer hold', tone: 'warn', at: conflict.observed_at,
         text: 'A check found this hold gone. Another case has held the invoice since, so use that case for its current state.' };
     }
-    return { ...base, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
+    return { ...base, conflict, foundBy: moved ? moved.actionId : action.action_id, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
       text: CONFLICT_TEXT[conflict.kind] || `The hold no longer matches the invoice (${plainText(conflict.kind) || 'reason not recorded'}).` };
   }
   if (newer) {
@@ -960,7 +1034,12 @@ function joinedFacts(item, obligation, all, labels = {}) {
         : recheck.last_result === 'held' ? `Hold in place, ${formatTime(recheck.last_checked_at)}`
           : conflict ? `${aboutPeer ? 'Hold in place, but the peer invoice changed' : gone ? 'Hold not in place' : 'The invoice changed, so the hold is no longer confirmed'}, ${formatTime(conflict.observed_at)}`
             : `${recheck.last_result === 'not_held' ? 'Hold not found' : "Couldn't tell"}, ${formatTime(recheck.last_checked_at) || 'time not recorded'}`,
-      quiet(conflict && !aboutPeer ? `${capitalize(plainText(conflict.kind))}${conflict.appeared_at ? `, ${formatTime(conflict.appeared_at)}` : ''}.` : null)));
+      quiet(explainedBy(obligation, conflict, action.action_id) === 'release' ? 'The release through ARES had already taken it off hold.' : conflict && !aboutPeer ? `${capitalize(plainText(conflict.kind))}${conflict.appeared_at ? `, ${formatTime(conflict.appeared_at)}` : ''}.` : null)));
+    }
+    if (took && protection.kind === 'lapsed' && protection.foundBy && protection.foundBy !== action.action_id) {
+      const { conflict } = protection;
+      facts.push(...line("Earlier hold's check", `${holdGone(conflict, invoice) ? 'Hold not in place' : 'The invoice changed, so the hold is no longer confirmed'}, ${formatTime(conflict.observed_at)}`,
+        quiet(`It read this same invoice after the newer hold was placed. ${capitalize(plainText(conflict.kind))}, ${formatTime(conflict.appeared_at)}.`)));
     }
     const peer = afterRef(request.peer_ref);
     const impact = action.impact || {};
@@ -981,7 +1060,7 @@ function joinedFacts(item, obligation, all, labels = {}) {
 function businessEffect(item, obligation, protection) {
   if (!obligation) return "Unknown. Don't assume payment is stopped.";
   const { kind, action } = protection;
-  const conflict = action && action.recheck ? action.recheck.conflict : null;
+  const conflict = protection.conflict || (action && action.recheck ? action.recheck.conflict : null);
   const read = conflict && conflict.current_readback;
   if (kind === 'none') return 'No hold from this case is stopping payment.';
   if (kind === 'released') return 'The hold no longer stops payment.';
@@ -1227,9 +1306,51 @@ async function claimObservation(ref, page) {
   window.location.hash = `#/cases/${encodeURIComponent(result.data.case_id)}`;
 }
 
-function latestLapse(obligation) {
-  const list = Array.isArray(obligation.owner_notifications) ? obligation.owner_notifications : [];
-  return list.slice().reverse().find((item) => item.kind === 'protection_lapsed') || null;
+// The notice behind the current lapse, or the latest one if nothing is lapsed.
+function latestLapse(obligation, protection) {
+  const list = (Array.isArray(obligation.owner_notifications) ? obligation.owner_notifications : [])
+    .filter((item) => item.kind === 'protection_lapsed').reverse();
+  const now = protection.kind === 'lapsed' ? list.find((item) => item.payload && item.payload.conflict
+    && item.payload.conflict.appeared_at === protection.conflict.appeared_at
+    && (item.payload.conflict.current_readback || {}).name === (protection.conflict.current_readback || {}).name) : null;
+  return now || list[0] || null;
+}
+
+const EXPLAINED = {
+  release: ['Check found no hold after the release', 'found what the release through ARES had already done: this invoice was off hold.'],
+  newer: ['Check found a newer hold on the invoice', 'was for an earlier hold that had already been released. It found the newer hold on this invoice.'],
+};
+
+function lapseNotice(obligation, all) {
+  const protection = protectionOf(obligation, all);
+  const lapse = latestLapse(obligation, protection);
+  if (!lapse) return null;
+  const payload = lapse.payload || {};
+  const peer = noticeIsAboutPeer(obligation, lapse);
+  const explained = EXPLAINED[explainedBy(obligation, payload.conflict, lapse.action_id)];
+  if (explained) {
+    return el('div', { class: 'lapse-box expected' }, el('strong', { text: explained[0] }),
+      el('p', { text: `A check at ${formatTime(payload.observed_at || lapse.recorded_at)} ${explained[1]}` }));
+  }
+  return el('div', { class: 'lapse-box', role: 'alert' },
+    el('strong', { text: peer ? 'Peer invoice changed' : protection.kind === 'lapsed' ? 'Protection lapsed' : 'Protection lapsed earlier' }),
+    el('p', {
+      text: `A recheck (${plainText(payload.trigger || 'due')}) found ${plainText(payload.reason) || 'a change'} at ${formatTime(payload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(payload.previous_status) || 'unknown'} to ${plainText(payload.status || (obligation.effect || {}).status)}. ${peer ? 'The hold was still in place at that check.' : payload.conflict && payload.conflict.detail ? payload.conflict.detail : ''}`,
+    }));
+}
+
+// The first hold's check, in words that don't call a finished release a conflict.
+function explainedRecheck(obligation, recheck) {
+  return { release: 'no hold, as expected after the release through ARES', newer: 'found a newer hold after this one was released' }[
+    explainedBy(obligation, recheck.conflict, obligation.primary_action_id)] || '';
+}
+
+// The server copies the check's finding into the action's reason. Leave it out
+// when that finding was only the finished release.
+function effectReason(obligation) {
+  const { reason } = obligation.effect || {};
+  const recheck = (obligation.recheck && obligation.recheck.recorded) || {};
+  return reason && !(explainedRecheck(obligation, recheck) && reason === recheck.conflict.kind) ? plainText(reason) : '';
 }
 
 function nextDecisionText(obligation, all) {
@@ -1275,8 +1396,8 @@ function obligationLine(obligation, all) {
   const { kind, label } = protectionOf(obligation, all);
   return [
     `Decision: ${plainText(decision.state) || 'not requested'}`,
-    `Action: ${plainText(effect.status) || 'none'}${effect.reason ? ` (${plainText(effect.reason)})` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}`,
-    `Recheck: ${plainText(recheck.last_result) || 'not run'}${recheck.conflict && recheck.conflict.kind ? ` (${plainText(recheck.conflict.kind)})` : ''}`,
+    `Action: ${plainText(effect.status) || 'none'}${effectReason(obligation) ? ` (${effectReason(obligation)})` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}`,
+    `Recheck: ${explainedRecheck(obligation, recheck) || `${plainText(recheck.last_result) || 'not run'}${recheck.conflict && recheck.conflict.kind ? ` (${plainText(recheck.conflict.kind)})` : ''}`}`,
     kind === 'lapsed' ? 'Protection lapsed' : ['peer', 'superseded'].includes(kind) ? label : null,
     `Customer replies: ${replySummary(obligation)}`,
   ].filter(Boolean).join(' · ');
@@ -1319,40 +1440,33 @@ function obligationDetail(obligation, all) {
   const finding = Array.isArray(obligation.defender_findings) && obligation.defender_findings[0]
     && Array.isArray(obligation.defender_findings[0].outputs) ? (obligation.defender_findings[0].outputs[0] || {}) : {};
   const after = effect.invoice_after || null;
-  const lapse = latestLapse(obligation);
-  const lapsePayload = lapse ? lapse.payload || {} : {};
   const conflict = recorded.conflict || null;
   const reader = independent
     ? `independent check ${independent.confirmed ? 'confirmed' : plainText(independent.outcome)}${independent.reader_user_id ? ` by ${independent.reader_user_id}` : ' (checker not recorded)'}`
     : 'no independent check recorded';
   const latestRun = runs.length ? runs[runs.length - 1] : null;
   const latestFound = latestRun && runFound(latestRun, isBatch((obligation.actions || []).find((action) => action.action_id === latestRun.action_id)));
-  const currentInvoice = (independent && independent.invoice)
+  const { kind: protectionKind, conflict: loss } = protectionOf(obligation, all);
+  const lostRead = protectionKind === 'lapsed' && (loss.current_readback || {}).name === obligation.native_invoice_id
+    && !(independent && Date.parse(independent.finished_at) >= Date.parse(loss.observed_at)) ? loss.current_readback : null;
+  const currentInvoice = lostRead || (independent && independent.invoice)
     || (conflict && conflict.current_readback) || null;
   const detail = el('dl', { class: 'kv' },
     el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
     el('dt', { text: 'Defender finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
       amountNote(`${finding.observed_behavior || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record)),
     el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
-    el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effect.reason ? `, ${plainText(effect.reason)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
+    el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effectReason(obligation) ? `, ${effectReason(obligation)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
     el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
     el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}` : 'Not confirmed yet' }),
     currentInvoice ? el('dt', { text: 'Invoice now' }) : null,
     currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(currentInvoice, 'outstanding_amount')}` }) : null,
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
-    el('dt', { text: 'Recheck' }), el('dd', { text: `${plainText(recorded.last_result) || 'not run'}${conflict ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
+    el('dt', { text: 'Recheck' }), el('dd', { text: `${explainedRecheck(obligation, recorded) || plainText(recorded.last_result) || 'not run'}${conflict && !explainedRecheck(obligation, recorded) ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
     el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}.` : 'None recorded yet' }),
     el('dt', { text: 'Customer replies' }), el('dd', { text: `${capitalize(replySummary(obligation))}. What the records show, above, lists each one.` }),
   );
-  const lapseBox = lapse
-    ? el('div', { class: 'lapse-box', role: 'alert' },
-      el('strong', { text: noticeIsAboutPeer(obligation, lapse) ? 'Peer invoice changed' : protectionOf(obligation, all).kind === 'lapsed' ? 'Protection lapsed' : 'Protection lapsed earlier' }),
-      el('p', {
-        text: `A recheck (${plainText(lapsePayload.trigger || 'due')}) found ${plainText(lapsePayload.reason) || 'a change'} at ${formatTime(lapsePayload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(lapsePayload.previous_status) || 'unknown'} to ${plainText(lapsePayload.status || effect.status)}. ${noticeIsAboutPeer(obligation, lapse) ? 'The hold was still in place at that check.' : lapsePayload.conflict && lapsePayload.conflict.detail ? lapsePayload.conflict.detail : ''}`,
-      }),
-    )
-    : null;
-  return el('div', { class: 'obligation-detail' }, lapseBox, detail);
+  return el('div', { class: 'obligation-detail' }, lapseNotice(obligation, all), detail);
 }
 
 function pauseForm(kind, scope, caseId, label, enabled) {
@@ -2240,7 +2354,7 @@ function newsOf(obligations, unclaimed) {
     const protection = protectionOf(obligation, obligations);
     const need = needOf(obligation, protection);
     const { action } = protection;
-    const conflict = (action && action.recheck && action.recheck.conflict) || {};
+    const conflict = protection.conflict || (action && action.recheck && action.recheck.conflict) || {};
     const at = {};
     if (protection.kind === 'lapsed' || protection.kind === 'peer') {
       at[`${protection.kind}|${item.case_id}|${action.action_id}|${conflict.kind}|${conflict.appeared_at}`] = conflict.observed_at;
@@ -3796,14 +3910,13 @@ function actionEvents({ obligation }, person) {
   const events = [];
   const quiet = (text) => el('p', { class: 'row-sub', text });
   const actions = (obligation.actions || []).filter((action) => action.request);
-  const conflicts = (obligation.owner_notifications || []).filter((note) => note.kind === 'protection_lapsed' && note.payload && note.payload.conflict)
-    .map((note) => ({ actionId: note.action_id, noticeId: note.notification_id, conflict: note.payload.conflict }));
-  for (const action of actions) {
-    const { conflict } = action.recheck || {};
-    if (conflict && !conflicts.some((entry) => entry.actionId === action.action_id && entry.conflict.appeared_at === conflict.appeared_at)) {
-      conflicts.push({ actionId: action.action_id, conflict });
-    }
-  }
+  const conflicts = foundChanges(obligation);
+  const { action: newest } = protectionOf(obligation);
+  const elsewhere = newest ? lossFoundElsewhere(obligation, newest) : null;
+  // What ended a hold: a loss its own check found or, for the newest hold, one
+  // that an earlier hold's check found.
+  const lossesOf = (id) => [...conflicts.filter((entry) => entry.actionId === id && !conflictIsAboutPeer(obligation, entry.conflict, id)
+    && !explainedBy(obligation, entry.conflict, id)), ...(elsewhere && newest.action_id === id ? [elsewhere] : [])];
   for (const action of actions) {
     const id = action.action_id;
     const name = actionLabel(action);
@@ -3813,7 +3926,7 @@ function actionEvents({ obligation }, person) {
     const target = (action.targets || []).find((entry) => entry.invoice_name === invoice) || null;
     const held = tookEffect(action, invoice);
     const released = wasReleased(action, invoice);
-    const release = held ? actions.find((other) => wasReleased(other, invoice) && other.request.hold_action_id === id) : null;
+    const release = held ? releaseOf(obligation, id) : null;
     events.push({ id: `event-asked-${id}`, at: asked.at || action.created_at, voice: agent ? 'zoltra' : 'person', title: `${name} requested`, body: [
       el('p', { text: `${asked.by ? (agent ? `Agent ${asked.by}` : person(asked.by)) : 'Name not recorded'}. ${action.status === 'awaiting_decision' ? 'It is waiting for a decision.' : 'A request alone changes nothing on the invoice.'}` }),
       action.request.purpose ? el('blockquote', { class: 'note-text', text: action.request.purpose }) : null] });
@@ -3826,12 +3939,11 @@ function actionEvents({ obligation }, person) {
         decided.reason ? el('blockquote', { class: 'note-text', text: decided.reason }) : null] });
     }
     if (held || released) {
-      const lost = held ? conflicts.find((entry) => entry.actionId === id && !conflictIsAboutPeer(obligation, entry.conflict, id)
-        && (entry.conflict.current_readback || {}).name === invoice && !followsRelease(entry.conflict, release, invoice)) : null;
+      const lost = held ? lossesOf(id).find((entry) => (entry.conflict.current_readback || {}).name === invoice) : null;
       const after = target.after || {};
       events.push({ id: `event-done-${id}`, at: target.completed_at, voice: 'erp', title: held ? 'Hold carried out' : 'Hold released through ARES', body: [
         el('p', { text: `The ERP showed the invoice ${held ? 'on hold' : 'off hold'} right after${after.modified_by ? `, changed by ${after.modified_by}` : ''}.` }),
-        lost ? el('p', { class: 'fact-note' }, `This hold worked at the time. It ${holdGone(lost.conflict, invoice) ? 'was gone' : 'could no longer be confirmed'} by ${formatTime(lost.conflict.observed_at)}. `, jumpTo(`event-found-${id}-${lost.conflict.appeared_at}`, 'Go to the lapse'))
+        lost ? el('p', { class: 'fact-note' }, `This hold worked at the time. It ${holdGone(lost.conflict, invoice) ? 'was gone' : 'could no longer be confirmed'} by ${formatTime(lost.conflict.observed_at)}. `, jumpTo(`event-found-${lost.actionId}-${lost.conflict.appeared_at}`, 'Go to the lapse', lost.actionId === id ? 'to' : id))
           : release ? el('p', { class: 'fact-note', text: 'This hold was released later.' }) : null] });
     } else if (resultUnknown(action, invoice)) {
       events.push({ id: `event-done-${id}`, at: action.updated_at, voice: 'ares', tone: 'warn', title: `${name}: result not known`, body: [
@@ -3849,8 +3961,7 @@ function actionEvents({ obligation }, person) {
     // after it, the entry says so too. For a batch it names the invoice the saved
     // conflict names, which may not be this case's.
     const afterCheck = (at, many) => {
-      const lost = mineOnly.find((entry) => !conflictIsAboutPeer(obligation, entry.conflict, id)
-        && (batch || (entry.conflict.current_readback || {}).name === invoice) && !followsRelease(entry.conflict, release, invoice)
+      const lost = lossesOf(id).find((entry) => (batch || (entry.conflict.current_readback || {}).name === invoice)
         && Date.parse(entry.conflict.observed_at) > Date.parse(at));
       const freed = release && release.targets.find((entry) => entry.invoice_name === invoice);
       return el('p', { class: lost ? 'fact-note' : 'row-sub', text: lost
@@ -3892,7 +4003,7 @@ function actionEvents({ obligation }, person) {
       const peer = conflictIsAboutPeer(obligation, conflict, id);
       const mine = !read.name || read.name === invoice;
       const gone = holdGone(conflict, invoice);
-      const expected = followsRelease(conflict, release, invoice);
+      const expected = explainedBy(obligation, conflict, id);
       const about = mine ? 'The invoice' : `Invoice ${read.name}`;
       events.push({ id: `event-changed-${id}-${conflict.appeared_at}`, at: conflict.appeared_at, voice: 'erp', tone: expected ? '' : peer ? 'warn' : 'danger',
         title: conflict.kind === 'released_by_finance' && mine ? 'Hold released in the ERP' : `${peer ? `Peer invoice ${read.name}` : about} ${conflict.kind === 'paid' ? 'was paid' : 'changed'}`, body: [
@@ -3901,8 +4012,9 @@ function actionEvents({ obligation }, person) {
       const late = spanText(conflict.appeared_at, conflict.observed_at);
       const run = foundBy(conflict, noticeId);
       events.push({ id: `event-found-${id}-${conflict.appeared_at}`, at: conflict.observed_at, voice: 'check', tone: expected ? '' : peer ? 'warn' : 'danger',
-        title: expected ? 'Check found no hold after the release' : peer ? 'Check found the peer invoice had changed' : 'Protection lapsed', body: [
+        title: expected ? EXPLAINED[expected][0] : peer ? 'Check found the peer invoice had changed' : 'Protection lapsed', body: [
           el('p', { text: peer ? 'The hold on this invoice was still in place.'
+            : expected === 'newer' ? 'This check was for an earlier hold that had already been released.'
             : !mine ? `A check found the batch hold no longer covers ${read.name}.`
               : gone ? 'A check found the hold gone.' : "A check found the invoice no longer matches what was held, so the hold can't be relied on." }),
           late ? quiet(`Found ${late} after the change.`) : null,
@@ -3915,8 +4027,8 @@ function actionEvents({ obligation }, person) {
     const work = (obligation.work_items || []).find((entry) => entry.work_id === reply.work_id);
     const sent = reply.reply_article;
     const words = (sent && sent.body) || reply.body;
-    const over = conflicts.some((entry) => entry.actionId === reply.action_id && !conflictIsAboutPeer(obligation, entry.conflict, reply.action_id)
-      && sent && Date.parse(entry.conflict.observed_at) > Date.parse(sent.created_at));
+    const over = [...conflicts.filter((entry) => entry.actionId === reply.action_id && !conflictIsAboutPeer(obligation, entry.conflict, reply.action_id)),
+      ...lossesOf(reply.action_id)].some((entry) => sent && Date.parse(entry.conflict.observed_at) > Date.parse(sent.created_at));
     events.push({ id: `event-reply-${index}`, at: (sent && sent.created_at) || reply.finished_at || (work && work.created_at), voice: 'reply', tone: tone === 'ok' ? '' : tone,
       title: `Customer reply: ${label.toLowerCase()}`, body: [
         el('p', { text: `${reply.ticket_id ? `Ticket ${reply.ticket_id}. ` : ''}${text}` }),

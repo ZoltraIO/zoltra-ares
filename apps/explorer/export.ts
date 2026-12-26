@@ -114,8 +114,10 @@ function assertApprovedBundle(bundle: ExplorerBundle): void {
 }
 
 export async function exportExplorer(): Promise<{ bundle: ExplorerBundle; exportedAt: string }> {
-  const exportedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  let exportedAt = '';
   const bundle = await withP11Scenario((scenario) => {
+    // Stamped after the case has run, so the export never predates its own records.
+    exportedAt = new Date().toISOString();
     assertApprovedExplorerScenario(scenario);
     const built = buildExplorerBundle(scenario, exportedAt);
     assertApprovedBundle(built);

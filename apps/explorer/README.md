@@ -14,7 +14,7 @@ Only those paths exist. `GET /explore/` redirects to `/explore` with 308 and the
 
 `npm run explorer:export` runs one synthetic case through the real local API in manual mode, then writes `snapshot.json` and `snapshot.js` here. The exported bundle is built from an explicit allowlist of fields. Before writing, every live identifier (case, evidence, finding, action and handoff UUIDs, principals, lab, organization, source actor, approval record and billing references) is replaced with a stable explorer-only alias such as `operator-1`, `owner-1`, `ref-001` and `approval-record-1`. Free-text fields, including action request text, decision text, invoice names and bill numbers, supplier, and handoff notes, are passed through the same alias replacement. The exporter re-reads its own output and fails if a UUID, a live principal, a grant identifier, a `bpr-` reference, a `ticket-`/`approval-PI-` style live token, an email address, a URL or a hostname remains, using case-insensitive matching.
 
-The banner shows the export date in UTC. The bundle also carries the export timestamp and a `read_only` marker. Re-running the exporter updates the date, so commit the regenerated files when the case changes.
+The banner shows the export date in UTC, and the Overview shows the bundle's own limits, that Zoltra took no action, and that a script played the roles. The bundle also carries the export timestamp and a `read_only` marker. New exports take that time after the case has run; the committed file took it just before. Re-running the exporter updates the date, so commit the regenerated files when the case changes.
 
 ## Run
 

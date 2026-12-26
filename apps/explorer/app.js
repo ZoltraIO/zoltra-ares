@@ -81,10 +81,10 @@
 
   function pageHead(section, title, lead) {
     const head = el('header', { class: 'page-head' },
-      el('p', { class: 'crumbs' },
+      section === 'Overview' ? null : el('p', { class: 'crumbs' },
         el('a', { href: '#/explore' }, 'Overview'), ' / ', section),
       el('div', { class: 'title-line' },
-        el('h1', null, title),
+        el('h1', { tabindex: '-1' }, title),
         chip('Demo data', 'chip-frozen')));
     if (lead) head.append(el('p', { class: 'lead' }, lead));
     return head;
@@ -94,6 +94,13 @@
     const nav = el('nav', { class: 'next-links', 'aria-label': 'Next section' });
     for (const [href, text] of links) nav.append(el('a', { href }, text));
     return nav;
+  }
+
+  // The recorded times show a script, not how long a person takes to review.
+  function scriptedTime() {
+    const ms = Date.parse(bundle.handoff.acknowledged_at) - Date.parse(bundle.case.opened_at);
+    return ms >= 0 && ms < 60000
+      ? `A script played those roles: ${(ms / 1000).toFixed(1)} seconds from opening the case to the finished handoff. The times don't show how long a review takes.` : null;
   }
 
   function exploreSection() {
@@ -117,8 +124,13 @@
         el('dt', null, 'Standing grants used'),
         el('dd', null, mono(bundle.outcome.standing_grants))));
     return el('div', { class: 'page' },
-      pageHead('Overview', 'One invoice held, then released after review',
-        'A billing dispute flagged a supplier invoice with a changed payee. The lab owner approved a hold, then released it once Finance confirmed the payee.'),
+      pageHead('Overview', 'One invoice held, then released',
+        'A billing dispute flagged a supplier invoice with a changed payee. The lab owner approved the hold and then the release. The release reason says Finance confirmed the payee. This example includes no Finance record of that.'),
+      el('section', { class: 'block', id: 'about' },
+        el('h2', null, 'About this example'),
+        el('p', null, 'Every decision is recorded under a human role, the operator or the lab owner. Zoltra took no action in it.'),
+        scriptedTime() ? el('p', null, scriptedTime()) : null,
+        el('ul', { class: 'plain-list' }, (bundle.limits || []).map((item) => el('li', null, item)))),
       facts([
         ['Invoice', c.invoice, 'mono'],
         ['Organization', c.org, 'mono'],
@@ -300,7 +312,7 @@
   function actionsSection() {
     return el('div', { class: 'page' },
       pageHead('Actions', 'Hold and release',
-        'Both steps needed approval from the lab owner. Each invoice change was then confirmed in Finance.'),
+        'Both steps needed approval from the lab owner. After each change, the invoice was read again in the example\'s test finance system.'),
       ...bundle.actions.map(actionCard),
       nextLinks([
         ['#/handoff', 'Read the handoff'],
@@ -360,9 +372,13 @@
     handoff: handoffSection,
   };
 
+  let shown = 'explore';
+  let followed = false;
+
   function currentRoute() {
     const hash = window.location.hash || '';
-    if (!hash.startsWith('#/')) return 'explore';
+    // "Skip to content" is a place on this page, not another page.
+    if (!hash.startsWith('#/')) return hash ? shown : 'explore';
     return hash.slice(2).replace(/\/+$/, '') || 'explore';
   }
 
@@ -389,10 +405,11 @@
     if (!frozenBar.childElementCount) {
       frozenBar.append(
         el('strong', null, 'Demo case'),
-        el('span', null, 'Exported ', mono(bundle.frozen.exported_date), ' at ', mono(bundle.frozen.exported_at)),
+        el('span', null, 'Exported ', mono(bundle.frozen.exported_date)),
         el('span', null, 'Read only'));
     }
     const route = currentRoute();
+    shown = route;
     const known = Object.prototype.hasOwnProperty.call(RENDERERS, route);
     const active = known ? route : '';
     renderTabs(active);
@@ -405,7 +422,20 @@
       el('p', null, 'Demo data from a synthetic invoice case. Names and IDs are redacted.'));
   }
 
-  window.addEventListener('hashchange', render);
+  // A followed link starts at the top of its page. Back keeps the reader's place.
+  document.addEventListener('click', (event) => {
+    const link = event.target instanceof Element ? event.target.closest('a[href^="#/"]') : null;
+    followed = Boolean(link) && link.getAttribute('href') !== window.location.hash && !(event.metaKey || event.ctrlKey || event.shiftKey);
+  });
+  window.addEventListener('hashchange', () => {
+    if (!window.location.hash.startsWith('#/') && window.location.hash) return;
+    render();
+    if (!followed) return;
+    followed = false;
+    window.scrollTo(0, 0);
+    const title = main.querySelector('h1');
+    if (title) title.focus({ preventScroll: true });
+  });
   if (bundle) renderFooter();
   render();
 })();

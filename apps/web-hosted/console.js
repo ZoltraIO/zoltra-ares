@@ -687,7 +687,9 @@ function lossFoundElsewhere(obligation, action) {
   const placed = target && ((target.after && target.after.modified_at) || target.completed_at);
   if (!placed) return null;
   return foundChanges(obligation).filter(({ actionId, conflict }) => actionId !== action.action_id
-    && (conflict.current_readback || {}).name === invoice && laterChange(conflict.appeared_at, placed))
+    && (conflict.current_readback || {}).name === invoice && laterChange(conflict.appeared_at, placed)
+    // Not a loss if it is exactly what a release of either hold had done.
+    && !explainedBy(obligation, conflict, action.action_id) && !explainedBy(obligation, conflict, actionId))
     .reduce((last, entry) => (!last || laterChange(entry.conflict.appeared_at, last.conflict.appeared_at) ? entry : last), null);
 }
 

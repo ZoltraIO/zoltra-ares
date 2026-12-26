@@ -53,7 +53,7 @@ test('P06 local synthetic observation turn: persistence, retry, rejection, stale
     assert.deepEqual((await pool.query('SELECT version FROM schema_migrations ORDER BY version')).rows,
       [{ version: 1 }, { version: 2 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 },
         { version: 10 }, { version: 11 }, { version: 18 }, { version: 19 }, { version: 20 }, { version: 21 },
-        { version: 22 }, { version: 23 }]);
+        { version: 22 }, { version: 23 }, { version: 24 }]);
 
     const clients: Client[] = [];
     const open = (actor: Parameters<typeof manualApi>[1], turns?: DefenderTurns) => {

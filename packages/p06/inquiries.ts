@@ -55,12 +55,20 @@ type ChildOutcome =
   | { status: 'rejected'; reason: InquiryRejectionReason };
 
 export type InquiryChildContext = { analystId: string };
+// Stored provenance for an accepted answer. Only the trusted server
+// composition that produces the answer may declare it; it is never read from
+// an answer payload, a turn commander_id or lab configuration.
+export type InquiryAnswerSource = 'zoltra' | 'ares';
 export type InquiryChildAdapter = {
   run(task: InquiryTask, context?: InquiryChildContext): Promise<unknown>;
   // Optional deferred child seam: submit persists child work (for example a
   // durable defender message turn) without answering inside the operator
   // request. Questions stay pending until a worker records each result.
   submit?: (task: InquiryTask, context: InquiryChildContext) => Promise<void>;
+  // Optional producer declaration for answers returned by `run`. Accepted
+  // results store it with the result row; an undeclared child leaves the
+  // stored source null (unknown).
+  answerSource?: InquiryAnswerSource;
 };
 
 export type InquiriesOptions = {
@@ -98,7 +106,10 @@ export function classifyInquiryChildResult(task: InquiryTask, raw: unknown): Chi
 // Worker composition step for a deferred inquiry child: validate one child
 // answer against the immutable task packet and record it once without storing
 // any raw hostile payload. A caller-supplied `child_error` records a failed or
-// stale child attempt without an answer.
+// stale child attempt without an answer. Deferred defender turns carry no
+// proven producer for the exact answer (the turn contract records only the
+// configured commander_id), so accepted deferred results leave answer_source
+// null (unknown) with no inference.
 export async function recordInquiryChildResult(
   pool: Pool, labId: string, inquiryId: string, questionId: string, raw: unknown,
   forcedReason?: InquiryRejectionReason,
@@ -158,6 +169,10 @@ export class Inquiries {
     if (!options || typeof options !== 'object' ||
       typeof options.aresLabId !== 'string' || !ID_PATTERN.test(options.aresLabId) ||
       !options.child || typeof options.child.run !== 'function') {
+      throw new Error('invalid_inquiry_config');
+    }
+    const source: unknown = options.child.answerSource;
+    if (source !== undefined && source !== 'zoltra' && source !== 'ares') {
       throw new Error('invalid_inquiry_config');
     }
   }
@@ -351,6 +366,9 @@ export class Inquiries {
       return this.tx((db) => this.view(db, actor.labId, prepared.inquiryId));
     }
 
+    const answerSource: InquiryAnswerSource | null =
+      this.child.answerSource === 'zoltra' || this.child.answerSource === 'ares'
+        ? this.child.answerSource : null;
     const outcomes = await Promise.all(prepared.tasks.map(async (task) => {
       try {
         return { task, outcome: classifyInquiryChildResult(task, await this.child.run(task, context)) };
@@ -366,9 +384,10 @@ export class Inquiries {
         if (outcome.status === 'completed') {
           await db.query(`
             INSERT INTO p06_inquiry_question_results(
-              lab_id,inquiry_id,question_id,status,result,rejection_reason)
-            VALUES ($1,$2,$3,'completed',$4,NULL)`, [
-            actor.labId, prepared.inquiryId, task.question_id, JSON.stringify(outcome.result),
+              lab_id,inquiry_id,question_id,status,result,rejection_reason,answer_source)
+            VALUES ($1,$2,$3,'completed',$4,NULL,$5)`, [
+            actor.labId, prepared.inquiryId, task.question_id,
+            JSON.stringify(outcome.result), answerSource,
           ]);
         } else {
           await db.query(`

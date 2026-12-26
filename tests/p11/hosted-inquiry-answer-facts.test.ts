@@ -169,7 +169,7 @@ async function startFakeDefender(lab: string) {
   };
 }
 
-test('P16C hosted inquiry answer facts: a completed answer carries only its stored answer time; source stays unknown and manual v1 stays closed', async () => {
+test('P16C hosted inquiry answer facts: a built-in ARES answer stores and returns its exact answer time and source; replay and manual v1 stay closed', async () => {
   await disposableLab(async (store, pool: Pool) => {
     const provider = new FixtureAuthKitProvider();
     const hosted = await createHostedApp({
@@ -210,13 +210,14 @@ test('P16C hosted inquiry answer facts: a completed answer carries only its stor
       assert.equal(opened.statusCode, 201, opened.body);
       const caseId = opened.json<{ case_id: string }>().case_id;
 
-      const started = await post(`/api/v1/cases/${caseId}/inquiries`, owner, {
-        v: '1.0', request_id: 'answer-facts-sync-start', case_id: caseId,
+      const syncStart = {
+        v: '1.0' as const, request_id: 'answer-facts-sync-start', case_id: caseId,
         questions: [
           { question_id: 'q-sync-a', question: 'What does the stored record show first?' },
           { question_id: 'q-sync-b', question: 'What does the stored record leave open second?' },
         ],
-      });
+      };
+      const started = await post(`/api/v1/cases/${caseId}/inquiries`, owner, syncStart);
       assert.equal(started.statusCode, 200, started.body);
       const created = started.json<InquiryView>();
       assert.ok(Value.Check(InquiryView, created));
@@ -229,13 +230,14 @@ test('P16C hosted inquiry answer facts: a completed answer carries only its stor
         assert.equal(Object.hasOwn(question, 'answer_source'), false);
       }
 
-      const { rows: resultRows } = await pool.query<{
-        question_id: string; status: string; recorded_at: Date;
-      }>(`SELECT question_id, status, recorded_at
+      const resultRowsQuery = `SELECT question_id, status, recorded_at, answer_source
           FROM p06_inquiry_question_results
-          WHERE lab_id=$1 AND inquiry_id=$2 ORDER BY question_id`,
-      [HOSTED_LAB, created.inquiry_id]);
+          WHERE lab_id=$1 AND inquiry_id=$2 ORDER BY question_id`;
+      const { rows: resultRows } = await pool.query<{
+        question_id: string; status: string; recorded_at: Date; answer_source: string | null;
+      }>(resultRowsQuery, [HOSTED_LAB, created.inquiry_id]);
       assert.deepEqual(resultRows.map((row) => row.status), ['completed', 'completed']);
+      assert.deepEqual(resultRows.map((row) => row.answer_source), ['ares', 'ares']);
       const storedTimes = new Map(
         resultRows.map((row) => [row.question_id, row.recorded_at.toISOString()]));
       for (const question of created.questions) assert.ok(storedTimes.has(question.question_id));
@@ -260,9 +262,22 @@ test('P16C hosted inquiry answer facts: a completed answer carries only its stor
         assert.deepEqual(Object.keys(question).sort(),
           [...CLOSED_QUESTION_KEYS, ...HOSTED_ANSWER_KEYS].sort());
         assert.equal(question.answer_recorded_at, storedTimes.get(question.question_id));
-        assert.equal(question.answer_source, null);
+        assert.equal(question.answer_source, 'ares');
       }
       assert.deepEqual(listed.labels, { [ownerMe.principal_id]: 'Owen O' });
+
+      // Replaying the same inquiry request returns the stored closed view
+      // without writing another result row or changing stored answer facts.
+      const replayed = await post(`/api/v1/cases/${caseId}/inquiries`, owner, syncStart);
+      assert.equal(replayed.statusCode, 200, replayed.body);
+      assert.deepEqual(replayed.json(), created);
+      const { rows: replayedRows } = await pool.query<{
+        question_id: string; status: string; recorded_at: Date; answer_source: string | null;
+      }>(resultRowsQuery, [HOSTED_LAB, created.inquiry_id]);
+      assert.deepEqual(replayedRows, resultRows);
+      const listedAgain = await get(`/api/v1/cases/${caseId}/inquiries`, viewer);
+      assert.equal(listedAgain.statusCode, 200, listedAgain.body);
+      assert.deepEqual(listedAgain.json(), listed);
 
       const anonymous = await get(`/api/v1/cases/${caseId}/inquiries`);
       assert.equal(anonymous.statusCode, 401, anonymous.body);
@@ -316,7 +331,7 @@ test('P16C hosted inquiry answer facts: a completed answer carries only its stor
   });
 });
 
-test('P16C hosted inquiry answer facts: a deferred defender answer records only its stored answer time; matching turns and configured defender never prove source', async () => {
+test('P16C hosted inquiry answer facts: a deferred defender answer records only its stored answer time; matching turns and configured defender leave source unknown', async () => {
   await disposableLab(async (store, pool: Pool) => {
     const fake = await startFakeDefender(HOSTED_LAB);
     const provider = new FixtureAuthKitProvider();
@@ -407,13 +422,17 @@ test('P16C hosted inquiry answer facts: a deferred defender answer records only 
         JSON.stringify(applied));
       assert.equal(applied.inquiry_results, 2, JSON.stringify(applied));
 
-      const { rows: resultRows } = await pool.query<{
-        question_id: string; status: string; recorded_at: Date;
-      }>(`SELECT question_id, status, recorded_at
+      const deferredRowsQuery = `SELECT question_id, status, recorded_at, answer_source
           FROM p06_inquiry_question_results
-          WHERE lab_id=$1 AND inquiry_id=$2 ORDER BY question_id`,
-      [HOSTED_LAB, created.inquiry_id]);
+          WHERE lab_id=$1 AND inquiry_id=$2 ORDER BY question_id`;
+      const { rows: resultRows } = await pool.query<{
+        question_id: string; status: string; recorded_at: Date; answer_source: string | null;
+      }>(deferredRowsQuery, [HOSTED_LAB, created.inquiry_id]);
       assert.deepEqual(resultRows.map((row) => row.status), ['completed', 'completed']);
+      // The deferred defender turn contract records only the configured
+      // commander_id and no proven producer for the exact answer, so the
+      // stored writer leaves source unknown (null).
+      assert.deepEqual(resultRows.map((row) => row.answer_source), [null, null]);
       const storedTimes = new Map(
         resultRows.map((row) => [row.question_id, row.recorded_at.toISOString()]));
       const { rows: turnResultRows } = await pool.query<{
@@ -445,6 +464,18 @@ test('P16C hosted inquiry answer facts: a deferred defender answer records only 
         assert.equal(question.answer_recorded_at, storedTimes.get(question.question_id));
         assert.equal(question.answer_source, null);
       }
+
+      // Repeating the worker tick records no second result and changes no
+      // stored answer fact.
+      const replayTick = await runWorkerTick({ pool, labId: HOSTED_LAB, turns, batches });
+      assert.equal(replayTick.inquiry_results, 0, JSON.stringify(replayTick));
+      const { rows: replayedRows } = await pool.query<{
+        question_id: string; status: string; recorded_at: Date; answer_source: string | null;
+      }>(deferredRowsQuery, [HOSTED_LAB, created.inquiry_id]);
+      assert.deepEqual(replayedRows, resultRows);
+      const listedAgain = await get(`/api/v1/cases/${caseId}/inquiries`);
+      assert.equal(listedAgain.statusCode, 200, listedAgain.body);
+      assert.deepEqual(listedAgain.json(), listed);
     } finally {
       await hosted.close();
       await fake.close();
@@ -452,7 +483,7 @@ test('P16C hosted inquiry answer facts: a deferred defender answer records only 
   });
 });
 
-test('P16C hosted inquiry answer facts: pending and rejected answers stay independently unknown and answer time never borrows question, synthesis or another case or lab', async () => {
+test('P16C hosted inquiry answer facts: legacy, pending and rejected answers stay independently unknown and stored answer time or source never borrows another row, case or lab', async () => {
   await disposableLab(async (store, pool: Pool) => {
     const provider = new FixtureAuthKitProvider();
     const hosted = await createHostedApp({
@@ -484,7 +515,10 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
 
       type LegacyQuestion = {
         questionId: string; question: string;
-        result?: { finding: string; uncertainty: string; recordedAt: string };
+        result?: {
+          finding: string; uncertainty: string; recordedAt: string;
+          answerSource?: 'zoltra' | 'ares' | null;
+        };
         rejection?: { reason: string; recordedAt: string };
       };
       const insertLegacy = async (input: {
@@ -535,10 +569,11 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
             };
             await pool.query(`
               INSERT INTO p06_inquiry_question_results(
-                lab_id,inquiry_id,question_id,status,result,rejection_reason,recorded_at)
-              VALUES ($1,$2,$3,'completed',$4::jsonb,NULL,$5)`, [
+                lab_id,inquiry_id,question_id,status,result,rejection_reason,recorded_at,answer_source)
+              VALUES ($1,$2,$3,'completed',$4::jsonb,NULL,$5,$6)`, [
               input.labId, input.inquiryId, question.questionId,
               JSON.stringify(result), question.result.recordedAt,
+              question.result.answerSource ?? null,
             ]);
           } else if (question.rejection) {
             await pool.query(`
@@ -617,6 +652,9 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
           { questionId: 'q-pending-b', question: 'What does the pending question ask second?' },
         ],
       });
+      // Case B carries controlled stored provenance values to prove the hosted
+      // read maps only each row's own stored answer_source, never borrowing
+      // case A's unknown rows or another lab.
       await insertLegacy({
         labId: HOSTED_LAB, caseId: caseB, caseRef: obsB.ref,
         inquiryId: legacyCaseBInquiryId, requestId: 'answer-facts-case-b-req-1',
@@ -628,7 +666,7 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
             result: {
               finding: 'Other-case legacy answer for case B only.',
               uncertainty: 'Other-case legacy uncertainty.',
-              recordedAt: '2026-12-24T12:30:00.000Z',
+              recordedAt: '2026-12-24T12:30:00.000Z', answerSource: 'zoltra',
             },
           },
           {
@@ -636,7 +674,7 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
             result: {
               finding: 'Second other-case legacy answer for case B only.',
               uncertainty: 'Second other-case legacy uncertainty.',
-              recordedAt: '2026-12-24T12:31:00.000Z',
+              recordedAt: '2026-12-24T12:31:00.000Z', answerSource: 'ares',
             },
           },
         ],
@@ -662,7 +700,7 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
             result: {
               finding: 'Foreign lab completed answer that must not leak.',
               uncertainty: 'Foreign lab uncertainty.',
-              recordedAt: '2026-12-24T13:00:00.000Z',
+              recordedAt: '2026-12-24T13:00:00.000Z', answerSource: 'zoltra',
             },
           },
           {
@@ -670,16 +708,19 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
             result: {
               finding: 'Second foreign lab completed answer that must not leak.',
               uncertainty: 'Second foreign lab uncertainty.',
-              recordedAt: '2026-12-24T13:01:00.000Z',
+              recordedAt: '2026-12-24T13:01:00.000Z', answerSource: 'zoltra',
             },
           },
         ],
       });
-      const { rows: foreignRows } = await pool.query<{ question_id: string; recorded_at: Date }>(`
-        SELECT question_id, recorded_at FROM p06_inquiry_question_results
+      const { rows: foreignRows } = await pool.query<{
+        question_id: string; recorded_at: Date; answer_source: string | null;
+      }>(`
+        SELECT question_id, recorded_at, answer_source FROM p06_inquiry_question_results
         WHERE lab_id='other-lab' AND inquiry_id=$1 ORDER BY question_id`, [pendingInquiryId]);
       assert.deepEqual(foreignRows.map((row) => row.recorded_at.toISOString()),
         ['2026-12-24T13:00:00.000Z', '2026-12-24T13:01:00.000Z']);
+      assert.deepEqual(foreignRows.map((row) => row.answer_source), ['zoltra', 'zoltra']);
 
       const listedAResponse = await get(`/api/v1/cases/${caseA}/inquiries`);
       assert.equal(listedAResponse.statusCode, 200, listedAResponse.body);
@@ -751,8 +792,8 @@ test('P16C hosted inquiry answer facts: pending and rejected answers stay indepe
       const caseBAnswerB = caseBInquiry.questions.find((question) => question.question_id === 'q-answer-b')!;
       assert.equal(caseBAnswerA.answer_recorded_at, '2026-12-24T12:30:00.000Z');
       assert.equal(caseBAnswerB.answer_recorded_at, '2026-12-24T12:31:00.000Z');
-      assert.equal(caseBAnswerA.answer_source, null);
-      assert.equal(caseBAnswerB.answer_source, null);
+      assert.equal(caseBAnswerA.answer_source, 'zoltra');
+      assert.equal(caseBAnswerB.answer_source, 'ares');
 
       const isolated = await get(`/api/v1/cases/${otherLabCase.case_id}/inquiries`);
       assert.equal(isolated.statusCode, 404, isolated.body);

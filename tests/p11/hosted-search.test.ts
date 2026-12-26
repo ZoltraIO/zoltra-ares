@@ -73,9 +73,18 @@ type SourceFreshnessEntry = {
   source: string; collected: boolean;
   state: 'fresh' | 'stale' | 'unknown' | 'unavailable';
   source_read_at: string | null; stale: boolean;
+  last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
 };
+type WorkerFreshness = { last_run_at: string | null; last_result: 'ok' | 'error' | null };
 
 type SourceReadAck = { v: string; source: string; read_at: string; error?: string };
+
+function sourceEntry(
+  entry: Pick<SourceFreshnessEntry, 'source' | 'collected' | 'state' | 'source_read_at' | 'stale'>
+    & Partial<Pick<SourceFreshnessEntry, 'last_event_at' | 'last_attempt_at' | 'last_error'>>,
+): SourceFreshnessEntry {
+  return { last_event_at: null, last_attempt_at: null, last_error: null, ...entry };
+}
 
 type SearchBody = {
   v: string; lab_id: string;
@@ -88,7 +97,8 @@ type SearchBody = {
   pinned_at: string; window: { from: string | null; to: string | null };
   page_size: number; next_cursor: string | null;
   source_freshness: {
-    checked_at: string; stale_after_seconds: number; sources: SourceFreshnessEntry[];
+    checked_at: string; stale_after_seconds: number;
+    worker: WorkerFreshness; sources: SourceFreshnessEntry[];
   };
   totals: {
     observations: { count: number; exact: boolean };
@@ -687,18 +697,26 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
           VALUES ('other-lab','billing',$1::timestamptz)`, [otherAt]);
 
         // No connector read receipt yet: defender cursors and recent arrivals do not count.
+        const billingLastEvent = '2026-12-15T10:07:00.000Z';
+        const recentLastEvent = new Date(recentNow - 2 * 60_000).toISOString();
+        const pageLastEvent = '2026-12-10T00:00:01.000Z';
         const emptyAll = await expectSearch(hosted, cookie, { q: 'NO-SUCH-ALL-XYZ' });
         assert.deepEqual(emptyAll.observations, []);
         assert.equal(emptyAll.source_freshness.stale_after_seconds, 900);
         assert.match(emptyAll.source_freshness.checked_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        assert.deepEqual(emptyAll.source_freshness.worker, { last_run_at: null, last_result: null });
         assert.deepEqual(
           emptyAll.source_freshness.sources.map((entry) => entry.source),
           ['billing', 'erp', 'ledger', 'page', 'recent', 'ticketing'],
           'lab sources only, sorted, including configured and observed sources');
         for (const source of ['billing', 'erp', 'ledger', 'recent', 'ticketing']) {
-          assert.deepEqual(sourceStatus(emptyAll, source), {
+          const lastEventAt = source === 'billing' ? billingLastEvent
+            : source === 'erp' ? erpArrivalSpec.receivedAt
+              : source === 'recent' ? recentLastEvent : null;
+          assert.deepEqual(sourceStatus(emptyAll, source), sourceEntry({
             source, collected: true, state: 'unknown', source_read_at: null, stale: false,
-          }, `${source}: no confirmed read before the connector reports one`);
+            last_event_at: lastEventAt,
+          }), `${source}: no confirmed read before the connector reports one`);
         }
 
         // A failed report is rejected and never advances freshness.
@@ -728,10 +746,12 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         assert.deepEqual(ticketEmpty.totals.cases, { count: 0, exact: true });
         assert.equal(ticketEmpty.buckets, null);
         assert.equal(ticketEmpty.next_cursor, null);
-        assert.deepEqual(sourceStatus(ticketEmpty, 'ticketing'), {
+        // Quiet success: the source was read successfully but has produced no events.
+        assert.deepEqual(sourceStatus(ticketEmpty, 'ticketing'), sourceEntry({
           source: 'ticketing', collected: true, state: 'fresh',
           source_read_at: ticketRead.body.read_at, stale: false,
-        });
+          last_attempt_at: ticketRead.body.read_at,
+        }));
         const ticketRow = (await pool.query<{ read_at: Date }>(
           "SELECT read_at FROM hosted_source_reads WHERE lab_id=$1 AND source='ticketing'", [HOSTED_LAB])).rows[0];
         assert.equal(ticketRow?.read_at.toISOString(), ticketRead.body.read_at);
@@ -742,10 +762,11 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         const invalidLater = await reportSourceRead(hosted, NATIVE_TOKENS.ticketing, { v: '1.0', source: 'erp' });
         assert.equal(invalidLater.response.statusCode, 422, invalidLater.response.body);
         const ticketStill = await expectSearch(hosted, cookie, { source: 'ticketing' });
-        assert.deepEqual(sourceStatus(ticketStill, 'ticketing'), {
+        assert.deepEqual(sourceStatus(ticketStill, 'ticketing'), sourceEntry({
           source: 'ticketing', collected: true, state: 'fresh',
           source_read_at: ticketRead.body.read_at, stale: false,
-        });
+          last_attempt_at: ticketRead.body.read_at,
+        }));
 
         // A later defender completion must not replace the connector read timestamp.
         const defenderLater = new Date(Date.now() + 60_000).toISOString();
@@ -754,10 +775,11 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
           WHERE lab_id=$1 AND source='ticketing'`, [HOSTED_LAB, defenderLater]);
         const ticketAfterDefender = await expectSearch(hosted, cookie, { source: 'ticketing' });
         assert.deepEqual(ticketAfterDefender.observations, []);
-        assert.deepEqual(sourceStatus(ticketAfterDefender, 'ticketing'), {
+        assert.deepEqual(sourceStatus(ticketAfterDefender, 'ticketing'), sourceEntry({
           source: 'ticketing', collected: true, state: 'fresh',
           source_read_at: ticketRead.body.read_at, stale: false,
-        });
+          last_attempt_at: ticketRead.body.read_at,
+        }));
 
         // A source with stored records gets the same confirmed connector timestamp.
         const billingRead = await reportSourceRead(hosted, CONNECTOR_TOKEN);
@@ -765,10 +787,11 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         assert.equal(billingRead.body.source, 'billing');
         const billingFresh = await expectSearch(hosted, cookie, { source: 'billing', q: 'FINV-1' });
         assert.deepEqual(refs(billingFresh), filterRefs(1));
-        assert.deepEqual(sourceStatus(billingFresh, 'billing'), {
+        assert.deepEqual(sourceStatus(billingFresh, 'billing'), sourceEntry({
           source: 'billing', collected: true, state: 'fresh',
           source_read_at: billingRead.body.read_at, stale: false,
-        });
+          last_event_at: billingLastEvent, last_attempt_at: billingRead.body.read_at,
+        }));
         const emptyFresh = await expectSearch(hosted, cookie, { source: 'billing', q: 'NO-SUCH-BILLING-XYZ' });
         assert.deepEqual(emptyFresh.observations, []);
         assert.deepEqual(emptyFresh.cases, []);
@@ -781,19 +804,21 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         // A recent observation arrival and defender cursor do not confirm erp.
         const erpRecent = await expectSearch(hosted, cookie, { source: 'erp', q: 'FARR-1' });
         assert.deepEqual(refs(erpRecent), [refFor('90000000', 1)]);
-        assert.deepEqual(sourceStatus(erpRecent, 'erp'), {
+        assert.deepEqual(sourceStatus(erpRecent, 'erp'), sourceEntry({
           source: 'erp', collected: true, state: 'unknown', source_read_at: null, stale: false,
-        });
+          last_event_at: erpArrivalSpec.receivedAt,
+        }));
 
         // Now report erp through its bound native token and observe the projection.
         const erpRead = await reportSourceRead(hosted, NATIVE_TOKENS.erp);
         assert.equal(erpRead.response.statusCode, 200, erpRead.response.body);
         assert.equal(erpRead.body.source, 'erp');
         const erpFresh = await expectSearch(hosted, cookie, { source: 'erp', q: 'FARR-1' });
-        assert.deepEqual(sourceStatus(erpFresh, 'erp'), {
+        assert.deepEqual(sourceStatus(erpFresh, 'erp'), sourceEntry({
           source: 'erp', collected: true, state: 'fresh',
           source_read_at: erpRead.body.read_at, stale: false,
-        });
+          last_event_at: erpArrivalSpec.receivedAt, last_attempt_at: erpRead.body.read_at,
+        }));
 
         // Staleness is evaluated at request time from the confirmed read.
         const erpReadMs = Date.parse(erpRead.body.read_at);
@@ -802,10 +827,11 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         try {
           const erpStale = await expectSearch(hosted, cookie, { source: 'erp', q: 'FARR-1' });
           assert.equal(erpStale.source_freshness.checked_at, new Date(fixedNow).toISOString());
-          assert.deepEqual(sourceStatus(erpStale, 'erp'), {
+          assert.deepEqual(sourceStatus(erpStale, 'erp'), sourceEntry({
             source: 'erp', collected: true, state: 'stale',
             source_read_at: erpRead.body.read_at, stale: true,
-          });
+            last_event_at: erpArrivalSpec.receivedAt, last_attempt_at: erpRead.body.read_at,
+          }));
         } finally {
           fixedNow = null;
         }
@@ -813,25 +839,26 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         // Configured source with no confirmed read yet: unknown, not stale or fresh.
         const ledgerEmpty = await expectSearch(hosted, cookie, { source: 'ledger', q: 'NO-SUCH-LEDGER-XYZ' });
         assert.deepEqual(ledgerEmpty.observations, []);
-        assert.deepEqual(sourceStatus(ledgerEmpty, 'ledger'), {
+        assert.deepEqual(sourceStatus(ledgerEmpty, 'ledger'), sourceEntry({
           source: 'ledger', collected: true, state: 'unknown', source_read_at: null, stale: false,
-        });
+        }));
 
         // Recent observations alone are not proof of a successful read.
         const recentEmpty = await expectSearch(hosted, cookie, { source: 'recent', q: 'NO-SUCH-RECENT-XYZ' });
         assert.deepEqual(recentEmpty.observations, []);
-        assert.deepEqual(sourceStatus(recentEmpty, 'recent'), {
+        assert.deepEqual(sourceStatus(recentEmpty, 'recent'), sourceEntry({
           source: 'recent', collected: true, state: 'unknown', source_read_at: null, stale: false,
-        });
+          last_event_at: recentLastEvent,
+        }));
 
         // A source named by the request that the lab does not collect: unavailable.
         const ghost = await expectSearch(hosted, cookie, { source: 'ghost-source', q: 'anything' });
         assert.deepEqual(ghost.observations, []);
         assert.deepEqual(ghost.cases, []);
         assert.equal(ghost.buckets, null);
-        assert.deepEqual(sourceStatus(ghost, 'ghost-source'), {
+        assert.deepEqual(sourceStatus(ghost, 'ghost-source'), sourceEntry({
           source: 'ghost-source', collected: false, state: 'unavailable', source_read_at: null, stale: false,
-        });
+        }));
         const onlyGhost = await expectSearch(hosted, cookie, { only: ['source:ghost-only'] });
         assert.equal(sourceStatus(onlyGhost, 'ghost-only').state, 'unavailable');
         const notGhost = await expectSearch(hosted, cookie, { not: ['source:ghost-not'] });
@@ -840,9 +867,10 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
         // Cursor pages keep the additive projection; freshness is not part of the cursor scope.
         const page1 = await expectSearch(hosted, cookie, { source: 'page' });
         assert.ok(page1.next_cursor);
-        assert.deepEqual(sourceStatus(page1, 'page'), {
+        assert.deepEqual(sourceStatus(page1, 'page'), sourceEntry({
           source: 'page', collected: true, state: 'unknown', source_read_at: null, stale: false,
-        });
+          last_event_at: pageLastEvent,
+        }));
         const page2 = await expectSearch(hosted, cookie, { source: 'page', cursor: page1.next_cursor });
         assert.equal(page2.pinned_at, page1.pinned_at);
         assert.deepEqual(sourceStatus(page2, 'page'), sourceStatus(page1, 'page'));
@@ -866,27 +894,30 @@ test('P16B hosted search: filters over everything stored, stable paging, honest 
           assert.equal(otherMailRead.response.statusCode, 200, otherMailRead.response.body);
           assert.equal(otherMailRead.body.source, 'mail');
           const other = await expectSearch(otherHosted, otherCookie, {});
+          assert.deepEqual(other.source_freshness.worker, { last_run_at: null, last_result: null });
           assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'mail'), true);
           assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'other-only'), true);
           assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'ledger'), false);
           assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'erp'), false);
           assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'recent'), false);
           assert.equal(other.source_freshness.sources.some((entry) => entry.source === 'ticketing'), false);
-          assert.deepEqual(sourceStatus(other, 'billing'), {
+          assert.deepEqual(sourceStatus(other, 'billing'), sourceEntry({
             source: 'billing', collected: true, state: 'fresh', source_read_at: otherAt, stale: false,
-          });
-          assert.deepEqual(sourceStatus(other, 'mail'), {
+            last_attempt_at: otherAt,
+          }));
+          assert.deepEqual(sourceStatus(other, 'mail'), sourceEntry({
             source: 'mail', collected: true, state: 'fresh',
             source_read_at: otherMailRead.body.read_at, stale: false,
-          });
-          assert.deepEqual(sourceStatus(other, 'other-only'), {
+            last_attempt_at: otherMailRead.body.read_at,
+          }));
+          assert.deepEqual(sourceStatus(other, 'other-only'), sourceEntry({
             source: 'other-only', collected: true, state: 'unknown', source_read_at: null, stale: false,
-          });
+          }));
           assert.equal(emptyAll.source_freshness.sources.some((entry) => entry.source === 'mail'), false);
           const ghostMail = await expectSearch(hosted, cookie, { source: 'mail', q: 'anything' });
-          assert.deepEqual(sourceStatus(ghostMail, 'mail'), {
+          assert.deepEqual(sourceStatus(ghostMail, 'mail'), sourceEntry({
             source: 'mail', collected: false, state: 'unavailable', source_read_at: null, stale: false,
-          });
+          }));
         } finally {
           await otherHosted.close();
         }

@@ -5,7 +5,7 @@
 // the pure mappers in native-sensors.ts; no raw bodies or free text leave the
 // source, and no credentials are logged or placed in observations.
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
@@ -100,13 +100,24 @@ export type NativeSourceName = (typeof NATIVE_SOURCES)[number];
 
 export async function readPrivateFile(path: string): Promise<string> {
   if (!path.startsWith('/') || /[\u0000\r\n]/.test(path)) throw new Error('invalid_private_file');
-  const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let fd: FileHandle;
   try {
-    const stat = await fd.stat();
+    fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    // Never propagate OS errors: they carry the private path.
+    throw new Error('private_file_unavailable');
+  }
+  try {
+    let stat;
+    try { stat = await fd.stat(); } catch { throw new Error('private_file_unavailable'); }
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 ||
         stat.size < 1 || stat.size > 65536) throw new Error('invalid_private_file');
-    return await fd.readFile().then((buffer) => buffer.toString('utf8'));
-  } finally { await fd.close(); }
+    try {
+      return await fd.readFile().then((buffer) => buffer.toString('utf8'));
+    } catch { throw new Error('private_file_unavailable'); }
+  } finally {
+    await fd.close().catch(() => undefined);
+  }
 }
 
 async function readSecretFile(path: string): Promise<string> {
@@ -116,7 +127,9 @@ async function readSecretFile(path: string): Promise<string> {
 }
 
 export async function loadNativeConfig(configPath: string): Promise<NativeConfig> {
-  const raw: unknown = JSON.parse(await readPrivateFile(configPath));
+  const text = await readPrivateFile(configPath);
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error('invalid_native_config'); }
   if (!Value.Check(NativeConfigSchema, raw)) throw new Error('invalid_native_config');
   const configured = NATIVE_SOURCES.filter((name) => raw.sources[name] !== undefined);
   if (!configured.length) throw new Error('invalid_native_config');
@@ -222,7 +235,7 @@ async function zammadGet(baseUrl: string, token: string, route: string): Promise
     signal: AbortSignal.timeout(15000),
   });
   if (response.status !== 200) throw new Error(`zammad_read_${response.status}`);
-  return response.json();
+  try { return await response.json(); } catch { throw new Error('zammad_invalid_json'); }
 }
 
 const ZAMMAD_MAX_PAGES = 50;

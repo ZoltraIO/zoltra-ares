@@ -10,7 +10,7 @@ import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import type { Pool, PoolClient } from 'pg';
 import {
-  ConnectorPoll, ConnectorSourceRead, ConnectorUpload, DefenderPacket, Id,
+  ConnectorPoll, ConnectorSourceFailure, ConnectorSourceRead, ConnectorUpload, DefenderPacket, Id,
   InvoiceDisputeRecord, isUtc, TurnDocument,
 } from '../../packages/contracts/v1.js';
 import {
@@ -463,6 +463,22 @@ export async function ensureHostedSchema(pool: Pool): Promise<void> {
         source text NOT NULL,
         read_at timestamptz NOT NULL DEFAULT clock_timestamp(),
         PRIMARY KEY (lab_id, source)
+      );
+      CREATE TABLE IF NOT EXISTS hosted_source_failures (
+        lab_id text NOT NULL REFERENCES labs(id),
+        source text NOT NULL,
+        attempted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        reason text NOT NULL CHECK (reason IN (
+          'source_not_configured','config_invalid','credential_unavailable','source_unreachable',
+          'source_timeout','source_auth_failed','source_http_error','source_response_invalid',
+          'source_data_invalid','source_read_failed'
+        )),
+        PRIMARY KEY (lab_id, source)
+      );
+      CREATE TABLE IF NOT EXISTS hosted_worker_runs (
+        lab_id text PRIMARY KEY REFERENCES labs(id),
+        last_run_at timestamptz NOT NULL,
+        last_result text NOT NULL CHECK (last_result IN ('ok','error'))
       )`);
     await db.query('COMMIT');
   } catch (error) {
@@ -863,21 +879,34 @@ function searchScopeHash(scope: SearchScope): string {
 }
 
 type SearchSourceState = 'fresh' | 'stale' | 'unknown' | 'unavailable';
+type SearchWorkerResult = 'ok' | 'error';
 type SearchSourceFreshnessEntry = {
   source: string; collected: boolean; state: SearchSourceState;
   source_read_at: string | null; stale: boolean;
+  last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
+};
+type SearchWorkerFreshness = {
+  last_run_at: string | null; last_result: SearchWorkerResult | null;
 };
 type SearchSourceFreshness = {
-  checked_at: string; stale_after_seconds: number; sources: SearchSourceFreshnessEntry[];
+  checked_at: string; stale_after_seconds: number;
+  worker: SearchWorkerFreshness; sources: SearchSourceFreshnessEntry[];
 };
 
-// Last confirmed successful source read for the signed-in lab. Confirmation is
-// the connector's own successful collection readback recorded through
-// POST /api/v1/lab/source-reads after the source stream syncs (including an
-// empty stream). Defender completion (p06_source_cursors.updated_at) and latest
-// observation arrival are not source-read proof. Sources named only by the
-// request are kept so an empty result can be told apart from a source the lab
-// does not collect.
+// Source freshness for the signed-in lab. state/stale keep the existing policy
+// and are based only on the last confirmed successful source read
+// (POST /api/v1/lab/source-reads after the source stream syncs, including an
+// empty stream). Defender completion (p06_source_cursors.updated_at) and
+// observation arrival are not source-read proof. Additive facts stay separate:
+// last_event_at is the newest stored observation arrival for the source;
+// last_attempt_at is the newest stored successful read or reported failed
+// connector attempt, and last_error is only the closed safe reason code from
+// that failed attempt when it is newer than the last successful read. worker
+// carries the stored hosted worker tick record (last_run_at / last_result), or
+// nulls when none is stored. Missing records stay null rather than being
+// inferred. Sources named
+// only by the request are kept so an empty result can be told apart from a
+// source the lab does not collect.
 async function searchSourceFreshness(
   pool: Pool, labId: string, scope: SearchScope, nowIso: string, staleAfterSeconds: number,
 ): Promise<SearchSourceFreshness> {
@@ -885,11 +914,33 @@ async function searchSourceFreshness(
     'SELECT source FROM p06_source_cursors WHERE lab_id=$1', [labId]);
   const scopes = await pool.query<{ source: string }>(
     'SELECT DISTINCT source FROM connector_scopes WHERE lab_id=$1', [labId]);
-  const observed = await pool.query<{ source: string }>(
-    'SELECT DISTINCT source FROM observations WHERE lab_id=$1', [labId]);
-  const reads = await pool.query<{ source: string; read_at: Date }>(
-    'SELECT source, read_at FROM hosted_source_reads WHERE lab_id=$1', [labId]);
-  const confirmed = new Map(reads.rows.map((row) => [row.source, row.read_at]));
+  const observed = await pool.query<{ source: string; last_event_at: Date }>(
+    'SELECT source, MAX(received_at) AS last_event_at FROM observations WHERE lab_id=$1 GROUP BY source',
+    [labId]);
+  const reads = await pool.query<{
+    source: string; read_at: Date | null; last_attempt_at: Date | null; last_error: string | null;
+  }>(`
+    SELECT COALESCE(r.source, f.source) AS source,
+           r.read_at,
+           CASE
+             WHEN r.read_at IS NULL THEN f.attempted_at
+             WHEN f.attempted_at IS NULL THEN r.read_at
+             ELSE GREATEST(r.read_at, f.attempted_at)
+           END AS last_attempt_at,
+           CASE
+             WHEN f.attempted_at IS NOT NULL AND (r.read_at IS NULL OR f.attempted_at > r.read_at)
+             THEN f.reason ELSE NULL
+           END AS last_error
+    FROM (SELECT source, read_at FROM hosted_source_reads WHERE lab_id=$1) r
+    FULL OUTER JOIN (SELECT source, attempted_at, reason FROM hosted_source_failures WHERE lab_id=$1) f
+      ON r.source = f.source`, [labId]);
+  const workerRow = (await pool.query<{ last_run_at: Date; last_result: SearchWorkerResult }>(
+    'SELECT last_run_at, last_result FROM hosted_worker_runs WHERE lab_id=$1', [labId])).rows[0];
+  const worker: SearchWorkerFreshness = workerRow
+    ? { last_run_at: workerRow.last_run_at.toISOString(), last_result: workerRow.last_result }
+    : { last_run_at: null, last_result: null };
+  const confirmed = new Map(reads.rows.map((row) => [row.source, row]));
+  const events = new Map(observed.rows.map((row) => [row.source, row.last_event_at]));
   const known = new Set<string>();
   for (const row of cursors.rows) known.add(row.source);
   for (const row of scopes.rows) known.add(row.source);
@@ -904,20 +955,31 @@ async function searchSourceFreshness(
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     .map((source): SearchSourceFreshnessEntry => {
       if (!known.has(source)) {
-        return { source, collected: false, state: 'unavailable', source_read_at: null, stale: false };
+        return {
+          source, collected: false, state: 'unavailable', source_read_at: null, stale: false,
+          last_event_at: null, last_attempt_at: null, last_error: null,
+        };
       }
-      const readAt = confirmed.get(source) ?? null;
+      const read = confirmed.get(source);
+      const readAt = read?.read_at ?? null;
+      const lastEventAt = events.get(source)?.toISOString() ?? null;
+      const lastAttemptAt = read?.last_attempt_at?.toISOString() ?? null;
+      const lastError = read?.last_error ?? null;
       if (!readAt) {
-        return { source, collected: true, state: 'unknown', source_read_at: null, stale: false };
+        return {
+          source, collected: true, state: 'unknown', source_read_at: null, stale: false,
+          last_event_at: lastEventAt, last_attempt_at: lastAttemptAt, last_error: lastError,
+        };
       }
       const sourceReadAt = readAt.toISOString();
       const stale = Date.parse(nowIso) - Date.parse(sourceReadAt) > staleAfterSeconds * 1000;
       return {
         source, collected: true, state: stale ? 'stale' : 'fresh',
         source_read_at: sourceReadAt, stale,
+        last_event_at: lastEventAt, last_attempt_at: lastAttemptAt, last_error: lastError,
       };
     });
-  return { checked_at: nowIso, stale_after_seconds: staleAfterSeconds, sources };
+  return { checked_at: nowIso, stale_after_seconds: staleAfterSeconds, worker, sources };
 }
 
 const SEARCH_CURSOR_PREFIX = 'v1';
@@ -1731,6 +1793,29 @@ export async function createHostedApp(options: HostedAppOptions) {
           SET read_at = GREATEST(hosted_source_reads.read_at, EXCLUDED.read_at)
         RETURNING read_at`, [scope.labId, scope.source]);
       return { v: '1.0', source: scope.source, read_at: row!.read_at.toISOString() };
+    } catch (error) {
+      return rejectionReply(reply, error);
+    }
+  });
+
+  app.post('/api/v1/lab/source-failures', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const scope = connectorAuthorized(req, reply, false);
+    if (!scope) return;
+    if (!Value.Check(ConnectorSourceFailure, req.body)) {
+      return reply.code(422).send({ error: 'invalid_source_failure' });
+    }
+    try {
+      await store.checkConnector(scope);
+      const { rows: [row] } = await options.pool.query<{ attempted_at: Date }>(`
+        INSERT INTO hosted_source_failures (lab_id, source, attempted_at, reason)
+        VALUES ($1, $2, clock_timestamp(), $3)
+        ON CONFLICT (lab_id, source) DO UPDATE
+          SET reason = CASE WHEN EXCLUDED.attempted_at >= hosted_source_failures.attempted_at
+                            THEN EXCLUDED.reason ELSE hosted_source_failures.reason END,
+              attempted_at = GREATEST(hosted_source_failures.attempted_at, EXCLUDED.attempted_at)
+        RETURNING attempted_at`, [scope.labId, scope.source, req.body.reason]);
+      return { v: '1.0', source: scope.source, attempted_at: row!.attempted_at.toISOString() };
     } catch (error) {
       return rejectionReply(reply, error);
     }

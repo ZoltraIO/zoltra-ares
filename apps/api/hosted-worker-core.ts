@@ -64,6 +64,30 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 160) : 'worker_step_failed';
 }
 
+type WorkerRunResult = 'ok' | 'error';
+
+function workerTickResult(report: WorkerTickReport): WorkerRunResult {
+  return report.batch_errors.length > 0 ||
+    report.turns.some((turn) => turn.outcome === 'error') ||
+    report.tool_turns.some((turn) => turn.outcome === 'error') ? 'error' : 'ok';
+}
+
+// Store only the latest hosted worker tick per lab. The timestamp and outcome
+// are recorded from the tick itself (or its thrown error); no in-process state
+// survives a restart, and missing rows stay unknown in search freshness.
+async function recordWorkerRun(
+  pool: Pool, labId: string, at: string, result: WorkerRunResult,
+): Promise<void> {
+  await pool.query(`
+    INSERT INTO hosted_worker_runs (lab_id, last_run_at, last_result)
+    VALUES ($1, $2::timestamptz, $3)
+    ON CONFLICT (lab_id) DO UPDATE
+      SET last_result = CASE WHEN EXCLUDED.last_run_at >= hosted_worker_runs.last_run_at
+                             THEN EXCLUDED.last_result ELSE hosted_worker_runs.last_result END,
+          last_run_at = GREATEST(hosted_worker_runs.last_run_at, EXCLUDED.last_run_at)`,
+  [labId, at, result]);
+}
+
 // Sources with committed arrivals that no batch part has claimed yet. Sources
 // whose arrivals are already in parts are left to turn polling and gap views.
 export async function sourcesAwaitingBatch(pool: Pool, labId: string): Promise<string[]> {
@@ -95,76 +119,83 @@ export async function turnsAwaitingWork(pool: Pool, labId: string, limit = 32): 
 
 export async function runWorkerTick(options: WorkerTickOptions): Promise<WorkerTickReport> {
   const now = options.now ?? (() => new Date().toISOString());
+  const at = now();
   const report: WorkerTickReport = {
-    lab_id: options.labId, at: now(), sources: [], batches_dispatched: 0,
+    lab_id: options.labId, at, sources: [], batches_dispatched: 0,
     batch_errors: [], turns: [], message_replies: 0, inquiry_results: 0,
     tool_turns_created: 0, tool_turns: [], rechecks_enqueued: 0,
   };
-  for (const source of await sourcesAwaitingBatch(options.pool, options.labId)) {
-    report.sources.push(source);
-    try {
-      const dispatch = await options.batches.dispatch(source);
-      if (dispatch.batch_id) report.batches_dispatched += 1;
-    } catch (error) {
-      report.batch_errors.push({ source, error: messageOf(error) });
-    }
-  }
-  const limit = options.maxTurns ?? 32;
-  for (const turnId of await turnsAwaitingWork(options.pool, options.labId, limit)) {
-    try {
-      await options.turns.processStoredTurn(options.labId, turnId);
-    } catch (error) {
-      const { rows: [row] } = await options.pool.query<{ status: string | null }>(
-        `SELECT document->>'status' AS status FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2`,
-        [options.labId, turnId]).catch(() => ({ rows: [] as Array<{ status: string | null }> }));
-      report.turns.push({
-        turn_id: turnId, outcome: 'error', status: row?.status ?? null, error: messageOf(error),
-      });
-      continue;
-    }
-    const { rows: [row] } = await options.pool.query<{ status: string | null }>(
-      `SELECT document->>'status' AS status FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2`,
-      [options.labId, turnId]);
-    report.turns.push({ turn_id: turnId, outcome: 'advanced', status: row?.status ?? null });
-  }
-  report.message_replies = await applyMessageReplies(options.pool, options.labId);
-  report.inquiry_results = await applyInquiryMessageTurns(options.pool, options.labId);
-  if (options.toolTurns) {
-    if (options.approvals) {
-      const created = await ensureAutonomousToolTurns({
-        pool: options.pool, labId: options.labId, toolTurns: options.toolTurns,
-        approvals: options.approvals, ...(options.now ? { now: options.now } : {}),
-      });
-      for (const item of created) {
-        if (item.outcome === 'created') report.tool_turns_created += 1;
-        else {
-          report.tool_turns.push({
-            turn_id: item.turn_id, outcome: 'error', status: null,
-            ...(item.error ? { error: item.error } : {}),
-          });
-        }
+  try {
+    for (const source of await sourcesAwaitingBatch(options.pool, options.labId)) {
+      report.sources.push(source);
+      try {
+        const dispatch = await options.batches.dispatch(source);
+        if (dispatch.batch_id) report.batches_dispatched += 1;
+      } catch (error) {
+        report.batch_errors.push({ source, error: messageOf(error) });
       }
     }
-    for (const turnId of await toolTurnsAwaitingWork(options.pool, options.labId, limit)) {
+    const limit = options.maxTurns ?? 32;
+    for (const turnId of await turnsAwaitingWork(options.pool, options.labId, limit)) {
       try {
-        await options.toolTurns.processStoredTurn(options.labId, turnId);
+        await options.turns.processStoredTurn(options.labId, turnId);
       } catch (error) {
         const { rows: [row] } = await options.pool.query<{ status: string | null }>(
-          `SELECT document->>'status' AS status FROM p08_tool_turns WHERE lab_id=$1 AND turn_id=$2`,
+          `SELECT document->>'status' AS status FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2`,
           [options.labId, turnId]).catch(() => ({ rows: [] as Array<{ status: string | null }> }));
-        report.tool_turns.push({
+        report.turns.push({
           turn_id: turnId, outcome: 'error', status: row?.status ?? null, error: messageOf(error),
         });
         continue;
       }
       const { rows: [row] } = await options.pool.query<{ status: string | null }>(
-        `SELECT document->>'status' AS status FROM p08_tool_turns WHERE lab_id=$1 AND turn_id=$2`,
+        `SELECT document->>'status' AS status FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2`,
         [options.labId, turnId]);
-      report.tool_turns.push({ turn_id: turnId, outcome: 'advanced', status: row?.status ?? null });
+      report.turns.push({ turn_id: turnId, outcome: 'advanced', status: row?.status ?? null });
     }
+    report.message_replies = await applyMessageReplies(options.pool, options.labId);
+    report.inquiry_results = await applyInquiryMessageTurns(options.pool, options.labId);
+    if (options.toolTurns) {
+      if (options.approvals) {
+        const created = await ensureAutonomousToolTurns({
+          pool: options.pool, labId: options.labId, toolTurns: options.toolTurns,
+          approvals: options.approvals, ...(options.now ? { now: options.now } : {}),
+        });
+        for (const item of created) {
+          if (item.outcome === 'created') report.tool_turns_created += 1;
+          else {
+            report.tool_turns.push({
+              turn_id: item.turn_id, outcome: 'error', status: null,
+              ...(item.error ? { error: item.error } : {}),
+            });
+          }
+        }
+      }
+      for (const turnId of await toolTurnsAwaitingWork(options.pool, options.labId, limit)) {
+        try {
+          await options.toolTurns.processStoredTurn(options.labId, turnId);
+        } catch (error) {
+          const { rows: [row] } = await options.pool.query<{ status: string | null }>(
+            `SELECT document->>'status' AS status FROM p08_tool_turns WHERE lab_id=$1 AND turn_id=$2`,
+            [options.labId, turnId]).catch(() => ({ rows: [] as Array<{ status: string | null }> }));
+          report.tool_turns.push({
+            turn_id: turnId, outcome: 'error', status: row?.status ?? null, error: messageOf(error),
+          });
+          continue;
+        }
+        const { rows: [row] } = await options.pool.query<{ status: string | null }>(
+          `SELECT document->>'status' AS status FROM p08_tool_turns WHERE lab_id=$1 AND turn_id=$2`,
+          [options.labId, turnId]);
+        report.tool_turns.push({ turn_id: turnId, outcome: 'advanced', status: row?.status ?? null });
+      }
+    }
+    if (options.enqueueDueRechecks) report.rechecks_enqueued = await options.enqueueDueRechecks();
+    await recordWorkerRun(options.pool, options.labId, at, workerTickResult(report));
+    return report;
+  } catch (error) {
+    await recordWorkerRun(options.pool, options.labId, at, 'error').catch(() => undefined);
+    throw error;
   }
-  if (options.enqueueDueRechecks) report.rechecks_enqueued = await options.enqueueDueRechecks();
-  return report;
 }
 
 // Persisted P08 tool turns that still need worker attention: never accepted,

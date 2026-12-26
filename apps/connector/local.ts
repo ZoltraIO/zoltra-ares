@@ -5,13 +5,16 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Value } from '@sinclair/typebox/value';
-import { ConnectorAck, ConnectorSourceReadAck, ConnectorUpload, isUtc } from '../../packages/contracts/v1.js';
+import {
+  ConnectorAck, ConnectorSourceFailure, ConnectorSourceFailureAck, ConnectorSourceReadAck,
+  ConnectorUpload, isUtc,
+} from '../../packages/contracts/v1.js';
 import {
   ConnectorWorkResponse, WorkBeginInput, WorkBeginResponse, WorkReceiptAck, type ConnectorReceipt,
 } from '../../packages/contracts/connector-work.js';
 import {
-  connectorSocketName, maxConnectorBytes, observationPath, privateConnectorDirectory, sourceReadPath,
-  workBeginPath, workClaimPath, workReceiptPath,
+  connectorSocketName, maxConnectorBytes, observationPath, privateConnectorDirectory,
+  sourceFailurePath, sourceReadPath, workBeginPath, workClaimPath, workReceiptPath,
 } from './boundary.js';
 
 const checkpointName = 'accepted.json';
@@ -138,6 +141,14 @@ async function connector(stateDirectory: string, token: string, destination: Req
       const result = await call('POST', sourceReadPath, { v: '1.0' }, signal);
       if (!Value.Check(ConnectorSourceReadAck, result) || result.source !== source || !isUtc(result.read_at))
         throw new Error('Invalid source read acknowledgment');
+      return result;
+    },
+    async reportFailure(source: string, reason: string, signal?: AbortSignal) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(source)) throw new Error('Invalid source identifier');
+      if (!Value.Check(ConnectorSourceFailure, { v: '1.0', reason })) throw new Error('Invalid source failure');
+      const result = await call('POST', sourceFailurePath, { v: '1.0', reason }, signal);
+      if (!Value.Check(ConnectorSourceFailureAck, result) || result.source !== source || !isUtc(result.attempted_at))
+        throw new Error('Invalid source failure acknowledgment');
       return result;
     },
     async poll(signal?: AbortSignal) {

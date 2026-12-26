@@ -8,6 +8,7 @@ import { createHostedApp, HOSTED_LAB } from '../../apps/api/hosted.js';
 import { disposableLab } from '../../apps/api/synthetic.js';
 import {
   CaseLinkClaim, CaseLinksRead, InquiriesRead, InquirySynthesisView, InquiryView,
+  type InquiryQuestionView,
 } from '../../packages/contracts/p06.js';
 import { BehaviorMappingRead } from '../../packages/contracts/p07.js';
 import {
@@ -80,11 +81,15 @@ async function makeViewer(hosted: Hosted, pool: Pool, cookie: string): Promise<s
 }
 
 type HostedLabelSource = 'profile' | 'fallback';
+type HostedQuestion = InquiryQuestionView & {
+  answer_recorded_at: string | null; answer_source: 'zoltra' | 'ares' | null;
+};
 type HostedSynthesis = InquirySynthesisView & {
   recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
 };
-type HostedInquiry = Omit<InquiryView, 'synthesis'> & {
+type HostedInquiry = Omit<InquiryView, 'synthesis' | 'questions'> & {
   recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
+  questions: HostedQuestion[];
   synthesis: HostedSynthesis | null;
 };
 type HostedInquiriesRead = Omit<InquiriesRead, 'inquiries'> & {
@@ -92,20 +97,28 @@ type HostedInquiriesRead = Omit<InquiriesRead, 'inquiries'> & {
   inquiries: HostedInquiry[];
 };
 
+function contractQuestion(question: HostedQuestion): InquiryQuestionView {
+  const {
+    answer_recorded_at: _answerRecordedAt, answer_source: _answerSource, ...contract
+  } = question;
+  return contract;
+}
+
 function contractInquiriesRead(read: HostedInquiriesRead): InquiriesRead {
   return {
     v: read.v, case_id: read.case_id,
     inquiries: read.inquiries.map((inquiry) => {
       const {
         recorded_by_label: _recordedByLabel, recorded_by_label_source: _recordedBySource,
-        synthesis, ...contract
+        synthesis, questions, ...contract
       } = inquiry;
-      if (!synthesis) return { ...contract, synthesis: null };
+      const contractQuestions = questions.map(contractQuestion);
+      if (!synthesis) return { ...contract, questions: contractQuestions, synthesis: null };
       const {
         recorded_by_label: _synthesisLabel, recorded_by_label_source: _synthesisSource,
         ...contractSynthesis
       } = synthesis;
-      return { ...contract, synthesis: contractSynthesis };
+      return { ...contract, questions: contractQuestions, synthesis: contractSynthesis };
     }),
   };
 }

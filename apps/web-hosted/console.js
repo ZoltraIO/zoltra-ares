@@ -139,6 +139,23 @@ function errorMessage(result, fallback) {
   return fallback;
 }
 
+// A change whose reply never arrives may still have been saved. A reply counts
+// only when it can be read and describes this exact change, whatever its status.
+async function send(path, body, proves) {
+  const result = await api(path, { method: 'POST', body }).catch(() => ({ ok: false, status: 0, data: null }));
+  const { data } = result;
+  return { ...result, ok: Boolean(result.ok && state.me && data && typeof data === 'object' && proves(data)) };
+}
+
+// Only a named refusal proves that nothing was saved. Anything else is unconfirmed.
+function wasRefused(result) {
+  return Boolean(result.status >= 400 && result.status < 500 && result.data && typeof result.data.error === 'string');
+}
+
+function changeFailed(result, fallback, check) {
+  return wasRefused(result) ? errorMessage(result, fallback) : `ARES didn't confirm this, so it may have been saved. ${check}`;
+}
+
 async function api(path, options = {}) {
   const headers = { accept: 'application/json' };
   let body;
@@ -2071,6 +2088,19 @@ function effectReason(obligation) {
   return reason && !(explainedRecheck(obligation, recheck) && reason === recheck.conflict.kind) ? plainText(reason) : '';
 }
 
+const EVIDENCE_REFUSALS = ['approval_evidence_missing', 'approval_evidence_invalid', 'approval_target_mismatch', 'approval_revision_mismatch',
+  'approval_mismatch_missing', 'target_revision_stale', 'source_unhealthy', 'protected_label', 'ambiguous_owner'];
+
+// Every grant check's code starts with grant_. A reason outside both groups is
+// shown as stored, and a missing one is never guessed.
+function refusalStep(reason) {
+  if (!reason) return "The action was refused, but no reason is recorded. Review the case before you act, and don't assume the cause.";
+  const why = `The action was refused. Reason: ${plainText(reason)}.`;
+  if (reason.startsWith('grant_')) return `${why} Check Authority for what is allowed now.`;
+  if (EVIDENCE_REFUSALS.includes(reason)) return `${why} Check the evidence against the current invoice.`;
+  return `${why} Check that before you choose the next step.`;
+}
+
 function nextDecisionText(obligation, all) {
   const decision = obligation.decision || {};
   const effect = obligation.effect || {};
@@ -2103,8 +2133,19 @@ function nextDecisionText(obligation, all) {
   if (decision.state === 'approved' && effect.status === 'executed') {
     return 'Check the invoice status and customer reply, then resolve the case or hand it off.';
   }
-  if (effect.status === 'refused') return 'The action was refused. Correct the evidence or close the case.';
+  if (effect.status === 'refused') return refusalStep(effect.reason);
   return 'Review the evidence and choose the next step.';
+}
+
+// ARES rechecks only a hold that took effect. Before that, the time in the
+// request is a proposal, and after a refusal or a decline it means nothing.
+function recheckTiming(action, at) {
+  if (!action || !at) return 'No check is scheduled';
+  const hold = Boolean(action.request) && ['bill.hold', 'bill.batch_hold'].includes(action.request.capability);
+  const took = (action.targets || []).some((target) => target.after && ['held', 'held_from_readback', 'released', 'released_from_readback'].includes(target.outcome));
+  if (hold && took && ['executed', 'partial'].includes(action.status)) return `Next due ${formatTime(at)}`;
+  if (hold && ['awaiting_decision', 'requested', 'dispatching'].includes(action.status)) return `Proposed for ${formatTime(at)}, only if the hold takes effect`;
+  return 'No check is scheduled';
 }
 
 function obligationDetail(obligation, all) {
@@ -2133,14 +2174,14 @@ function obligationDetail(obligation, all) {
     el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
     el('dt', { text: 'Zoltra\'s finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
       amountNote(`${finding.observed_behavior || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record)),
-    el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
+    el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)}${decision.principal_id ? ` by ${memberName(decision.principal_id)}` : ''}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
     el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effectReason(obligation) ? `, ${effectReason(obligation)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
     about ? [el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
     el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}` : 'Not confirmed yet' }),
     currentInvoice ? el('dt', { text: 'Invoice now' }) : null,
     currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(currentInvoice, 'outstanding_amount')}` }) : null,
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
-    el('dt', { text: 'Recheck' }), el('dd', { text: `${explainedRecheck(obligation, recorded) || plainText(recorded.last_result) || 'not run'}${conflict && !explainedRecheck(obligation, recorded) ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
+    el('dt', { text: 'Recheck' }), el('dd', { text: `${explainedRecheck(obligation, recorded) || plainText(recorded.last_result) || 'not run'}${conflict && !explainedRecheck(obligation, recorded) ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${effect.status ? ` - ${recheckTiming((obligation.actions || []).find((action) => action.action_id === obligation.primary_action_id), recorded.next_at)}` : ''}` }),
     el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}.` : 'None recorded yet' }),
     ] : null,
     el('dt', { text: 'Customer replies' }), el('dd', { text: `${capitalize(replySummary(obligation))}. What the records show, above, lists each one.` }),
@@ -2176,9 +2217,16 @@ async function changePause(kind, scope, caseId, reason, draft) {
   setNotice(null);
   const body = { v: '1.0', request_id: requestId(), kind, scope, reason };
   if (scope === 'case') body.case_id = caseId;
-  const result = await api('/api/v1/pauses', { method: 'POST', body });
+  const result = await send('/api/v1/pauses', body, (data) => {
+    if (data.global === undefined || !Array.isArray(data.cases)) return false;
+    const now = scope === 'global' ? data.global : data.cases.find((entry) => entry.case_id === caseId);
+    return kind === 'resume' ? !now : Boolean(now) && now.paused_by === state.me.principal_id && now.reason === reason;
+  });
   if (!result.ok) {
-    setNotice(errorMessage(result, 'The pause could not be changed.'), 'error');
+    setNotice(changeFailed(result, 'The pause could not be changed.', 'Check whether work is paused before you try again. Your reason is kept.'), 'error');
+    await readStatus();
+    drawPausePanel();
+    await rerender();
     return;
   }
   clearDraft(draft, reason);
@@ -3804,6 +3852,38 @@ function decisionDraft(action, drafts) {
     && draft.object_ref === action.action_id) || null;
 }
 
+function memberName(id) {
+  if (state.me && id === state.me.principal_id) return 'You';
+  const member = (state.caseMembers || []).find((entry) => entry.principal_id === id);
+  return (member && member.display_name) || id || 'Not recorded';
+}
+
+// What the choice does, before the buttons. The wording is the requester's own.
+function requestFacts(action) {
+  const request = action.request || {};
+  const asked = action.requested || {};
+  const words = (value) => value || 'Not recorded';
+  const revisions = Array.isArray(request.target_revisions) ? request.target_revisions : [];
+  const targets = Array.isArray(request.target_names) ? request.target_names : [];
+  const recheck = action.recheck || {};
+  return [
+    ['Asked by', `${memberName(asked.by)}${asked.kind === 'member' || !asked.kind ? '' : ` (${plainText(asked.kind)})`}${asked.at ? `, ${formatTime(asked.at)}` : ''}`],
+    ['Applies only to', targets.map((name) => {
+      const at = revisions.find((entry) => entry.invoice_name === name);
+      return `${name}${at ? `, as last changed ${formatTime(at.expected_revision)}` : ''}`;
+    }).join('; ') || afterRef(request.target_ref) || 'Not recorded'],
+    ['Why', words(request.purpose)],
+    ['What it does', words(request.expected_effect)],
+    ['Cost', words(request.impact)],
+    ['How to undo it', words(request.undo)],
+    ['Must not change', afterRef(request.peer_ref) || 'Not recorded'],
+    ['Authority', action.reason === 'outside_standing_grant' ? 'No standing grant covers this, so a person has to decide.'
+      : action.reason === 'release_requires_operator' ? 'Lifting a hold always needs a person to decide.' : capitalize(plainText(action.reason)) || 'Not recorded'],
+    ['So far', `Nothing has been sent${recheck.last_checked_at ? `. Last checked ${formatTime(recheck.last_checked_at)}` : ', and nothing has been checked for this request'}.`],
+    ['Next check', recheckTiming(action, recheck.next_at)],
+  ];
+}
+
 function decisionSheet(action, item, drafts) {
   const mine = action.requested && state.me && action.requested.by === state.me.principal_id;
   const wider = action.request && action.request.capability === 'bill.batch_hold';
@@ -3823,14 +3903,14 @@ function decisionSheet(action, item, drafts) {
     if (draftIsStale(local)) { setNotice(STALE_DRAFT, 'error'); return; }
     void decideAction(action, decision, textarea.value);
   };
-  const targets = action.request && Array.isArray(action.request.target_names)
-    ? action.request.target_names.join(', ') : 'unknown';
   const parts = [
     el('p', { class: 'row-title', text: `${actionLabel(action)} - ${plainText(action.status)}` }),
     el('p', {
       class: 'row-sub',
-      text: `${wider ? `Targets: ${targets}.` : `Target: ${targets}.`}${action.reason ? ` Reason: ${plainText(action.reason)}.` : ''} ${nextDecisionText({ actions: [action] })}`,
+      text: nextDecisionText({ actions: [action] }),
     }),
+    statement(requestFacts(action)),
+    el('p', { class: 'hint', text: 'Why, what it does, cost and undo are in the requester\'s words.' }),
     el('p', { class: 'hint', text: 'The request stays pending until someone decides.' }),
   ];
   if (state.me.can_write && !Array.isArray(drafts)) {
@@ -3898,22 +3978,50 @@ async function decideAction(action, decision, reason) {
     setNotice(ERRORS.invalid_action_decision, 'error');
     return;
   }
-  const result = await api(`/api/v1/actions/${encodeURIComponent(action.action_id)}/decisions`, {
-    method: 'POST',
-    body: { v: '1.0', request_id: requestId(), expected_revision: action.revision, decision, reason: trimmed },
-  });
-  if (!result.ok) {
-    setNotice(errorMessage(result, decision === 'decline' ? 'The request could not be declined.' : 'The request could not be approved.'), 'error');
-    return;
-  }
-  clearDraft({ scope: action.case_id, kind: 'decision reason', ref: action.action_id }, trimmed);
-  setNotice(
-    decision === 'decline'
-      ? 'Request declined.'
-      : 'Request approved. The action is queued.',
-    'ok',
-  );
+  // The same decision sent again is the same request, so it can't be recorded twice.
+  const prior = sentDecisions.get(action.action_id);
+  const same = prior && prior.expected_revision === action.revision && prior.decision === decision && prior.reason === trimmed;
+  const body = same ? prior : { v: '1.0', request_id: requestId(), expected_revision: action.revision, decision, reason: trimmed };
+  sentDecisions.set(action.action_id, body);
+  const proof = (view) => decisionRecorded(view, action, body);
+  const result = await send(`/api/v1/actions/${encodeURIComponent(action.action_id)}/decisions`, body, proof);
+  const said = decisionSaid(result, action, body, result.ok ? null
+    : (await storedActions(action.case_id)).find((entry) => entry.action_id === action.action_id) || null);
+  if (said.saved) clearDraft({ scope: action.case_id, kind: 'decision reason', ref: action.action_id }, trimmed);
+  setNotice(said.text, said.saved ? 'ok' : 'error');
   await rerender();
+}
+
+const sentDecisions = new Map();
+
+async function storedActions(caseId) {
+  const read = await api('/api/v1/obligations').catch(() => null);
+  const list = read && read.ok && read.data && Array.isArray(read.data.obligations) ? read.data.obligations : [];
+  const item = list.find((entry) => entry.case_id === caseId);
+  return (item && item.actions) || [];
+}
+
+// The only proof that a decision was recorded: this action, this request, by
+// me, with the same choice and reason. It may come from the reply or the history.
+function decisionRecorded(view, action, sent) {
+  const decision = view && view.decision;
+  return Boolean(decision && state.me) && view.action_id === action.action_id && view.case_id === action.case_id
+    && decision.request_id === sent.request_id && decision.principal_id === state.me.principal_id
+    && decision.state === (sent.decision === 'decline' ? 'declined' : 'approved') && decision.reason === sent.reason;
+}
+
+function decisionSaid(result, action, sent, stored) {
+  const view = [result.data, stored].find((entry) => decisionRecorded(entry, action, sent));
+  if (view) {
+    return { saved: true, text: sent.decision === 'decline' ? 'Request declined.'
+      : ['requested', 'dispatching'].includes(view.status) ? 'Request approved. The action is queued.' : 'Request approved. Check Response for the result.' };
+  }
+  const other = stored && stored.decision;
+  if (other && other.request_id !== sent.request_id && ['approved', 'declined'].includes(other.state)) {
+    return { saved: false, text: `${memberName(other.principal_id)} already ${other.state} this request${other.recorded_at ? `, ${formatTime(other.recorded_at)}` : ''}. Your decision wasn't recorded. Your reason is kept.` };
+  }
+  return { saved: false, text: changeFailed(result, sent.decision === 'decline' ? 'The request could not be declined.' : 'The request could not be approved.',
+    "Check the request before you try again. Your reason is kept, and sending the same decision again won't record it twice.") };
 }
 
 async function approveAction(action) {
@@ -3958,38 +4066,77 @@ function widerRequestForm(item, firstApproval, approvals) {
   );
 }
 
+const REQUEST_FIELDS = ['expected_case_revision', 'capability', 'target_ref', 'peer_ref', 'expected_target_revision',
+  'purpose', 'expected_effect', 'impact', 'undo', 'no_reply', 'recheck_at'];
+const sentRequests = new Map();
+
+// The server doesn't return the request's own ID, so the stored request has to
+// match everything that was sent, down to its proposed check time.
+function requestRecorded(view, caseId, sent) {
+  const stored = view && view.request;
+  if (!stored || !state.me || !view.action_id || typeof view.status !== 'string' || view.case_id !== caseId || stored.case_id !== caseId
+    || !view.requested || view.requested.by !== state.me.principal_id || stored.hold_action_id) return false;
+  const names = sent.target_names || [afterRef(sent.target_ref)];
+  const revisions = sent.target_revisions || [{ invoice_name: names[0], expected_revision: sent.expected_target_revision }];
+  const same = (list, want, equal) => Array.isArray(list) && list.length === want.length && want.every((entry, index) => equal(list[index], entry));
+  return REQUEST_FIELDS.every((name) => stored[name] === sent[name])
+    && same(stored.target_names, names, (one, two) => one === two)
+    && same(stored.target_revisions, revisions, (one, two) => Boolean(one) && one.invoice_name === two.invoice_name && one.expected_revision === two.expected_revision);
+}
+
+// The stored request, from the reply or else the history. Null means unconfirmed or refused.
+async function sendRequest(caseId, fields) {
+  const key = `${caseId}|${fields.capability}`;
+  const prior = sentRequests.get(key);
+  // The same request sent again keeps its ID, so it can't be recorded twice.
+  const again = prior && Date.parse(prior.recheck_at) > Date.now() && Object.keys(fields).every((name) => JSON.stringify(prior[name]) === JSON.stringify(fields[name]));
+  const body = again ? prior : { v: '1.0', request_id: requestId(), ...fields, recheck_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() };
+  sentRequests.set(key, body);
+  const result = await send(`/api/v1/cases/${encodeURIComponent(caseId)}/requests`, body, (view) => requestRecorded(view, caseId, body));
+  const view = result.ok ? result.data : wasRefused(result) ? null : (await storedActions(caseId)).find((entry) => requestRecorded(entry, caseId, body)) || null;
+  if (view) sentRequests.delete(key);
+  return { result, view };
+}
+
+// Says only what is stored. A decision state of not_required means nobody was
+// asked to approve it. It doesn't show that a grant still allows the hold.
+function requestSaid(label, view) {
+  if (view.status === 'awaiting_decision') return `${label} requested. Another lab member must approve it.`;
+  const refused = view.status === 'refused';
+  const why = (view.refused && view.refused.code) || (refused && view.reason) || null;
+  const reason = why ? ` Reason: ${plainText(why)}.` : refused ? " The reason isn't recorded." : '';
+  return `${label} request recorded. Its status is ${plainText(view.status)}.${reason} Check Response for details.`;
+}
+
 async function requestWiderHold(item, firstApproval, secondName, secondRevision, peerName) {
   setNotice(null);
   const org = item.scope.org_id;
   const invoiceName = item.scope.native_invoice_id;
-  const result = await api(`/api/v1/cases/${encodeURIComponent(item.case_id)}/requests`, {
-    method: 'POST',
-    body: {
-      v: '1.0', request_id: requestId(), expected_case_revision: item.revision,
-      capability: 'bill.batch_hold', target_ref: `${org}:ap:batch`,
-      target_names: [invoiceName, secondName],
-      target_revisions: [
-        { invoice_name: invoiceName, expected_revision: firstApproval.evidence.invoice_revision },
-        { invoice_name: secondName, expected_revision: secondRevision },
-      ],
-      peer_ref: `${org}:ap:${peerName}`,
-      expected_target_revision: firstApproval.evidence.invoice_revision,
-      purpose: `${invoiceName} and ${secondName} share the same disputed payee approval and need one wider decision.`,
-      expected_effect: `Hold only ${invoiceName} and ${secondName} if another operator approves; nothing is sent while it waits.`,
-      impact: `Two supplier payments may be delayed while Finance reviews; peer ${peerName} stays payable.`,
-      undo: 'Finance review and release under its own authorized identity.',
-      no_reply: 'No customer reply is sent while the wider request waits or if it is declined.',
-      recheck_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-    },
+  const { result, view } = await sendRequest(item.case_id, {
+    expected_case_revision: item.revision,
+    capability: 'bill.batch_hold', target_ref: `${org}:ap:batch`,
+    target_names: [invoiceName, secondName],
+    target_revisions: [
+      { invoice_name: invoiceName, expected_revision: firstApproval.evidence.invoice_revision },
+      { invoice_name: secondName, expected_revision: secondRevision },
+    ],
+    peer_ref: `${org}:ap:${peerName}`,
+    expected_target_revision: firstApproval.evidence.invoice_revision,
+    purpose: `${invoiceName} and ${secondName} share the same disputed payee approval and need one wider decision.`,
+    expected_effect: `Hold only ${invoiceName} and ${secondName} if another operator approves; nothing is sent while it waits.`,
+    impact: `Two supplier payments may be delayed while Finance reviews; peer ${peerName} stays payable.`,
+    undo: 'Finance review and release under its own authorized identity.',
+    no_reply: 'No customer reply is sent while the wider request waits or if it is declined.',
   });
-  if (!result.ok) {
-    setNotice(errorMessage(result, 'The batch hold request could not be created.'), 'error');
+  if (!view) {
+    setNotice(changeFailed(result, 'The batch hold request could not be created.', "Check Response for the request before you try again. What you typed is kept."), 'error');
+    await rerender();
     return;
   }
   clearDraft({ scope: item.case_id, kind: 'second invoice', ref: 'batch-hold' }, secondName);
   clearDraft({ scope: item.case_id, kind: 'batch peer invoice', ref: 'batch-hold' }, peerName);
   clearDraft({ scope: item.case_id, kind: 'second invoice revision', ref: 'batch-hold' }, secondRevision);
-  setNotice('Batch hold requested. Another operator must approve it.', 'ok');
+  setNotice(requestSaid('Batch hold', view), view.status === 'awaiting_decision' ? 'ok' : view.status === 'refused' ? 'warn' : 'info');
   await rerender();
 }
 
@@ -4043,28 +4190,25 @@ function caseActionSection(item, obligation, approvals, drafts) {
 async function requestHold(item, approval, peerName) {
   setNotice(null);
   const invoiceName = item.scope.native_invoice_id;
-  const result = await api(`/api/v1/cases/${encodeURIComponent(item.case_id)}/requests`, {
-    method: 'POST',
-    body: {
-      v: '1.0', request_id: requestId(), expected_case_revision: item.revision,
-      capability: 'bill.hold',
-      target_ref: `${item.scope.org_id}:ap:${invoiceName}`,
-      peer_ref: `${item.scope.org_id}:ap:${peerName}`,
-      expected_target_revision: approval.evidence.invoice_revision,
-      purpose: `Customer dispute and approval evidence differ from the current invoice record for ${invoiceName}.`,
-      expected_effect: `Exclude only ${invoiceName} from the next eligible payment run until Finance reviews.`,
-      impact: `One supplier payment may be delayed while Finance reviews ${invoiceName}; legitimate peer invoices stay payable.`,
-      undo: 'Finance review and release under its own authorized identity.',
-      no_reply: 'Customer receives a factual status reply after the hold is confirmed.',
-      recheck_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-    },
+  const { result, view } = await sendRequest(item.case_id, {
+    expected_case_revision: item.revision,
+    capability: 'bill.hold',
+    target_ref: `${item.scope.org_id}:ap:${invoiceName}`,
+    peer_ref: `${item.scope.org_id}:ap:${peerName}`,
+    expected_target_revision: approval.evidence.invoice_revision,
+    purpose: `Customer dispute and approval evidence differ from the current invoice record for ${invoiceName}.`,
+    expected_effect: `Exclude only ${invoiceName} from the next eligible payment run until Finance reviews.`,
+    impact: `One supplier payment may be delayed while Finance reviews ${invoiceName}; legitimate peer invoices stay payable.`,
+    undo: 'Finance review and release under its own authorized identity.',
+    no_reply: 'Customer receives a factual status reply after the hold is confirmed.',
   });
-  if (!result.ok) {
-    setNotice(errorMessage(result, 'The hold request could not be created.'), 'error');
+  if (!view) {
+    setNotice(changeFailed(result, 'The hold request could not be created.', "Check Response for the request before you try again. What you typed is kept."), 'error');
+    await rerender();
     return;
   }
   clearDraft({ scope: item.case_id, kind: 'peer invoice', ref: 'hold' }, peerName);
-  setNotice('Hold requested. Another lab member must approve it.', 'ok');
+  setNotice(requestSaid('Hold', view), view.status === 'awaiting_decision' ? 'ok' : view.status === 'refused' ? 'warn' : 'info');
   await rerender();
 }
 
@@ -5971,7 +6115,7 @@ async function renderCaseView(token) {
   const id = route.id || '';
   const encoded = encodeURIComponent(id);
   state.allObligations = null;
-  const [result, turnsResult, obligationsResult, approvalsResult, stateResult, pausesResult, findingsResult, draftsResult, linksResult, inquiriesResult, grantsResult] = await Promise.all([
+  const [result, turnsResult, obligationsResult, approvalsResult, stateResult, pausesResult, findingsResult, draftsResult, linksResult, inquiriesResult, grantsResult, membersResult] = await Promise.all([
     api(`/api/v1/cases/${encoded}`),
     api(`/api/v1/cases/${encoded}/observe-turns`),
     api('/api/v1/obligations'),
@@ -5983,8 +6127,10 @@ async function renderCaseView(token) {
     api(`/api/v1/cases/${encoded}/links`),
     api(`/api/v1/cases/${encoded}/inquiries`),
     api('/api/v1/authority').catch(() => ({ ok: false })),
+    api('/api/v1/members', { quiet: true }).catch(() => ({ ok: false })),
   ]);
   if (token !== state.renderToken) return null;
+  state.caseMembers = membersResult.ok && membersResult.data && Array.isArray(membersResult.data.members) ? membersResult.data.members : null;
   if (!result.ok) {
     if (result.status >= 500) throw new Error('The case could not be loaded.');
     return el('div', { class: 'stack' },
@@ -6058,14 +6204,23 @@ async function resolveCase(caseId, revision, disposition, reason) {
   await rerender();
 }
 
+function takeoverRecorded(data, caseId, sent) {
+  if (!state.me || !data || !data.case || data.case.case_id !== caseId || data.case.owner !== state.me.principal_id || !Array.isArray(data.changes)) return false;
+  return data.changes.some((entry) => entry && entry.principal_id === state.me.principal_id && entry.change && entry.change.input
+    && Object.keys(sent).every((name) => entry.change.input[name] === sent[name]));
+}
+
 async function takeOverCase(caseId, revision, reason) {
   setNotice(null);
-  const result = await api(`/api/v1/cases/${encodeURIComponent(caseId)}/takeover`, {
-    method: 'POST',
-    body: { v: '1.0', request_id: requestId(), expected_revision: revision, kind: 'takeover', reason },
-  });
-  if (!result.ok) {
-    setNotice(errorMessage(result, 'The case could not be taken over.'), 'error');
+  const path = `/api/v1/cases/${encodeURIComponent(caseId)}`;
+  const body = { v: '1.0', request_id: requestId(), expected_revision: revision, kind: 'takeover', reason };
+  const result = await send(`${path}/takeover`, body,
+    (data) => Boolean(data.case && data.takeover) && data.case.case_id === caseId && data.case.owner === state.me.principal_id
+      && data.takeover.case_id === caseId && data.takeover.taken_over_by === state.me.principal_id && data.takeover.reason === reason);
+  // Without a usable reply, the case and its history say who owns it and why.
+  const read = result.ok || wasRefused(result) ? null : await api(path).catch(() => null);
+  if (!result.ok && !(read && read.ok && takeoverRecorded(read.data, caseId, body))) {
+    setNotice(changeFailed(result, 'The case could not be taken over.', "Check the case's owner before you try again. Your reason is kept."), 'error');
     await rerender();
     return;
   }
@@ -9250,12 +9405,11 @@ async function revokeGrant(grant, reason) {
     setNotice(ERRORS.invalid_authority_change, 'error');
     return;
   }
-  const result = await api('/api/v1/authority/changes', {
-    method: 'POST',
-    body: { v: '1.0', request_id: requestId(), kind: 'revoke_grant', expected_revision: grant.revision, grant_id: grant.grant_id, reason: trimmed },
-  });
+  const result = await send('/api/v1/authority/changes', { v: '1.0', request_id: requestId(), kind: 'revoke_grant', expected_revision: grant.revision, grant_id: grant.grant_id, reason: trimmed },
+    (data) => data.grant_id === grant.grant_id && data.status === 'revoked'
+      && Boolean(data.revoked) && data.revoked.by === state.me.principal_id && data.revoked.reason === trimmed);
   if (!result.ok) {
-    setNotice(errorMessage(result, 'The grant could not be revoked.'), 'error');
+    setNotice(changeFailed(result, 'The grant could not be revoked.', "Check the grant's status before you try again."), 'error');
     await rerender();
     return;
   }
@@ -9361,11 +9515,10 @@ function renderMembers(data) {
 
 async function changeMemberRole(principalId, role) {
   setNotice(null);
-  const result = await api(`/api/v1/members/${encodeURIComponent(principalId)}/role`, {
-    method: 'POST', body: { role },
-  });
+  const result = await send(`/api/v1/members/${encodeURIComponent(principalId)}/role`, { role }, (data) => data.principal_id === principalId && data.role === role);
   if (!result.ok) {
-    setNotice(errorMessage(result, 'The role could not be changed.'), 'error');
+    setNotice(changeFailed(result, 'The role could not be changed.', 'Check their role before you try again.'), 'error');
+    await rerender();
     return;
   }
   setNotice('Member role updated.', 'ok');

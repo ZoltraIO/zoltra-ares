@@ -192,6 +192,11 @@ test('P11 anonymous frozen explorer: redacted export, read-only static UI and se
     assert.match(app, /replaceChildren/);
     assert.equal(/\bhttps?:\/\//.test(html), false, 'index has no external URL');
     assert.equal(/\bhttps?:\/\//.test(app), false, 'app has no external URL');
+    // The page must show the example's own limits, and never a more precise export
+    // time than the committed file can support.
+    assert.match(app, /bundle\.limits/);
+    assert.match(app, /Zoltra took no action in it/);
+    assert.equal(app.includes('bundle.frozen.exported_at'), false);
     const files = await readdir(STATIC_DIR);
     assert.ok(files.includes('README.md'));
     assert.ok(files.includes('export.ts'));

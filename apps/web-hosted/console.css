@@ -308,6 +308,16 @@ button, input, select, textarea { font: inherit; color: inherit; }
   padding: 8px 10px;
   color: var(--text);
 }
+.decision-sheet textarea {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  background: var(--recess);
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  padding: 8px 10px;
+  color: var(--text);
+}
 .decision-box textarea { min-height: 64px; resize: vertical; max-width: 560px; }
 .decision-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .table { width: 100%; border-collapse: collapse; font-size: 13px; }

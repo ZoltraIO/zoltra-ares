@@ -74,6 +74,7 @@ type SourceFreshnessEntry = {
   state: 'fresh' | 'stale' | 'unknown' | 'unavailable';
   source_read_at: string | null; stale: boolean;
   last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
+  last_failure_at: string | null; last_failure_reason: string | null;
 };
 type WorkerFreshness = { last_run_at: string | null; last_result: 'ok' | 'error' | null };
 
@@ -81,10 +82,20 @@ type SourceReadAck = { v: string; source: string; read_at: string; error?: strin
 
 function sourceEntry(
   entry: Pick<SourceFreshnessEntry, 'source' | 'collected' | 'state' | 'source_read_at' | 'stale'>
-    & Partial<Pick<SourceFreshnessEntry, 'last_event_at' | 'last_attempt_at' | 'last_error'>>,
+    & Partial<Pick<SourceFreshnessEntry,
+      'last_event_at' | 'last_attempt_at' | 'last_error' | 'last_failure_at' | 'last_failure_reason'>>,
 ): SourceFreshnessEntry {
-  return { last_event_at: null, last_attempt_at: null, last_error: null, ...entry };
+  return {
+    last_event_at: null, last_attempt_at: null, last_error: null,
+    last_failure_at: null, last_failure_reason: null, ...entry,
+  };
 }
+
+type SearchObservationCaseLink = {
+  ref: string;
+  opened_from: SearchCase[];
+  cited_by: SearchCase[];
+};
 
 type SearchBody = {
   v: string; lab_id: string;
@@ -110,6 +121,7 @@ type SearchBody = {
   buckets: null | { by: string; step_minutes: number; observations: SearchBucket[]; cases: SearchBucket[] };
   observations: SearchObservation[];
   cases: SearchCase[];
+  observation_case_links: SearchObservationCaseLink[];
   highlights: Array<{ kind: string; id: string; label: string }>;
   labels: Record<string, string>;
   error?: string; field?: string;
@@ -264,6 +276,58 @@ async function insertCasedObservation(
 ) {
   await insertObservation(pool, lab, observationRef, spec, receivedAt);
   await insertCase(pool, lab, caseId, spec, observationRef, requestId, '2026-12-25T00:00:00.000Z');
+}
+
+function sharedFinding(
+  outputId: string, refs: string[], subject: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    output_id: outputId, type: 'finding', evidence_refs: refs, subject,
+    observed_behavior: 'Stored fixture behavior', severity: 'informational',
+    why: 'Stored fixture reason grounded in the cited record.',
+    contrary_evidence: [], uncertainty: 'Stored fixture uncertainty.', mappings: [],
+  };
+}
+
+async function seedSharedTurn(pool: Pool, input: {
+  labId?: string; turnId: string; kind: 'observe' | 'message';
+  createdAt: string; outputs: unknown[]; observations: unknown[];
+}) {
+  const labId = input.labId ?? HOSTED_LAB;
+  const common = {
+    v: '1.0', lab_id: labId, turn_id: input.turnId, created_at: input.createdAt,
+    commander_id: 'lab-defender', context_id: 'links-lab', authority_revision: 0,
+    cases: [], observations: input.observations, inputs: [], precedents: [], grants: [],
+    capabilities: [], gaps: [],
+  };
+  const packet = input.kind === 'message'
+    ? {
+      ...common, kind: 'message',
+      conversation: {
+        thread_id: 'stored-private-thread', analyst_id: 'analyst',
+        message_id: `stored-message-${input.turnId}`, text: 'Stored private analyst chat.',
+        object_ref: null,
+      },
+    }
+    : {
+      ...common, kind: 'observe',
+      batch: { batch_id: 'batch-links-seed', part: 1, parts: 1, first_seq: 1, last_seq: 1, through_seq: 1 },
+    };
+  const result = { state: 'applied', outputs: input.outputs, recorded_at: input.createdAt };
+  await pool.query(`
+    INSERT INTO p06_defender_turns(lab_id,turn_id,packet,result,connection,checked_at)
+    VALUES ($1,$2,$3::jsonb,$4::jsonb,'connected',$5)`,
+  [labId, input.turnId, JSON.stringify(packet), JSON.stringify(result), input.createdAt]);
+}
+
+function linksByRef(body: SearchBody): Map<string, SearchObservationCaseLink> {
+  assert.deepEqual(body.observation_case_links.map((entry) => entry.ref), refs(body),
+    'observation_case_links has one entry per visible observation in the same order');
+  return new Map(body.observation_case_links.map((entry) => [entry.ref, entry]));
+}
+
+function caseIdsOf(cases: SearchCase[]): string[] {
+  return cases.map((item) => item.case_id);
 }
 
 function searchSpec(
@@ -2186,6 +2250,349 @@ test('P16B hosted search: case results classify original-evidence provenance (si
         assert.equal(rePinned.next_cursor, page1.next_cursor);
         assert.deepEqual(rePinned.totals, page1.totals);
       });
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P16 hosted search: observation case links separate opened_from and cited_by by exact shared finding citations, privacy, paging and lab isolation', async () => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: false,
+    });
+    try {
+      const cookie = await signIn(hosted, provider, {
+        subject: 'zoltra-search-links-1', email: 'link.one@zoltra.test', email_verified: true,
+        givenName: 'Link', familyName: 'One',
+      });
+      const viewerCookie = await signIn(hosted, provider, {
+        subject: 'zoltra-search-links-viewer-2', email: 'link.viewer@zoltra.test', email_verified: true,
+        givenName: 'Lin', familyName: 'Viewer',
+      });
+      const viewerMe = await hosted.inject({
+        method: 'GET', url: '/api/v1/me', headers: { cookie: viewerCookie },
+      });
+      assert.equal(viewerMe.statusCode, 200, viewerMe.body);
+      const viewerPrincipal = viewerMe.json<{ principal_id: string }>().principal_id;
+      await pool.query("UPDATE memberships SET role='viewer' WHERE lab_id=$1 AND principal_id=$2",
+        [HOSTED_LAB, viewerPrincipal]);
+
+      const linkSpec = (source: string, n: number, invoiceId: string, receivedAt: string): FilterRowSpec => ({
+        n, org: 'org-links', source, nativeId: `links-${source}-${n}`, invoiceId,
+        actor: 'link-actor', actorKind: 'human', operation: 'invoice.dispute.recorded',
+        result: 'recorded', occurredAt: receivedAt, receivedAt,
+        facts: { invoice_number: invoiceId, currency: 'USD' },
+      });
+      const specByRef = new Map<string, FilterRowSpec>(Object.entries({
+        [refFor('e5100000', 1)]: linkSpec('billing', 1, 'INV-LINK-1', '2026-12-18T10:00:00.000Z'),
+        [refFor('e5100000', 2)]: linkSpec('erp', 2, 'INV-LINK-1', '2026-12-18T10:01:00.000Z'),
+        [refFor('e5100000', 3)]: linkSpec('billing', 3, 'INV-LINK-1', '2026-12-18T10:02:00.000Z'),
+        [refFor('e5100000', 4)]: linkSpec('billing', 4, 'INV-LINK-2', '2026-12-18T10:03:00.000Z'),
+        [refFor('e5100000', 5)]: linkSpec('erp', 5, 'INV-LINK-2', '2026-12-18T10:04:00.000Z'),
+        [refFor('e5100000', 6)]: linkSpec('billing', 6, 'INV-LINK-3', '2026-12-18T10:05:00.000Z'),
+        [refFor('e5100000', 7)]: linkSpec('billing', 7, 'INV-LINK-1', '2026-12-18T10:06:00.000Z'),
+        [refFor('e5100000', 8)]: linkSpec('billing', 8, 'INV-LINK-1', '2026-12-18T10:07:00.000Z'),
+        [refFor('e5100000', 9)]: linkSpec('billing', 9, 'INV-LINK-4', '2026-12-18T10:08:00.000Z'),
+        [refFor('e5100000', 10)]: linkSpec('erp', 10, 'INV-LINK-4', '2026-12-18T10:09:00.000Z'),
+        [refFor('e5100000', 11)]: linkSpec('billing', 11, 'INV-LINK-1', '2026-12-18T10:10:00.000Z'),
+      }));
+      const [
+        refA, refErp, refInvoiceOnly, refOpenB, refCitedB, refPrefix,
+        refSuper, refMessage, refAttachOpen, refAttached, refOpenA2,
+      ] = [...specByRef.keys()];
+      for (const [ref, spec] of specByRef) {
+        await insertObservation(pool, HOSTED_LAB, ref!, spec, spec.receivedAt);
+      }
+      const caseA = refFor('d5100000', 1);
+      const caseB = refFor('d5100000', 2);
+      const caseAttach = refFor('d5100000', 3);
+      const caseA2 = refFor('d5100000', 4);
+      await insertCase(pool, HOSTED_LAB, caseA, specByRef.get(refA!)!, refA!, 'links-case-a',
+        '2026-12-25T01:00:00.000Z');
+      await insertCase(pool, HOSTED_LAB, caseB, specByRef.get(refOpenB!)!, refOpenB!, 'links-case-b',
+        '2026-12-25T02:00:00.000Z');
+      await insertCase(pool, HOSTED_LAB, caseAttach, specByRef.get(refAttachOpen!)!, refAttachOpen!,
+        'links-case-attach', '2026-12-25T03:00:00.000Z');
+      await insertAttachChange(pool, HOSTED_LAB, caseAttach, refAttached!, 1, 'links-attach-1');
+      await insertCase(pool, HOSTED_LAB, caseA2, specByRef.get(refOpenA2!)!, refOpenA2!, 'links-case-a2',
+        '2026-12-25T04:00:00.000Z');
+
+      const observationFor = (ref: string) => ({
+        ...makeRecord(specByRef.get(ref)!), ref, received_at: specByRef.get(ref)!.receivedAt,
+      });
+
+      // Shared observe findings: one per cited record (and a multi-ref finding).
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-erp', kind: 'observe', createdAt: '2026-12-19T01:00:00.000Z',
+        outputs: [sharedFinding('out-links-erp', [refErp!], {
+          org_id: 'org-links', source: 'erp', native_invoice_id: 'INV-LINK-1',
+        })],
+        observations: [observationFor(refErp!)],
+      });
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-cite-a', kind: 'observe', createdAt: '2026-12-19T01:01:00.000Z',
+        outputs: [sharedFinding('out-links-cite-a', [refA!], {
+          org_id: 'org-links', source: 'billing', native_invoice_id: 'INV-LINK-1',
+        })],
+        observations: [observationFor(refA!)],
+      });
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-cite-b', kind: 'observe', createdAt: '2026-12-19T01:02:00.000Z',
+        outputs: [sharedFinding('out-links-cite-b', [refOpenB!, refCitedB!], {
+          org_id: 'org-links', source: 'billing', native_invoice_id: 'INV-LINK-2',
+        })],
+        observations: [observationFor(refOpenB!), observationFor(refCitedB!)],
+      });
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-attach', kind: 'observe', createdAt: '2026-12-19T01:03:00.000Z',
+        outputs: [sharedFinding('out-links-attach', [refAttached!], {
+          org_id: 'org-links', source: 'erp', native_invoice_id: 'INV-LINK-4',
+        })],
+        observations: [observationFor(refAttached!)],
+      });
+      // Prefix, superstring and non-finding/message citations never link.
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-prefix', kind: 'observe', createdAt: '2026-12-19T01:04:00.000Z',
+        outputs: [sharedFinding('out-links-prefix', [refPrefix!.slice(0, -1)], {
+          org_id: 'org-links', source: 'billing', native_invoice_id: 'INV-LINK-1',
+        })],
+        observations: [observationFor(refPrefix!)],
+      });
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-super', kind: 'observe', createdAt: '2026-12-19T01:05:00.000Z',
+        outputs: [sharedFinding('out-links-super', [`${refSuper!}x`, refSuper!.slice(0, -1)], {
+          org_id: 'org-links', source: 'billing', native_invoice_id: 'INV-LINK-1',
+        })],
+        observations: [observationFor(refSuper!)],
+      });
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-message-turn', kind: 'message', createdAt: '2026-12-19T01:06:00.000Z',
+        outputs: [sharedFinding('out-links-message-turn', [refMessage!], {
+          org_id: 'org-links', source: 'billing', native_invoice_id: 'INV-LINK-1',
+        })],
+        observations: [observationFor(refMessage!)],
+      });
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-message-output', kind: 'observe', createdAt: '2026-12-19T01:07:00.000Z',
+        outputs: [{
+          output_id: 'out-links-message-output', type: 'message', evidence_refs: [refMessage!],
+          subject: { org_id: 'org-links', source: 'billing', native_invoice_id: 'INV-LINK-1' },
+          thread_id: 'stored-thread', message_id: 'stored-message', answer: 'Stored private answer.',
+        }],
+        observations: [observationFor(refMessage!)],
+      });
+
+      // Non-case citations and private chat never link; both lists stay empty.
+      const privateOnly = await expectSearch(hosted, cookie, { item: 'INV-LINK-3' });
+      assert.deepEqual(refs(privateOnly), [refPrefix]);
+      const privateLinks = linksByRef(privateOnly).get(refPrefix!)!;
+      assert.deepEqual(privateLinks, { ref: refPrefix, opened_from: [], cited_by: [] });
+      const partialQueries = await expectSearch(hosted, cookie, { source: 'billing', item: 'INV-LINK-1' });
+      const partialLinks = linksByRef(partialQueries);
+      assert.deepEqual(partialLinks.get(refSuper!), { ref: refSuper, opened_from: [], cited_by: [] });
+      assert.deepEqual(partialLinks.get(refMessage!), { ref: refMessage, opened_from: [], cited_by: [] });
+      assert.deepEqual(partialLinks.get(refInvoiceOnly!), { ref: refInvoiceOnly, opened_from: [], cited_by: [] });
+
+      // Billing record INV-LINK-1: caseA opened from refA and both caseA and
+      // caseA2 (same recorded org and invoice) have shared findings citing refA;
+      // caseA2 opened from its own record, which no finding cites.
+      assert.deepEqual(refs(partialQueries), [refOpenA2, refMessage, refSuper, refInvoiceOnly, refA]);
+      assert.deepEqual(caseIdsOf(partialQueries.cases), [caseA2, caseA],
+        'existing cases[] keeps its search-time order while links order by opened_at, case_id');
+      assert.deepEqual(caseIdsOf(partialLinks.get(refOpenA2!)!.opened_from), [caseA2]);
+      assert.deepEqual(caseIdsOf(partialLinks.get(refOpenA2!)!.cited_by), []);
+      assert.deepEqual(caseIdsOf(partialLinks.get(refA!)!.opened_from), [caseA]);
+      assert.deepEqual(caseIdsOf(partialLinks.get(refA!)!.cited_by), [caseA, caseA2]);
+      const linkedA = partialLinks.get(refA!)!;
+      assert.equal(linkedA.cited_by[0]!.owner, 'analyst');
+      assert.equal(typeof linkedA.cited_by[0]!.owner_display_name, 'string');
+      assert.ok(linkedA.cited_by[0]!.owner_display_name.length > 0);
+      assert.equal(linkedA.cited_by[0]!.revision, 0);
+      assert.equal(linkedA.cited_by[0]!.status, 'open');
+      assert.deepEqual(linkedA.cited_by[0]!.scope, {
+        org_id: 'org-links', source: 'billing', native_invoice_id: 'INV-LINK-1',
+      });
+      assert.deepEqual(linkedA.cited_by[0]!.evidence_refs, [refA]);
+      assert.deepEqual(linkedA.cited_by[0]!.outstanding_action_ids, []);
+      assert.equal(linkedA.cited_by[0]!.opened_at, '2026-12-25T01:00:00.000Z');
+      assert.equal(linkedA.cited_by[0]!.simulated, false);
+      assert.ok(partialQueries.labels.analyst);
+
+      // Gap-2 record: a newer ERP record on the same invoice was not opened
+      // from, but shared findings attributed to both billing cases cite it
+      // exactly. Links stay lab facts even though the ERP filter returns no cases.
+      const erpRecord = await expectSearch(hosted, cookie, { source: 'erp', item: 'INV-LINK-1' });
+      assert.deepEqual(refs(erpRecord), [refErp]);
+      assert.deepEqual(erpRecord.cases, []);
+      assert.deepEqual(erpRecord.labels, {});
+      const erpLink = linksByRef(erpRecord).get(refErp!)!;
+      assert.deepEqual(erpLink.opened_from, []);
+      assert.deepEqual(caseIdsOf(erpLink.cited_by), [caseA, caseA2]);
+      assert.equal(erpLink.cited_by[0]!.owner, 'analyst');
+      assert.ok(erpLink.cited_by[0]!.owner_display_name.length > 0);
+      assert.equal(erpLink.cited_by[0]!.simulated, false);
+
+      // Multi-ref finding: both cited records are linked to caseB even when the
+      // cited ERP record's search returns no case rows.
+      const multi = await expectSearch(hosted, cookie, { item: 'INV-LINK-2' });
+      assert.deepEqual(refs(multi), [refCitedB, refOpenB]);
+      const multiLinks = linksByRef(multi);
+      assert.deepEqual(multiLinks.get(refCitedB!), {
+        ref: refCitedB, opened_from: [], cited_by: multiLinks.get(refOpenB!)!.cited_by,
+      });
+      assert.deepEqual(caseIdsOf(multiLinks.get(refCitedB!)!.cited_by), [caseB]);
+      assert.deepEqual(caseIdsOf(multiLinks.get(refOpenB!)!.opened_from), [caseB]);
+      assert.deepEqual(caseIdsOf(multiLinks.get(refOpenB!)!.cited_by), [caseB]);
+
+      // Attached evidence is never an opening, but a shared finding citing the
+      // attached record links it as cited by that case. The case still lists both
+      // evidence refs in the existing search cases[] shape.
+      const billingAttach = await expectSearch(hosted, cookie, { source: 'billing', item: 'INV-LINK-4' });
+      assert.deepEqual(refs(billingAttach), [refAttachOpen]);
+      assert.deepEqual(caseIdsOf(billingAttach.cases), [caseAttach]);
+      assert.deepEqual(billingAttach.cases[0]!.evidence_refs, [refAttachOpen, refAttached]);
+      const openAttachLink = linksByRef(billingAttach).get(refAttachOpen!)!;
+      assert.deepEqual(caseIdsOf(openAttachLink.opened_from), [caseAttach]);
+      assert.deepEqual(caseIdsOf(openAttachLink.cited_by), []);
+      const erpAttach = await expectSearch(hosted, cookie, { source: 'erp', item: 'INV-LINK-4' });
+      assert.deepEqual(refs(erpAttach), [refAttached]);
+      assert.deepEqual(caseIdsOf(erpAttach.cases), [caseAttach]);
+      const attachedLink = linksByRef(erpAttach).get(refAttached!)!;
+      assert.deepEqual(attachedLink.opened_from, [], 'an attached record is not an opening');
+      assert.deepEqual(caseIdsOf(attachedLink.cited_by), [caseAttach]);
+
+      // No results: the additive field is an empty aligned list.
+      const none = await expectSearch(hosted, cookie, { q: 'NO-SUCH-LINK-XYZ' });
+      assert.deepEqual(none.observations, []);
+      assert.deepEqual(none.cases, []);
+      assert.deepEqual(none.observation_case_links, []);
+
+      // Cross-lab isolation: another lab's case and shared finding on the same
+      // org, invoice and even a primary ref never appear in this lab's links.
+      const foreignRef = refFor('e5200000', 1);
+      const foreignSpec = linkSpec('billing', 901, 'INV-LINK-1', '2026-12-18T11:00:00.000Z');
+      await insertObservation(pool, 'other-lab', foreignRef, foreignSpec, foreignSpec.receivedAt);
+      const foreignCase = refFor('d5200000', 1);
+      await pool.query(`
+        INSERT INTO cases (lab_id, case_id, org_id, source, native_invoice_id, evidence_ref, owner, revision, status)
+        VALUES ('other-lab',$1,'org-links','billing','INV-LINK-1',$2,'outsider',0,'open')`,
+      [foreignCase, foreignRef]);
+      await pool.query(`
+        INSERT INTO case_changes (lab_id, principal_id, request_id, case_id, revision, change, snapshot, recorded_at)
+        VALUES ('other-lab','outsider','links-foreign-case',$1,0,'{}'::jsonb,'{}'::jsonb,'2026-12-25T00:00:00.000Z')`,
+      [foreignCase]);
+      await seedSharedTurn(pool, {
+        labId: 'other-lab', turnId: 'turn-links-foreign', kind: 'observe',
+        createdAt: '2026-12-19T02:00:00.000Z',
+        outputs: [sharedFinding('out-links-foreign', [foreignRef, refErp!], {
+          org_id: 'org-links', source: 'erp', native_invoice_id: 'INV-LINK-1',
+        })],
+        observations: [observationFor(refErp!)],
+      });
+      const primaryAgain = await expectSearch(hosted, cookie, { source: 'erp', item: 'INV-LINK-1' });
+      assert.deepEqual(refs(primaryAgain), [refErp], 'foreign lab observation with the same invoice is absent');
+      assert.deepEqual(caseIdsOf(linksByRef(primaryAgain).get(refErp!)!.cited_by), [caseA, caseA2],
+        'foreign lab case on the same subject is not linked');
+      const primaryBillingAgain = await expectSearch(hosted, cookie, { source: 'billing', item: 'INV-LINK-1' });
+      assert.equal(primaryBillingAgain.totals.observations.count, 5);
+      assert.equal(JSON.stringify(primaryBillingAgain).includes(foreignCase), false);
+      assert.equal(JSON.stringify(primaryBillingAgain.observation_case_links).includes(foreignRef), false);
+
+      const otherProvider = new FixtureAuthKitProvider();
+      const otherHosted = await createHostedApp({
+        pool, provider: otherProvider, sessionSecret: SESSION_SECRET,
+        redirectUri: REDIRECT_URI, labId: 'other-lab', seed: false, migrations: false,
+      });
+      try {
+        const otherCookie = await signIn(otherHosted, otherProvider, {
+          subject: 'zoltra-search-links-other', email: 'link.other@zoltra.test', email_verified: true,
+          givenName: 'Other', familyName: 'Lab',
+        });
+        const other = await expectSearch(otherHosted, otherCookie, { item: 'INV-LINK-1' });
+        assert.deepEqual(refs(other), [foreignRef]);
+        assert.deepEqual(caseIdsOf(other.cases), [foreignCase]);
+        const otherLinks = linksByRef(other).get(foreignRef!)!;
+        assert.deepEqual(caseIdsOf(otherLinks.opened_from), [foreignCase]);
+        assert.deepEqual(caseIdsOf(otherLinks.cited_by), [foreignCase]);
+        const otherErp = await expectSearch(otherHosted, otherCookie, { source: 'erp', item: 'INV-LINK-1' });
+        assert.deepEqual(otherErp.observations, []);
+        assert.deepEqual(otherErp.observation_case_links, []);
+      } finally {
+        await otherHosted.close();
+      }
+
+      // Viewer reads keep the additive links; anonymous requests stay 401.
+      const viewerSearch = await hosted.inject({
+        method: 'GET', url: '/api/v1/search?source=erp&item=INV-LINK-1',
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(viewerSearch.statusCode, 200, viewerSearch.body);
+      assert.equal(viewerSearch.headers['cache-control'], 'no-store');
+      const viewerBody = viewerSearch.json<SearchBody>();
+      assert.deepEqual(caseIdsOf(linksByRef(viewerBody).get(refErp!)!.cited_by), [caseA, caseA2]);
+      const anonymous = await hosted.inject({ method: 'GET', url: '/api/v1/search?item=INV-LINK-1' });
+      assert.equal(anonymous.statusCode, 401, anonymous.body);
+      assert.equal(anonymous.headers['cache-control'], 'no-store');
+      assert.deepEqual(anonymous.json(), { error: 'no_session' });
+
+      // Mixed cursor pages: links are computed only for visible observations,
+      // while pagination, totals, buckets, pins, ordering and cases stay intact.
+      const pageRef = (n: number) => refFor('e5300000', n);
+      const pageBase = Date.UTC(2026, 10, 1, 0, 0, 0);
+      for (let n = 1; n <= 52; n += 1) {
+        const spec = linkSpec('linkpage', 700 + n, 'LINKPAGE-1',
+          new Date(pageBase + n * 60_000).toISOString());
+        await insertObservation(pool, HOSTED_LAB, pageRef(n), spec, spec.receivedAt);
+      }
+      const pageCase = refFor('d5300000', 1);
+      const pageCaseSpec = linkSpec('linkpage', 701, 'LINKPAGE-1',
+        new Date(pageBase + 60_000).toISOString());
+      await insertCase(pool, HOSTED_LAB, pageCase, pageCaseSpec, pageRef(1), 'links-page-case',
+        '2026-12-25T05:00:00.000Z');
+      await seedSharedTurn(pool, {
+        turnId: 'turn-links-page', kind: 'observe', createdAt: '2026-12-19T03:00:00.000Z',
+        outputs: [sharedFinding('out-links-page', [pageRef(1), pageRef(52)], {
+          org_id: 'org-links', source: 'linkpage', native_invoice_id: 'LINKPAGE-1',
+        })],
+        observations: [],
+      });
+      const page1 = await expectSearch(hosted, cookie, { source: 'linkpage' });
+      const page1Links = linksByRef(page1);
+      assert.equal(page1.observations.length, 50);
+      assert.deepEqual(refs(page1), Array.from({ length: 50 }, (_, index) => pageRef(52 - index)));
+      assert.ok(page1.next_cursor);
+      assert.deepEqual(page1.totals.observations, { count: 52, exact: true });
+      assert.deepEqual(page1.totals.cases, { count: 1, exact: true });
+      assert.equal(page1.buckets?.observations.reduce((sum, bucket) => sum + bucket.count, 0), 52);
+      assert.equal(page1.buckets?.cases.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+      assert.deepEqual(caseIdsOf(page1.cases), [pageCase]);
+      assert.deepEqual(caseIdsOf(page1Links.get(pageRef(52))!.opened_from), []);
+      assert.deepEqual(caseIdsOf(page1Links.get(pageRef(52))!.cited_by), [pageCase]);
+      assert.deepEqual(caseIdsOf(page1Links.get(pageRef(3))!.opened_from), []);
+      assert.deepEqual(caseIdsOf(page1Links.get(pageRef(3))!.cited_by), []);
+      assert.equal(page1Links.has(pageRef(1)), false, 'links cover only visible page observations');
+
+      const page2 = await expectSearch(hosted, cookie, {
+        source: 'linkpage', cursor: page1.next_cursor!,
+      });
+      const page2Links = linksByRef(page2);
+      assert.equal(page2.next_cursor, null);
+      assert.equal(page2.pinned_at, page1.pinned_at);
+      assert.deepEqual(page2.totals, page1.totals);
+      assert.deepEqual(page2.buckets, page1.buckets);
+      assert.deepEqual(page2.window, page1.window);
+      assert.deepEqual(refs(page2), [pageRef(2), pageRef(1)]);
+      assert.deepEqual(page2.cases, page1.cases);
+      assert.equal(page2Links.has(pageRef(52)), false);
+      assert.deepEqual(page2Links.get(pageRef(2)), { ref: pageRef(2), opened_from: [], cited_by: [] });
+      assert.deepEqual(caseIdsOf(page2Links.get(pageRef(1))!.opened_from), [pageCase]);
+      assert.deepEqual(caseIdsOf(page2Links.get(pageRef(1))!.cited_by), [pageCase]);
+      const collected = [...refs(page1), ...refs(page2)];
+      assert.equal(new Set(collected).size, 52, 'no repeated observations across pages');
+      assert.deepEqual(collected, Array.from({ length: 52 }, (_, index) => pageRef(52 - index)));
     } finally {
       await hosted.close();
     }

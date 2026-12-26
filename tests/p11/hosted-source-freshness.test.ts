@@ -31,6 +31,7 @@ type FreshnessEntry = {
   state: 'fresh' | 'stale' | 'unknown' | 'unavailable';
   source_read_at: string | null; stale: boolean;
   last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
+  last_failure_at: string | null; last_failure_reason: string | null;
 };
 type WorkerFreshness = { last_run_at: string | null; last_result: 'ok' | 'error' | null };
 type FreshnessBody = {
@@ -138,6 +139,7 @@ async function insertObservation(pool: Pool, lab: string, source: string, invoic
 
 const NO_FACTS = {
   last_event_at: null, last_attempt_at: null, last_error: null,
+  last_failure_at: null, last_failure_reason: null,
 };
 
 test('P16D source freshness provenance: quiet success, failed attempts, missing records, worker runs and lab isolation', async () => {
@@ -216,6 +218,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(billingArrived, 'billing'), {
         source: 'billing', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: billingEventAt, last_attempt_at: null, last_error: null,
+        last_failure_at: null, last_failure_reason: null,
       });
 
       const failingBatches = {
@@ -313,6 +316,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpFailed, 'erp'), {
         source: 'erp', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: null, last_attempt_at: firstAttemptedAt, last_error: 'source_unreachable',
+        last_failure_at: firstAttemptedAt, last_failure_reason: 'source_unreachable',
       });
       const erpReadsAfterFailure = await pool.query(
         'SELECT 1 FROM hosted_source_reads WHERE lab_id=$1 AND source=$2', [HOSTED_LAB, 'erp']);
@@ -330,6 +334,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpStillFailed, 'erp'), {
         source: 'erp', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: null, last_attempt_at: secondAttemptedAt, last_error: 'source_timeout',
+        last_failure_at: secondAttemptedAt, last_failure_reason: 'source_timeout',
       });
 
       // A later successful read confirms the quiet source (no events) and clears
@@ -341,6 +346,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpQuiet, 'erp'), {
         source: 'erp', collected: true, state: 'fresh', source_read_at: erpRead.read_at, stale: false,
         last_event_at: null, last_attempt_at: erpRead.read_at, last_error: null,
+        last_failure_at: secondAttemptedAt, last_failure_reason: 'source_timeout',
       });
 
       // A failure after the successful read updates last_attempt_at and
@@ -357,6 +363,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpFailedAfterRead, 'erp'), {
         source: 'erp', collected: true, state: 'fresh', source_read_at: erpRead.read_at, stale: false,
         last_event_at: null, last_attempt_at: afterReadAttemptedAt, last_error: 'source_read_failed',
+        last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed',
       });
       const rawSearch = await hosted.inject({
         method: 'GET', url: '/api/v1/search?source=erp', headers: { cookie },
@@ -372,6 +379,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
         assert.deepEqual(sourceOf(erpStale, 'erp'), {
           source: 'erp', collected: true, state: 'stale', source_read_at: erpRead.read_at, stale: true,
           last_event_at: null, last_attempt_at: afterReadAttemptedAt, last_error: 'source_read_failed',
+          last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed',
         });
       } finally {
         fixedNow = null;
@@ -387,6 +395,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(ticketingArrived, 'ticketing'), {
         source: 'ticketing', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: ticketingEventAt, last_attempt_at: null, last_error: null,
+        last_failure_at: null, last_failure_reason: null,
       });
       const ticketingRead = await reportRead(hosted, TICKETING_TOKEN);
       assert.equal(ticketingRead.source, 'ticketing');
@@ -397,6 +406,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(ticketingPolled, 'ticketing'), {
         source: 'ticketing', collected: true, state: 'fresh', source_read_at: ticketingRead.read_at, stale: false,
         last_event_at: ticketingEventAt, last_attempt_at: ticketingRead.read_at, last_error: null,
+        last_failure_at: null, last_failure_reason: null,
       });
 
       // Isolated second lab: its own app, tokens and worker store its own
@@ -450,11 +460,13 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
           source: 'billing', collected: true, state: 'fresh',
           source_read_at: otherBillingRead.read_at, stale: false,
           last_event_at: null, last_attempt_at: otherBillingRead.read_at, last_error: null,
+          last_failure_at: null, last_failure_reason: null,
         });
         assert.deepEqual(sourceOf(otherFreshness, 'mail'), {
           source: 'mail', collected: true, state: 'unknown', source_read_at: null, stale: false,
           last_event_at: otherMailEventAt, last_attempt_at: otherMailAttemptedAt,
           last_error: 'source_unreachable',
+          last_failure_at: otherMailAttemptedAt, last_failure_reason: 'source_unreachable',
         });
 
         // Primary lab sees neither the other lab's source nor its facts.
@@ -468,11 +480,13 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
         assert.deepEqual(sourceOf(primaryAfterOther, 'billing'), {
           source: 'billing', collected: true, state: 'unknown', source_read_at: null, stale: false,
           last_event_at: billingEventAt, last_attempt_at: null, last_error: null,
+          last_failure_at: null, last_failure_reason: null,
         });
         // Primary erp still carries only its own store rows.
         assert.deepEqual(sourceOf(primaryAfterOther, 'erp'), {
           source: 'erp', collected: true, state: 'fresh', source_read_at: erpRead.read_at, stale: false,
           last_event_at: null, last_attempt_at: afterReadAttemptedAt, last_error: 'source_read_failed',
+          last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed',
         });
       } finally {
         await otherHosted.close();

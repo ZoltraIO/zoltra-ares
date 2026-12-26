@@ -19,9 +19,12 @@ const SESSION_SECRET = 'hosted-inquiry-labels-test-session-secret-at-least-thirt
 
 type Hosted = Awaited<ReturnType<typeof createHostedApp>>;
 type Injected = Awaited<ReturnType<Hosted['inject']>>;
-type HostedSynthesis = ContractInquirySynthesis & { recorded_by_label: string };
+type HostedLabelSource = 'profile' | 'fallback';
+type HostedSynthesis = ContractInquirySynthesis & {
+  recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
+};
 type HostedInquiry = Omit<ContractInquiry, 'synthesis'> & {
-  recorded_by_label: string;
+  recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
   synthesis: HostedSynthesis | null;
 };
 type HostedInquiriesRead = Omit<InquiriesRead, 'inquiries'> & {
@@ -36,6 +39,7 @@ const CLOSED_INQUIRY_KEYS = [
 const CLOSED_SYNTHESIS_KEYS = [
   'case_refs', 'question_ids', 'recorded_at', 'recorded_by', 'synthesis', 'synthesis_id',
 ];
+const HOSTED_AUTHOR_KEYS = ['recorded_by_label', 'recorded_by_label_source'];
 
 function setCookies(response: Injected): string[] {
   const raw = response.headers['set-cookie'];
@@ -92,9 +96,15 @@ function contractInquiries(read: HostedInquiriesRead): InquiriesRead {
   return {
     v: read.v, case_id: read.case_id,
     inquiries: read.inquiries.map((inquiry) => {
-      const { recorded_by_label: _inquiryLabel, synthesis, ...contract } = inquiry;
+      const {
+        recorded_by_label: _inquiryLabel, recorded_by_label_source: _inquirySource,
+        synthesis, ...contract
+      } = inquiry;
       if (!synthesis) return { ...contract, synthesis: null };
-      const { recorded_by_label: _synthesisLabel, ...contractSynthesis } = synthesis;
+      const {
+        recorded_by_label: _synthesisLabel, recorded_by_label_source: _synthesisSource,
+        ...contractSynthesis
+      } = synthesis;
       return { ...contract, synthesis: contractSynthesis };
     }),
   };
@@ -234,17 +244,20 @@ test('P16C hosted inquiry labels: exact recorded authors carry display labels wi
       assert.equal(listed.inquiries.length, 1);
       const inquiry = listed.inquiries[0]!;
       assert.deepEqual(Object.keys(inquiry).sort(),
-        [...CLOSED_INQUIRY_KEYS, 'recorded_by_label'].sort());
+        [...CLOSED_INQUIRY_KEYS, ...HOSTED_AUTHOR_KEYS].sort());
       assert.equal(inquiry.inquiry_id, created.inquiry_id);
       assert.equal(inquiry.recorded_by, authorMe.principal_id);
       assert.equal(inquiry.recorded_at, created.recorded_at);
       assert.equal(inquiry.status, 'synthesized');
       assert.deepEqual(inquiry.questions, created.questions);
       assert.equal(inquiry.recorded_by_label, 'Ava A');
+      assert.equal(inquiry.recorded_by_label_source, 'profile');
       assert.ok(inquiry.synthesis);
       assert.deepEqual(Object.keys(inquiry.synthesis).sort(),
-        [...CLOSED_SYNTHESIS_KEYS, 'recorded_by_label'].sort());
-      assert.deepEqual(inquiry.synthesis, { ...synthesis, recorded_by_label: 'Owen O' });
+        [...CLOSED_SYNTHESIS_KEYS, ...HOSTED_AUTHOR_KEYS].sort());
+      assert.deepEqual(inquiry.synthesis, {
+        ...synthesis, recorded_by_label: 'Owen O', recorded_by_label_source: 'profile',
+      });
       assert.deepEqual(listed.labels, {
         [authorMe.principal_id]: 'Ava A',
         [ownerMe.principal_id]: 'Owen O',
@@ -290,8 +303,10 @@ test('P16C hosted inquiry labels: exact recorded authors carry display labels wi
       assert.equal(afterRename.inquiries[0]?.recorded_by, authorMe.principal_id);
       assert.equal(afterRename.inquiries[0]?.recorded_at, created.recorded_at);
       assert.equal(afterRename.inquiries[0]?.recorded_by_label, 'Ava Night');
+      assert.equal(afterRename.inquiries[0]?.recorded_by_label_source, 'profile');
       assert.equal(afterRename.inquiries[0]?.synthesis?.recorded_by, ownerMe.principal_id);
       assert.equal(afterRename.inquiries[0]?.synthesis?.recorded_by_label, 'Owen O');
+      assert.equal(afterRename.inquiries[0]?.synthesis?.recorded_by_label_source, 'profile');
       assert.deepEqual(afterRename.labels, {
         [authorMe.principal_id]: 'Ava Night',
         [ownerMe.principal_id]: 'Owen O',
@@ -323,8 +338,10 @@ test('P16C hosted inquiry labels: exact recorded authors carry display labels wi
         assert.equal(Object.hasOwn(manualBody, 'labels'), false);
         assert.equal(manualBody.inquiries.length, 1);
         assert.equal(Object.hasOwn(manualBody.inquiries[0]!, 'recorded_by_label'), false);
+        assert.equal(Object.hasOwn(manualBody.inquiries[0]!, 'recorded_by_label_source'), false);
         assert.ok(manualBody.inquiries[0]!.synthesis);
         assert.equal(Object.hasOwn(manualBody.inquiries[0]!.synthesis!, 'recorded_by_label'), false);
+        assert.equal(Object.hasOwn(manualBody.inquiries[0]!.synthesis!, 'recorded_by_label_source'), false);
         assert.deepEqual(manualBody, listedContract);
       } finally {
         await manual.close();
@@ -463,6 +480,7 @@ test('P16C hosted inquiry labels: unknown or missing authors keep honest fallbac
       assert.ok(legacy);
       assert.equal(legacy.recorded_by, automatedId);
       assert.equal(legacy.recorded_by_label, fallbackMemberLabel(automatedId));
+      assert.equal(legacy.recorded_by_label_source, 'fallback');
       assert.equal(legacy.recorded_at, legacyRecordedAt);
       assert.equal(legacy.status, 'pending');
       assert.deepEqual(legacy.questions.map((question) => question.question_id), legacyQuestionIds);
@@ -472,8 +490,10 @@ test('P16C hosted inquiry labels: unknown or missing authors keep honest fallbac
       assert.ok(namelessInquiry);
       assert.equal(namelessInquiry.recorded_by, namelessMe.principal_id);
       assert.equal(namelessInquiry.recorded_by_label, fallbackMemberLabel(namelessMe.principal_id));
+      assert.equal(namelessInquiry.recorded_by_label_source, 'fallback');
       assert.equal(namelessInquiry.synthesis?.recorded_by, ownerMe.principal_id);
       assert.equal(namelessInquiry.synthesis?.recorded_by_label, 'Opal O');
+      assert.equal(namelessInquiry.synthesis?.recorded_by_label_source, 'profile');
       for (const secret of [
         ownerUser.email, ownerUser.subject, namelessUser.email, namelessUser.subject,
         viewerUser.email, viewerUser.subject,
@@ -492,6 +512,8 @@ test('P16C hosted inquiry labels: unknown or missing authors keep honest fallbac
       assert.ok(afterLossInquiry);
       assert.equal(afterLossInquiry.synthesis?.recorded_by, ownerMe.principal_id);
       assert.equal(afterLossInquiry.synthesis?.recorded_by_label, fallbackMemberLabel(ownerMe.principal_id));
+      assert.equal(afterLossInquiry.synthesis?.recorded_by_label_source, 'fallback');
+      assert.equal(afterLossInquiry.recorded_by_label_source, 'fallback');
       assert.equal(afterLossInquiry.synthesis?.recorded_at, synthesized.json<ContractInquirySynthesis>().recorded_at);
       assert.equal(afterLoss.labels[ownerMe.principal_id], fallbackMemberLabel(ownerMe.principal_id));
       assert.equal(afterLoss.labels[namelessMe.principal_id], fallbackMemberLabel(namelessMe.principal_id));
@@ -528,6 +550,233 @@ test('P16C hosted inquiry labels: unknown or missing authors keep honest fallbac
         });
       assert.ok(Value.Check(InquiryView, otherStarted));
       const isolated = await get(`/api/v1/cases/${otherLabCase.case_id}/inquiries`, viewer);
+      assert.equal(isolated.statusCode, 404, isolated.body);
+      assert.match(String(isolated.headers['content-type'] ?? ''), /^application\/json\b/i);
+      assert.equal(isolated.headers['cache-control'], 'no-store');
+      assert.deepEqual(isolated.json(), { error: 'case_not_found' });
+      assert.equal(isolated.body.includes(otherStarted.inquiry_id), false);
+      assert.equal(isolated.body.includes('outsider'), false);
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P16C hosted inquiry label provenance: a saved display name equal to the generated fallback differs from a genuinely unnamed author', async () => {
+  await disposableLab(async (store, pool: Pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: true,
+    });
+    try {
+      // Two fictional subjects whose generated principal ids share the same
+      // first four suffix characters, so both generated fallback labels are
+      // identical ("Analyst 7868") whether or not a profile name is saved.
+      const ownerUser: VerifiedZoltraUser = {
+        subject: 'zoltra-provenance-owner-1', email: 'quinn.provenance@zoltra.test',
+        email_verified: true, givenName: 'Quinn', familyName: 'Owner',
+      };
+      const savedUser: VerifiedZoltraUser = {
+        subject: 'zoltra-provenance-subject-133', email: 'saved.provenance@zoltra.test',
+        email_verified: true,
+      };
+      const unnamedUser: VerifiedZoltraUser = {
+        subject: 'zoltra-provenance-subject-187', email: 'unnamed.provenance@zoltra.test',
+        email_verified: true,
+      };
+      const owner = await signIn(hosted, provider, ownerUser);
+      const saved = await signIn(hosted, provider, savedUser);
+      const unnamed = await signIn(hosted, provider, unnamedUser);
+      const meOf = async (cookie: string) => {
+        const response = await hosted.inject({ method: 'GET', url: '/api/v1/me', headers: { cookie } });
+        assert.equal(response.statusCode, 200, response.body);
+        return response.json<{ principal_id: string; role: string; display_name: string }>();
+      };
+      const ownerMe = await meOf(owner);
+      const savedMe = await meOf(saved);
+      const unnamedMe = await meOf(unnamed);
+      assert.equal(ownerMe.display_name, 'Quinn O');
+      assert.notEqual(savedMe.principal_id, unnamedMe.principal_id);
+      const fallbackLabel = fallbackMemberLabel(savedMe.principal_id);
+      assert.equal(fallbackLabel, fallbackMemberLabel(unnamedMe.principal_id));
+      assert.equal(savedMe.display_name, fallbackLabel);
+      assert.equal(unnamedMe.display_name, fallbackLabel);
+
+      // The ordinary profile editor saves the exact generated fallback text as
+      // this member's display name. The label text is unchanged, but it is now
+      // a saved profile name rather than a generated stand-in.
+      const patched = await hosted.inject({
+        method: 'PATCH', url: '/api/v1/me', headers: { cookie: saved },
+        payload: { display_name: fallbackLabel },
+      });
+      assert.equal(patched.statusCode, 200, patched.body);
+      const patchedMe = patched.json<{ display_name: string; display_name_override: string | null }>();
+      assert.equal(patchedMe.display_name, fallbackLabel);
+      assert.equal(patchedMe.display_name_override, fallbackLabel);
+
+      const get = (url: string, cookie?: string) => hosted.inject({
+        method: 'GET', url, headers: cookie ? { cookie } : {},
+      });
+      const post = (url: string, cookie: string | null, payload: unknown) => hosted.inject({
+        method: 'POST', url, headers: cookie ? { cookie } : {}, payload: payload as Record<string, unknown>,
+      });
+
+      const obsA = await store.ingest(connector, disputeRecord('inquiry-provenance-a-1', 'INV-PROV-A'));
+      const obsB = await store.ingest(connector, disputeRecord('inquiry-provenance-b-1', 'INV-PROV-B'));
+      const openedA = await post('/api/v1/cases', owner, {
+        v: '1.0', request_id: 'provenance-open-a', evidence_ref: obsA.ref,
+      });
+      assert.equal(openedA.statusCode, 201, openedA.body);
+      const caseA = openedA.json<{ case_id: string }>();
+      const openedB = await post('/api/v1/cases', owner, {
+        v: '1.0', request_id: 'provenance-open-b', evidence_ref: obsB.ref,
+      });
+      assert.equal(openedB.statusCode, 201, openedB.body);
+      const caseB = openedB.json<{ case_id: string }>();
+
+      // Case A: the saved-name member records the inquiry; the genuinely unnamed
+      // member records the synthesis. Both labels are the same text.
+      const startedA = await post(`/api/v1/cases/${caseA.case_id}/inquiries`, saved, {
+        v: '1.0', request_id: 'provenance-start-a', case_id: caseA.case_id,
+        questions: [
+          { question_id: 'q-prov-a1', question: 'What does the saved-name author record first?' },
+          { question_id: 'q-prov-a2', question: 'What does the saved-name author leave uncertain second?' },
+        ],
+      });
+      assert.equal(startedA.statusCode, 200, startedA.body);
+      const createdA = startedA.json<ContractInquiry>();
+      assert.ok(Value.Check(InquiryView, createdA));
+      assert.equal(createdA.recorded_by, savedMe.principal_id);
+      const synthesisA = await post(`/api/v1/inquiries/${createdA.inquiry_id}/synthesis`, unnamed, {
+        v: '1.0', request_id: 'provenance-synth-a', inquiry_id: createdA.inquiry_id,
+        case_id: caseA.case_id, case_refs: createdA.case_refs,
+        question_ids: ['q-prov-a1', 'q-prov-a2'],
+        synthesis: 'Read-only synthesis recorded by the unnamed member for provenance proof.',
+      });
+      assert.equal(synthesisA.statusCode, 200, synthesisA.body);
+      assert.equal(synthesisA.json<ContractInquirySynthesis>().recorded_by, unnamedMe.principal_id);
+
+      // Case B: the unnamed member records the inquiry; the saved-name member
+      // records the synthesis, so both roles are covered in both directions.
+      const startedB = await post(`/api/v1/cases/${caseB.case_id}/inquiries`, unnamed, {
+        v: '1.0', request_id: 'provenance-start-b', case_id: caseB.case_id,
+        questions: [
+          { question_id: 'q-prov-b1', question: 'What does the unnamed author record first?' },
+          { question_id: 'q-prov-b2', question: 'What does the unnamed author leave uncertain second?' },
+        ],
+      });
+      assert.equal(startedB.statusCode, 200, startedB.body);
+      const createdB = startedB.json<ContractInquiry>();
+      assert.ok(Value.Check(InquiryView, createdB));
+      assert.equal(createdB.recorded_by, unnamedMe.principal_id);
+      const synthesisB = await post(`/api/v1/inquiries/${createdB.inquiry_id}/synthesis`, saved, {
+        v: '1.0', request_id: 'provenance-synth-b', inquiry_id: createdB.inquiry_id,
+        case_id: caseB.case_id, case_refs: createdB.case_refs,
+        question_ids: ['q-prov-b1', 'q-prov-b2'],
+        synthesis: 'Read-only synthesis recorded by the saved-name member for provenance proof.',
+      });
+      assert.equal(synthesisB.statusCode, 200, synthesisB.body);
+      assert.equal(synthesisB.json<ContractInquirySynthesis>().recorded_by, savedMe.principal_id);
+
+      const listedAResponse = await get(`/api/v1/cases/${caseA.case_id}/inquiries`, owner);
+      assert.equal(listedAResponse.statusCode, 200, listedAResponse.body);
+      assert.equal(listedAResponse.headers['cache-control'], 'no-store');
+      const listedA = listedAResponse.json<HostedInquiriesRead>();
+      assert.ok(Value.Check(InquiriesRead, contractInquiries(listedA)));
+      assert.deepEqual(Object.keys(listedA).sort(), ['case_id', 'inquiries', 'labels', 'v']);
+      assert.equal(listedA.inquiries.length, 1);
+      const inquiryA = listedA.inquiries[0]!;
+      assert.deepEqual(Object.keys(inquiryA).sort(),
+        [...CLOSED_INQUIRY_KEYS, ...HOSTED_AUTHOR_KEYS].sort());
+      assert.equal(inquiryA.recorded_by, savedMe.principal_id);
+      assert.equal(inquiryA.recorded_by_label, fallbackLabel);
+      assert.equal(inquiryA.recorded_by_label_source, 'profile');
+      assert.ok(inquiryA.synthesis);
+      assert.deepEqual(Object.keys(inquiryA.synthesis).sort(),
+        [...CLOSED_SYNTHESIS_KEYS, ...HOSTED_AUTHOR_KEYS].sort());
+      assert.equal(inquiryA.synthesis.recorded_by, unnamedMe.principal_id);
+      assert.equal(inquiryA.synthesis.recorded_by_label, fallbackLabel);
+      assert.equal(inquiryA.synthesis.recorded_by_label_source, 'fallback');
+      assert.equal(inquiryA.recorded_by_label, inquiryA.synthesis.recorded_by_label);
+      assert.notEqual(inquiryA.recorded_by_label_source, inquiryA.synthesis.recorded_by_label_source);
+      assert.deepEqual(listedA.labels, {
+        [savedMe.principal_id]: fallbackLabel,
+        [unnamedMe.principal_id]: fallbackLabel,
+      });
+      for (const secret of [
+        ownerUser.email, ownerUser.subject, savedUser.email, savedUser.subject,
+        unnamedUser.email, unnamedUser.subject,
+      ]) {
+        assert.equal(listedAResponse.body.includes(secret), false, secret);
+      }
+
+      const listedBResponse = await get(`/api/v1/cases/${caseB.case_id}/inquiries`, owner);
+      assert.equal(listedBResponse.statusCode, 200, listedBResponse.body);
+      assert.equal(listedBResponse.headers['cache-control'], 'no-store');
+      const listedB = listedBResponse.json<HostedInquiriesRead>();
+      assert.ok(Value.Check(InquiriesRead, contractInquiries(listedB)));
+      assert.equal(listedB.inquiries.length, 1);
+      const inquiryB = listedB.inquiries[0]!;
+      assert.equal(inquiryB.recorded_by, unnamedMe.principal_id);
+      assert.equal(inquiryB.recorded_by_label, fallbackLabel);
+      assert.equal(inquiryB.recorded_by_label_source, 'fallback');
+      assert.ok(inquiryB.synthesis);
+      assert.equal(inquiryB.synthesis.recorded_by, savedMe.principal_id);
+      assert.equal(inquiryB.synthesis.recorded_by_label, fallbackLabel);
+      assert.equal(inquiryB.synthesis.recorded_by_label_source, 'profile');
+      assert.equal(inquiryB.recorded_by_label, inquiryB.synthesis.recorded_by_label);
+      assert.notEqual(inquiryB.recorded_by_label_source, inquiryB.synthesis.recorded_by_label_source);
+
+      // Removing the saved profile row keeps the generated label text but flips
+      // provenance to "fallback" for both entries written by that member.
+      await pool.query('DELETE FROM hosted_profiles WHERE lab_id=$1 AND principal_id=$2',
+        [HOSTED_LAB, savedMe.principal_id]);
+      const lostAResponse = await get(`/api/v1/cases/${caseA.case_id}/inquiries`, owner);
+      assert.equal(lostAResponse.statusCode, 200, lostAResponse.body);
+      const lostA = lostAResponse.json<HostedInquiriesRead>().inquiries[0]!;
+      assert.equal(lostA.recorded_by, savedMe.principal_id);
+      assert.equal(lostA.recorded_by_label, fallbackLabel);
+      assert.equal(lostA.recorded_by_label_source, 'fallback');
+      const lostBResponse = await get(`/api/v1/cases/${caseB.case_id}/inquiries`, owner);
+      assert.equal(lostBResponse.statusCode, 200, lostBResponse.body);
+      const lostB = lostBResponse.json<HostedInquiriesRead>().inquiries[0]!;
+      assert.ok(lostB.synthesis);
+      assert.equal(lostB.synthesis.recorded_by, savedMe.principal_id);
+      assert.equal(lostB.synthesis.recorded_by_label, fallbackLabel);
+      assert.equal(lostB.synthesis.recorded_by_label_source, 'fallback');
+
+      // Another lab's recorded inquiry is not readable from this lab session and
+      // exposes no foreign inquiry id or principal.
+      const otherLabObs = await store.ingest(
+        { labId: 'other-lab', connectorId: 'stub' },
+        disputeRecord('inquiry-provenance-other-lab-1', 'INV-PROV-OTHERLAB'));
+      const otherLabCase = await store.changeCase(
+        { labId: 'other-lab', principalId: 'outsider' },
+        { v: '1.0', request_id: 'provenance-other-lab-open', evidence_ref: otherLabObs.ref });
+      const otherLabInquiries = new Inquiries({
+        pool, aresLabId: 'other-lab',
+        child: {
+          async run(task) {
+            return {
+              v: '1.0', lab_id: 'other-lab', inquiry_id: task.inquiry_id,
+              question_id: task.question_id, evidence_refs: [task.case_refs[0]],
+              finding: 'Read-only summary of the other lab stored record.',
+              uncertainty: 'Other lab fixture record only.',
+            };
+          },
+        },
+      });
+      const otherStarted = await otherLabInquiries.start(
+        { labId: 'other-lab', principalId: 'outsider' }, {
+          v: '1.0', request_id: 'provenance-other-lab-start', case_id: otherLabCase.case_id,
+          questions: [
+            { question_id: 'q-prov-other-a', question: 'What does the other lab record show first?' },
+            { question_id: 'q-prov-other-b', question: 'What does the other lab record leave open second?' },
+          ],
+        });
+      assert.ok(Value.Check(InquiryView, otherStarted));
+      const isolated = await get(`/api/v1/cases/${otherLabCase.case_id}/inquiries`, owner);
       assert.equal(isolated.statusCode, 404, isolated.body);
       assert.match(String(isolated.headers['content-type'] ?? ''), /^application\/json\b/i);
       assert.equal(isolated.headers['cache-control'], 'no-store');

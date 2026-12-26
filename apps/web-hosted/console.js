@@ -3626,6 +3626,7 @@ function findingChanges(finding, before) {
 // and a system's record can't be taken for each other.
 const VOICES = {
   record: 'Source record', erp: 'ERP', ares: 'ARES', check: 'ARES check', person: 'Analyst', zoltra: 'Zoltra', auto: 'Automated', reply: 'Customer reply',
+  unnamed: 'No name saved', unknown: 'Author unknown',
 };
 
 function showEntry(node) {
@@ -4018,18 +4019,37 @@ function zoltraEvents({ item, turns, obligation }) {
   });
 }
 
-function inquiryEvents({ item, inquiries }, person) {
+// Who recorded an inquiry or its conclusion, from that entry's own author. The
+// case owner and the other entry's author are never used in its place. Only the
+// server knows if a label is a saved name or a stand-in, because the two can read
+// the same. If it doesn't say, the author is unknown and no name is shown.
+function recordedAuthor(entry) {
+  const name = entry.recorded_by_label;
+  const source = name ? entry.recorded_by_label_source : null;
+  const quiet = (text) => el('p', { class: 'row-sub', text });
+  if (source === 'profile') return { name, voice: 'person', note: null };
+  if (source === 'fallback') {
+    return { name, voice: 'unnamed', note: quiet(`No name is saved for this author. "${name}" is a stand-in, so it doesn't show who this was, or whether it was a person.`) };
+  }
+  return { name: 'An unknown author', voice: 'unknown', note: quiet("ARES couldn't confirm who recorded this.") };
+}
+
+function inquiryEvents({ item, inquiries }) {
   return (inquiries || []).flatMap((inquiry) => {
     const id = `event-inquiry-${inquiry.inquiry_id}`;
     const questions = Array.isArray(inquiry.questions) ? inquiry.questions : [];
-    const asked = { id, at: inquiry.recorded_at, voice: 'person', title: `${person(inquiry.recorded_by)} asked ${questions.length === 1 ? '1 question' : `${questions.length} questions`}`, body: [
+    const asker = recordedAuthor(inquiry);
+    const asked = { id, at: inquiry.recorded_at, voice: asker.voice, title: `${asker.name} asked ${questions.length === 1 ? '1 question' : `${questions.length} questions`}`, body: [
+      asker.note,
       questions.map((question) => el('p', { text: `${question.question}${question.result ? '' : question.rejection ? (question.rejection.reason === 'child_error' ? ' The answer failed.' : ` No answer was accepted (${plainText(question.rejection.reason)}).`) : ' No answer yet.'}` }))] };
     const answers = questions.map((question, index) => (question.result ? { id: `${id}-${index}`, near: inquiry.recorded_at, voice: 'auto', title: `Answer: ${question.question}`, body: [
       el('p', { class: 'row-sub', text: "Shown with its question. The record doesn't say when it was answered, or whether Zoltra or ARES itself wrote it." }),
       statement([['Answer', question.result.finding], ['Not sure about', question.result.uncertainty],
         ['Based on', citeLine(question.result.evidence_refs, `${inquiry.inquiry_id}-${index}`, item.evidence_refs)]])] } : null)).filter(Boolean);
     const { synthesis } = inquiry;
-    return [asked, ...answers, synthesis ? { id: `${id}-end`, at: synthesis.recorded_at, voice: 'person', title: `${person(synthesis.recorded_by)} wrote a conclusion from the answers`, body: [
+    const writer = synthesis ? recordedAuthor(synthesis) : null;
+    return [asked, ...answers, synthesis ? { id: `${id}-end`, at: synthesis.recorded_at, voice: writer.voice, title: `${writer.name} wrote a conclusion from the answers`, body: [
+      writer.note,
       el('blockquote', { class: 'note-text', text: synthesis.synthesis }),
       statement([['Covers', questions.filter((question) => (synthesis.question_ids || []).includes(question.question_id)).map((question) => el('p', { text: question.question }))],
         ['Based on', citeLine(synthesis.case_refs, `${inquiry.inquiry_id}-end`, item.evidence_refs)]])] } : null].filter(Boolean);
@@ -4199,7 +4219,7 @@ function timelineSection(input, control) {
         event.body));
   };
   const events = [...refs.map(recordEvent), ...changeEvents(input), ...actionEvents(input, person),
-    ...findingEvents(input, person), ...handoffEvents(input, person), ...zoltraEvents(input), ...inquiryEvents(input, person)];
+    ...findingEvents(input, person), ...handoffEvents(input, person), ...zoltraEvents(input), ...inquiryEvents(input)];
   for (const event of events) event.node = draw(event);
   // Three or more good checks with nothing between them share one entry.
   const folds = new Map();

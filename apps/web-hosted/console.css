@@ -100,6 +100,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .strip { position: sticky; top: 52px; z-index: 30; display: flex; align-items: center; gap: 12px; height: 32px; padding: 0 20px; border-bottom: 1px solid var(--rule); background: var(--ground); color: var(--muted); font-size: 12px; line-height: 16px; }
 .strip-facts { flex: 1; min-width: 0; display: flex; gap: 16px; overflow: hidden; white-space: nowrap; }
 .strip-facts > * { flex: none; }
+.strip-facts > .strip-contact { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .strip-facts > a { color: var(--second); font-weight: 600; }
 .strip-facts .danger { color: var(--danger); }
 .strip-facts .warn { color: var(--caution); }
@@ -641,6 +642,16 @@ h1:focus, h2:focus { outline: none; }
 .side-item { padding: 8px 16px; font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
 .side-item + .side-item { border-top: 1px solid var(--rule); }
 .side-item .row-sub { margin: 0; }
+.source-item .row-title { display: inline; margin-right: 6px; }
+.sources-rest { border-top: 1px solid var(--rule); }
+.sources-rest > summary { padding: 8px 16px; color: var(--second); font-size: 13px; line-height: 18px; cursor: pointer; }
+#shift-active { border-bottom: 1px solid var(--rule); }
+.q-preview .zoltra-now .side-item { padding: 0; border: 0; }
+.q-preview .zoltra-now .side-item + .side-item { margin-top: 8px; }
+#queue-rest ul { margin: 6px 0 0; padding: 0; list-style: none; }
+#queue-rest li + li { margin-top: 4px; }
+#queue-rest summary { cursor: pointer; }
+.q-cell > .sim-mark { display: inline-block; width: max-content; line-height: 16px; }
 .shift-side .empty, .case-side .empty { padding: 10px 16px; font-size: 13px; line-height: 18px; }
 .work-line { display: grid; grid-template-columns: 44px 168px minmax(0, 1fr); align-items: baseline; gap: 12px; padding: 8px 16px; font-size: 13px; line-height: 18px; }
 .work-line + .work-line { border-top: 1px solid var(--rule); }
@@ -807,6 +818,8 @@ h1:focus, h2:focus { outline: none; }
   .section .state-link, .side-item a, .row a.row-title { display: inline-flex; align-items: center; }
   .decide-facts .state-link, .handoff-notes .state-link { display: inline-flex; align-items: center; min-height: 44px; }
   .work-line { min-height: 44px; align-items: center; }
+  .sources-rest > summary, #queue-rest summary { min-height: 44px; padding-top: 13px; padding-bottom: 13px; }
+  #queue-rest .link { display: inline-flex; align-items: center; min-height: 44px; }
   .form input:not([type="checkbox"], [type="radio"]), .form select, .row-actions input { min-height: 44px; }
   .form .check { min-height: 44px; }
   .inline-form :is(select, input:not([type="checkbox"], [type="radio"])), .table-controls input { min-height: 44px; width: 100%; }

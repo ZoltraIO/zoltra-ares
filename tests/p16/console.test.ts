@@ -20,6 +20,8 @@ const words = {
   whenAgo: (at: string) => at, formatTime: (at: string) => at, agoText: () => '1h ago',
   plainText: (text: string) => text, capitalize: (text: string) => text,
 };
+const between = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+const sourceWords = () => vm.runInNewContext(`${between('const SOURCE_WORDS = {', '// Why the last try')}${between('const FAILURE_WORDS = {', '// Four separate facts')}({ SOURCE_WORDS, FAILURE_WORDS })`) as object;
 const NOW = Date.parse('2026-12-24T12:00:00Z');
 const LEVELS = ['informational', 'low', 'medium', 'high', 'critical'];
 
@@ -240,9 +242,7 @@ test('simulated episodes never count as work that needs someone', () => {
 });
 
 test('a source read and the newest record about an item are separate facts', () => {
-  const start = source.indexOf('const SOURCE_WORDS = {');
-  const { SOURCE_WORDS } = vm.runInNewContext(`${source.slice(start, source.indexOf(';\n', start) + 1)}({ SOURCE_WORDS })`) as { SOURCE_WORDS: object };
-  const say = (status: object, newest?: string | null) => take(['sourceFreshness'], { ...words, SOURCE_WORDS, state: { status } }).sourceFreshness!('erp', newest) as string;
+  const say = (status: object, newest?: string | null) => take(['sourceFacts', 'sourceFreshness'], { ...words, ...sourceWords(), state: { status } }).sourceFreshness!('erp', newest) as string;
   const read = (state: string, at: string | null) => ({ at: 1, sources: { sources: [{ source: 'erp', state, source_read_at: at }] } });
   // An old record on a source read just now is quiet, not stale.
   assert.equal(say(read('fresh', 'NOW'), 'OLD'), 'erp: current, last read NOW. Newest record about this item came in OLD.');
@@ -338,4 +338,90 @@ test('Standing authority shows an invoice target only for invoice work or a gran
   const effect = (about: boolean | null) => page.businessEffect!({}, {}, { kind: 'none' }, about);
   assert.equal(effect(true), 'No hold from this case is stopping payment.');
   assert.doesNotMatch(`${effect(false)} ${effect(null)}`, /hold|payment|invoice/);
+});
+
+test('last good read, failed try, last event and worker run stay four separate facts', () => {
+  const { sourceFacts, sourcesWords, workerFact } = take(['sourceFacts', 'sourcesWords', 'workerFact'], { ...words, ...sourceWords() });
+  const entry = (change: object = {}) => ({ source: 'erp', state: 'fresh', source_read_at: 'READ', last_attempt_at: 'READ', last_error: null, last_event_at: 'EVENT', ...change });
+  const of = (change?: object) => ({ ...(sourceFacts!(entry(change)) as object) }) as { word: string; failing: boolean; read: string; failure: string; event: string; tone: string };
+  // Quiet: read just now, nothing ever arrived.
+  assert.deepEqual(of({ last_event_at: null }), { failing: false, word: 'Current', tone: '', read: 'READ', failure: '', event: 'none stored' });
+  // A failure after a recent good read is not hidden by the server still calling it fresh.
+  const failed = of({ last_attempt_at: 'TRY', last_error: 'source_unreachable' });
+  assert.deepEqual([failed.word, failed.tone, failed.read, failed.event], ['Last try failed', 'warn-text', 'READ', 'EVENT']);
+  assert.match(failed.failure, /^TRY, because ARES couldn't reach it$/);
+  assert.equal(of({ state: 'unknown', source_read_at: null, last_error: 'source_timeout' }).word, 'No confirmed read, last try failed');
+  assert.match(of({ last_error: 'something_new' }).failure, /doesn't know/);
+  // A field the server never sent is not "none".
+  assert.equal(of({ last_event_at: undefined }).event, 'not reported');
+  const strip = (...sources: object[]) => ({ ...(sourcesWords!({ sources }) as object) });
+  assert.deepEqual(strip(entry(), entry({ last_error: 'source_timeout' })), { text: '1 source failing, 1 of 2 current', tone: 'warn' });
+  assert.deepEqual(strip(entry(), entry({ last_event_at: null })), { text: '2 of 2 sources current', tone: '' });
+  const worker = (value: unknown) => (workerFact!(value) as { text: string }).text;
+  assert.match(worker({ worker: { last_run_at: 'RUN', last_result: 'ok' } }), /last ran RUN\.$/);
+  assert.match(worker({ worker: { last_run_at: 'RUN', last_result: 'error' } }), /that run failed/);
+  assert.match(worker({ worker: { last_run_at: null, last_result: null } }), /No run .* recorded/);
+  assert.match(worker(null), /couldn't be checked/);
+});
+
+test("Zoltra's open work is refused whole when it can't be trusted, and an unread list is never an empty one", () => {
+  const states = vm.runInNewContext(`${between('const TURN_STATES = [', 'function activeOf(')}({ TURN_STATES })`) as object;
+  const { activeOf } = take(['activeOf'], { ...states, Number });
+  const turn = { turn_id: 't', kind: 'observe', state: 'running', case_ids: ['a'], evidence_refs: ['r'] };
+  const inquiry = { inquiry_id: 'i', case_id: 'a', evidence_refs: ['r'], questions_pending: 0, questions_total: 2 };
+  const of = (turns: unknown, inquiries: unknown = [], ok = true) => activeOf!({ ok, data: { turns, inquiries } }) as { turns: unknown[]; inquiries: unknown[] } | null;
+  assert.deepEqual([of([])!.turns.length, of([])!.inquiries.length], [0, 0]);
+  assert.equal(of([turn], [inquiry])!.turns.length, 1);
+  for (const bad of [of([], [], false), of(undefined), of([], null), of([{ ...turn, state: 'odd' }]), of([], [{ ...inquiry, questions_pending: null }]), activeOf!(null), activeOf!({ ok: true, data: '' })]) assert.equal(bad, null);
+  // A private chat turn must never reach shared work, even if a server sent one.
+  assert.equal(of([turn, { ...turn, kind: 'message' }]), null);
+});
+
+test('open work is placed only by its exact case links, and counted once per listed case', () => {
+  const { handlingOf } = take(['handlingOf'], {}) as { handlingOf: (...args: unknown[]) => unknown };
+  const turn = (turn_id: string, case_ids: string[], state = 'running') => ({ turn_id, case_id: case_ids.length === 1 ? case_ids[0] : null, case_ids, state });
+  const got = handlingOf({ turns: [turn('one', ['a']), turn('two', ['a', 'b'], 'failed'), turn('none', []), turn('closed', ['z']), turn('bad', ['c'], 'failed')], inquiries: [{ inquiry_id: 'q', case_id: 'b' }] }, new Set(['a', 'b', 'c', 'd'])) as
+    { cases: Map<string, { turns: Array<{ turn_id: string }>; inquiries: unknown[] }>; rest: Array<{ entry: { turn_id: string } }>; failed: number; open: number };
+  assert.deepEqual([...got.cases.keys()], ['a', 'b', 'c']);
+  assert.deepEqual([...got.cases.get('a')!.turns].map((each) => each.turn_id), ['one', 'two']);
+  assert.deepEqual([...got.rest].map((each) => each.entry.turn_id), ['none', 'closed']);
+  // Only a case with nothing but failures counts as failed.
+  assert.deepEqual([got.open, got.failed], [2, 1]);
+});
+
+test('asked, reached, running, lost and failed reviews read differently, and a rejected answer is not an answer', () => {
+  const { turnWork, inquiryWork } = take(['turnWork', 'inquiryWork'], { ...words });
+  const turn = (change: object) => (turnWork!({ state: 'running', connection: 'connected', checked_at: 'C', started_at: 'S', case_ids: ['a'], error_code: null, cancel_requested: false, ...change }) as { label: string; text: string; when: string });
+  assert.equal(turn({}).label, 'Reviewing');
+  assert.equal(turn({ connection: 'disconnected' }).label, 'No contact');
+  assert.equal(turn({ state: 'accepted' }).label, 'Accepted');
+  assert.equal(turn({ cancel_requested: true }).label, 'Stopping');
+  assert.deepEqual([turn({ state: 'pending', connection: 'unknown', checked_at: null }).label, turn({ state: 'pending', connection: 'unknown' }).label], ['Not started', 'Unknown']);
+  const failed = turn({ state: 'failed', connection: 'disconnected', error_code: 'defender_unavailable' });
+  assert.equal(failed.label, 'Review failed');
+  assert.match(failed.text, /defender_unavailable.*isn't running/);
+  assert.match(turn({ case_ids: ['a', 'b'] }).text, /covers 2 cases/);
+  const asked = (left: number, code: string | null) => inquiryWork!({ questions_pending: left, questions_total: 2, error_code: code, started_at: 'S' }) as { label: string; text: string };
+  assert.match(asked(1, null).text, /^1 of 2 questions has no result yet\.$/);
+  assert.equal(asked(0, 'child_error').label, 'No conclusion');
+  assert.match(asked(0, 'child_error').text, /recorded result, but no conclusion is written\. The latest rejected answer: child_error\.$/);
+  assert.doesNotMatch(asked(0, 'child_error').text, /answered/);
+});
+
+test('a found case is marked simulated or unknown from the server field alone, and live only on a plain no', () => {
+  const start = source.indexOf('const typeWord = ');
+  const { typeWord } = vm.runInNewContext(`${source.slice(start, source.indexOf(';\n', start) + 1)}({ typeWord })`) as { typeWord: (value: unknown) => string };
+  assert.deepEqual([true, false, null, undefined, 'no'].map(typeWord), ['Simulated', '', 'Type unknown', 'Type unknown', 'Type unknown']);
+});
+
+test("one record that can't be read keeps its place and is never called live", () => {
+  const { takeRecord } = take(['takeRecord'], { String });
+  const row = { ref: 'abcdefgh-1', org_id: 'org-a', source: 'billing', native_invoice_id: 'PI-1', received_at: 'T' };
+  const got = takeRecord!(row) as { unread: boolean; native_id: string; subject: object };
+  assert.deepEqual([got.unread, got.native_id, { ...got.subject }], [true, 'abcdefgh', { org_id: 'org-a', source: 'billing', native_invoice_id: 'PI-1' }]);
+  const whole = { ...row, subject: { org_id: 'org-a' } };
+  assert.equal(takeRecord!(whole), whole);
+  const start = source.indexOf('const simulatedRecord = ');
+  const { simulatedRecord } = vm.runInNewContext(`${source.slice(start, source.indexOf(';\n', start) + 1)}({ simulatedRecord })`, { isSimulated: () => false }) as { simulatedRecord: (record: unknown) => boolean | null };
+  assert.deepEqual([simulatedRecord(got), simulatedRecord(whole)], [null, false]);
 });

@@ -350,7 +350,7 @@ test('Standing authority shows an invoice target only for invoice work or a gran
 });
 
 test('last good read, failed try, last event and worker run stay four separate facts', () => {
-  const { sourceFacts, sourcesWords, workerFact } = take(['sourceFacts', 'sourcesWords', 'workerFact'], { ...words, ...sourceWords() });
+  const { sourceFacts, sourcesWords, workerFact } = take(['sourceFacts', 'pastFailure', 'sourcesWords', 'workerFact'], { ...words, ...sourceWords() });
   const entry = (change: object = {}) => ({ source: 'erp', state: 'fresh', source_read_at: 'READ', last_attempt_at: 'READ', last_error: null, last_event_at: 'EVENT', ...change });
   const of = (change?: object) => ({ ...(sourceFacts!(entry(change)) as object) }) as { word: string; failing: boolean; read: string; failure: string; event: string; tone: string };
   // Quiet: read just now, nothing ever arrived.
@@ -371,6 +371,75 @@ test('last good read, failed try, last event and worker run stay four separate f
   assert.match(worker({ worker: { last_run_at: 'RUN', last_result: 'error' } }), /that run failed/);
   assert.match(worker({ worker: { last_run_at: null, last_result: null } }), /No run .* recorded/);
   assert.match(worker(null), /couldn't be checked/);
+});
+
+test('recovery is said only when a later good read proves it, and missing history is never called no failures', () => {
+  const { pastFailure, sourceRead } = take(['pastFailure', 'sourceRead', 'sourceFacts'], { ...words, ...sourceWords() });
+  const base = { source: 'erp', state: 'fresh', source_read_at: '2026-12-24T11:00:00.000Z', last_error: null, last_event_at: 'EVENT', last_failure_at: '2026-12-24T10:00:00.000Z', last_failure_reason: 'source_unreachable' };
+  const of = (change: object = {}) => ({ ...(pastFailure!({ ...base, ...change }) as object) }) as { kind: string; side: string; line: string };
+  assert.equal(of().kind, 'recovered');
+  assert.match(of().side, /^Recovered\. Last failed try: 2026-12-24T10:00:00\.000Z, because ARES couldn't reach it\. A later read succeeded\.$/);
+  // The same moment, no read or an earlier read proves nothing.
+  for (const at of [base.last_failure_at, null, '2026-12-24T09:00:00.000Z']) {
+    assert.equal(of({ source_read_at: at }).kind, 'unproven');
+    assert.doesNotMatch(of({ source_read_at: at }).side + of({ source_read_at: at }).line, /recovered|succeeded/i);
+  }
+  // A read that is old now did follow the failure, but the source isn't called recovered.
+  assert.equal(of({ state: 'stale' }).kind, 'old');
+  assert.doesNotMatch(of({ state: 'stale' }).side, /Recovered/);
+  // An active failure is one failure, not a second one in the past.
+  assert.deepEqual(of({ last_error: 'source_timeout' }), { kind: '', side: '', line: '' });
+  assert.deepEqual([of({ last_failure_at: null, last_failure_reason: null }).side, of({ last_failure_at: undefined }).side], ['Past failures: none recorded.', 'Past failures: not reported.']);
+  assert.match(of({ last_failure_reason: 'raw_code' }).side, /this page doesn't know/);
+  assert.doesNotMatch(of({ last_failure_reason: 'raw_code' }).side, /raw_code/);
+  assert.match(sourceRead!(base) as string, /^last good read .*; recovered after a failed try .*; last event EVENT$/);
+  assert.match(sourceRead!({ ...base, last_error: 'source_timeout', last_attempt_at: 'TRY' }) as string, /^last try failed TRY, because it took too long to answer; last good read [^;]*; last event EVENT$/);
+});
+
+test('case links come only from the entry with the exact record reference, and an unreadable entry is unknown', async () => {
+  const kase = (case_id: string) => ({ case_id, status: 'open', scope: { org_id: 'o', source: 'billing', native_invoice_id: 'PI-1' }, evidence_refs: ['other'], owner_display_name: 'Ann' });
+  const page = (list: unknown) => ({ observation_case_links: list });
+  let asked = '', answer: unknown = { ok: true, data: page([]) };
+  const { linksIn, readLinks, caseLabel } = take(['linksIn', 'readLinks', 'caseLabel', 'casesForRecord', 'sameItem'], { URLSearchParams, Map, Date, api: async (path: string) => { asked = path; if (answer === null) throw new Error('lost'); return answer; } });
+  const good = { ref: 'ref-1', opened_from: [], cited_by: [kase('a'), kase('b')] };
+  assert.deepEqual([...(linksIn!(page([good])) as Map<string, unknown>).keys()], ['ref-1']);
+  for (const bad of [undefined, null, {}, page(null), page([null]), page([{ ref: 'ref-1', opened_from: [] }]), page([{ ...good, cited_by: [{}] }])]) assert.equal((linksIn!(bad) as Map<string, unknown>).size, 0);
+  const record = { ref: 'ref-1', received_at: '2026-12-24T10:00:00.000Z', subject: { org_id: 'o', source: 'erp', native_invoice_id: 'PI-1' } };
+  const read = async (value: unknown) => { answer = value; return readLinks!(record); };
+  assert.equal(await read({ ok: true, data: page([good]) }), good);
+  assert.match(asked, /source=erp&item=PI-1&from=2026-12-24T10%3A00%3A00\.000Z&to=2026-12-24T10%3A00%3A00\.001Z$/);
+  // A longer or shorter reference, a failed read and an older server all mean unknown.
+  for (const value of [{ ok: true, data: page([{ ...good, ref: 'ref-12' }]) }, { ok: true, data: page([{ ...good, ref: 'ref-' }]) }, { ok: true, data: {} }, { ok: false, data: page([good]) }, null]) assert.equal(await read(value), null);
+  const label = (links: unknown, cases: unknown = []) => ({ ...(caseLabel!(record, cases, links) as object) }) as { label: string; under: string };
+  assert.deepEqual([label(good).label, label(good).under], ['No case', 'Cited by 2 cases']);
+  assert.equal(label(undefined).under, 'Cited: unknown');
+  assert.equal(label({ ...good, cited_by: [] }).under, '');
+  assert.equal(label({ ...good, opened_from: [kase('c')] }).label, 'Open case');
+  assert.equal(label(good, null).label, 'Unknown');
+});
+
+test('claiming stops when a citation is new to the reader or can no longer be checked', async () => {
+  const kase = (case_id: string) => ({ case_id });
+  const record = { ref: 'ref-1', subject: { native_invoice_id: 'PI-1' } };
+  const run = async (links: unknown, ...shown: unknown[]) => {
+    const did: string[] = [];
+    const { claimRecord } = take(['claimRecord'], { setNotice: (text: string | null) => { if (text) did.push(text); }, readRecord: async () => ({ record, entity: { cases: [] }, links }), casesForRecord: () => ({ own: [] }),
+      claimObservation: async () => { did.push('claimed'); }, repaintRecord: () => true, isEditableTarget: () => false, el: () => ({}), searchHash: () => '', state: { hunt: null }, document: { getElementById: () => ({ dataset: { page: 'search' }, append() {}, scrollIntoView() {}, focus() {} }) } });
+    await claimRecord!(record, {}, ...shown);
+    return did.join('|');
+  };
+  const none = { cited_by: [] }, one = { cited_by: [kase('a')] };
+  assert.equal(await run(none, none), 'claimed');
+  assert.equal(await run(one, one), 'claimed');
+  assert.match(await run(one, none), /^A case's shared finding cites this record, so no case was opened/);
+  assert.match(await run({ cited_by: [kase('a'), kase('b')] }, one), /cites this record, so no case was opened/);
+  assert.match(await run(null, none), /couldn't check whether .* so no case was opened/);
+  // The page already said it was unknown.
+  assert.equal(await run(null, null), 'claimed');
+  // Shift doesn't show citations, so any citation or a failed check stops there.
+  assert.match(await run(one), /no case was opened/);
+  assert.match(await run(null), /no case was opened/);
+  assert.equal(await run(none), 'claimed');
 });
 
 test("Zoltra's open work is refused whole when it can't be trusted, and an unread list is never an empty one", () => {
@@ -400,7 +469,7 @@ test('open work is placed only by its exact case links, and counted once per lis
 
 test('Hunt keeps the worker apart from the source poll when one source is picked', () => {
   type Node = { props: { id?: string; class?: string; text?: string } };
-  const { paintSources } = take(['paintSources', 'searchSources', 'sourceSummary', 'sourceRead', 'sourceFacts', 'workerFact'], { ...words, ...sourceWords(),
+  const { paintSources } = take(['paintSources', 'searchSources', 'sourceSummary', 'sourceRead', 'sourceFacts', 'pastFailure', 'workerFact'], { ...words, ...sourceWords(), recoveredIn: () => 0,
     el: (tag: string, props: object) => ({ tag, props }), splitFilter: (value: string) => value.split(':'), document: {} });
   const shown = (last_result: string, last_error: string | null) => {
     const box = { hidden: false, kids: [] as Node[], replaceChildren(...kids: Node[]) { this.kids = kids; } };
@@ -413,7 +482,7 @@ test('Hunt keeps the worker apart from the source poll when one source is picked
   assert.deepEqual([worker!.id, worker!.class, worker!.text], ['hunt-worker', '', 'Background worker last ran RUN.']);
   // A failed worker run doesn't change what is said about the source.
   const [good, failed] = shown('error', null);
-  assert.equal(good!.text, 'Source erp: last good read READ; last event EVENT.');
+  assert.equal(good!.text, 'Source erp: last good read READ; past failures not reported; last event EVENT.');
   assert.deepEqual([failed!.class, failed!.text], ['warn-text', 'Background worker last ran RUN, and that run failed.']);
 });
 

@@ -1043,6 +1043,22 @@ function sourceFacts(entry) {
   };
 }
 
+// The newest failed try, once it is no longer the current state. Only that one is stored,
+// so this never says when trouble began, how long it lasted or how often it happened.
+// Recovery needs a good read that is later than the failure.
+function pastFailure(entry) {
+  if (entry.state === 'unavailable' || entry.last_error) return { kind: '', side: '', line: '' };
+  const { last_failure_at: at } = entry;
+  if (at === undefined) return { kind: 'unknown', side: 'Past failures: not reported.', line: 'past failures not reported' };
+  if (at === null) return { kind: 'none', side: 'Past failures: none recorded.', line: 'no past failure recorded' };
+  const tried = `${whenAgo(at)}, because ${FAILURE_WORDS[entry.last_failure_reason] || "of a reason this page doesn't know"}`;
+  if (!(Date.parse(entry.source_read_at) > Date.parse(at))) return { kind: 'unproven', side: `Last failed try: ${tried}. No later good read is confirmed.`, line: `last failed try ${tried}, with no later good read confirmed` };
+  if (entry.state !== 'fresh') return { kind: 'old', side: `Last failed try: ${tried}. A later read succeeded, but it's out of date now.`, line: `last failed try ${tried}, before that good read` };
+  return { kind: 'recovered', side: `Recovered. Last failed try: ${tried}. A later read succeeded.`, line: `recovered after a failed try ${tried}` };
+}
+
+const recoveredIn = (list) => list.filter((entry) => pastFailure(entry).kind === 'recovered').length;
+
 // The background worker hands work to Zoltra. Its run says nothing about any source.
 function workerFact(sources) {
   const worker = sources && sources.worker;
@@ -2522,7 +2538,7 @@ function shiftUnclaimedSection(unclaimed) {
       el('a', { id: `record-${obs.ref}`, class: 'row-title', href: searchHash({ q: obs.native_invoice_id, record: obs.ref }), text: obs.native_invoice_id }),
       el('p', { class: 'row-sub', text: observationSummary(obs) }),
     ], state.me.can_write ? el('button', { class: 'button secondary', type: 'button', text: 'Claim case', 'aria-label': `Claim case for ${obs.native_invoice_id}, ${obs.native_id}`,
-      onclick: (event) => { void claimRecord({ ...obs.record, ref: obs.ref }, event.currentTarget); } }) : null)),
+      onclick: (event) => { void claimRecord({ ...obs.record, ref: obs.ref, received_at: obs.received_at }, event.currentTarget); } }) : null)),
     unclaimed.length > 3 ? el('p', { class: 'row-note' }, el('a', { class: 'state-link', href: '#/search?view=nocase', text: 'Show every record with no case' })) : null]);
 }
 
@@ -2582,6 +2598,7 @@ function sourcesSection(obligations) {
       el('p', {}, el('strong', { class: 'row-title', text: entry.source }), ' ', el('span', { class: tone, text: word })),
       failure ? el('p', { class: 'warn-text', text: `Failed try: ${failure}.` }) : null,
       el('p', { class: 'row-sub', text: `Last good read: ${read}.` }),
+      failing ? null : el('p', { class: 'row-sub', text: pastFailure(entry).side }),
       el('p', { class: 'row-sub', text: `Last event: ${event}.` }),
       count || behind ? el('p', { class: 'row-sub', text: `${count ? `${count} open ${count === 1 ? 'case uses' : 'cases use'} it.` : ''}${behind ? ' Newer activity may be missing.' : ''}`.trim() }) : null);
   };
@@ -2589,7 +2606,7 @@ function sourcesSection(obligations) {
   const node = section('Sources', !at ? 'Checking' : list ? sourcesWords(sources).text : 'Unknown', !at ? el('p', { class: 'empty', text: 'Checking when each source was last read.' })
     : !list ? el('p', { class: 'empty', text: "Source reads couldn't be checked. Refresh to try again." })
       : [list.length ? null : el('p', { class: 'empty', text: 'No sources are recorded.' }), ...first.map(facts),
-        rest.length ? el('details', { id: 'sources-rest', class: 'sources-rest' }, el('summary', { id: 'sources-rest-open', text: `${rest.length} not used by an open case: ${[...new Set(rest.map((entry) => entry.state))].map((kind) => `${rest.filter((entry) => entry.state === kind).length} ${sourceFacts({ state: kind }).word.toLowerCase()}`).join(', ')}` }), rest.map(facts)) : null,
+        rest.length ? el('details', { id: 'sources-rest', class: 'sources-rest' }, el('summary', { id: 'sources-rest-open', text: `${rest.length} not used by an open case: ${[...new Set(rest.map((entry) => entry.state))].map((kind) => `${rest.filter((entry) => entry.state === kind).length} ${sourceFacts({ state: kind }).word.toLowerCase()}`).join(', ')}${recoveredIn(rest) ? `. ${recoveredIn(rest)} recovered after a failed try` : ''}` }), rest.map(facts)) : null,
         absent.length ? el('p', { class: 'side-item row-sub', text: `Not collected: ${absent.map((entry) => entry.source).join(', ')}.` }) : null,
         el('p', { id: 'worker-run', class: `side-item ${worker.tone}`, text: worker.text })]);
   node.id = 'shift-sources';
@@ -6094,7 +6111,7 @@ async function inspectRecord(ref, opener, back = opener ? focusKey(opener) : sta
   box.hidden = false;
   frame('Record', 'Loading', el('p', { class: 'empty', role: 'status', text: 'Loading record...' }));
   if (opener) document.getElementById('inspect-title').focus({ preventScroll: true });
-  const detail = await readRecord(ref, storedRecords.get(ref));
+  const detail = await readRecord(ref, storedRecords.get(ref), false);
   if (!box.isConnected || !state.inspect || state.inspect.ref !== ref) return;
   const hadFocus = box.contains(document.activeElement);
   if (detail.failed) frame('Record not shown', null, el('p', { class: 'empty', text: detail.failed === 'missing' ? "That record isn't in this lab. Nothing else is shown in its place." : "That record couldn't be loaded. Close this, then select it again." }));
@@ -6115,7 +6132,7 @@ async function inspectRecord(ref, opener, back = opener ? focusKey(opener) : sta
         facts.map(([key, value]) => [el('dt', { text: capitalize(plainText(key)) }), el('dd', { class: 'mono', text: typeof value === 'object' ? JSON.stringify(value) : String(value) })])),
       el('p', { class: 'p-note', text: "This is the cleaned-up copy ARES stores. The source's original isn't kept here." }),
       el('div', { class: 'p-part' }, el('h3', { text: 'Other cases on this item' }), !entity ? el('p', { class: 'row-sub', text: "Unknown. These couldn't be loaded." })
-        : others.length ? el('ul', { class: 'p-list' }, others.map((item) => caseLine(item, [record, ...entity.observations]))) : el('p', { class: 'row-sub', text: 'None.' })),
+        : others.length ? el('ul', { class: 'p-list' }, others.map((item) => caseLine(item, [record, ...entity.observations], record))) : el('p', { class: 'row-sub', text: 'None.' })),
       el('details', { class: 'original' }, el('summary', { text: 'Show stored record' }), el('pre', { class: 'record', tabindex: '0', text: JSON.stringify(record, null, 2) }))],
     searchHash({ q: name, record: ref }));
   }
@@ -7297,14 +7314,35 @@ function casesForRecord(record, cases) {
   return { own, related: cases.filter((item) => !own.includes(item) && sameItem(item.scope, record.subject)) };
 }
 
-function caseLabel(record, cases) {
-  if (!cases) return { label: 'Unknown', tone: 'warn', under: "Case list didn't load" };
-  const { own, related } = casesForRecord(record, cases);
+// The cases opened from each record of one search answer, and the cases whose shared
+// findings cite it. The server matches the full reference. A record without a readable
+// entry is left out, which means unknown, never none.
+function linksIn(data) {
+  const cases = (list) => Array.isArray(list) && list.every((item) => item && typeof item.case_id === 'string' && item.scope && Array.isArray(item.evidence_refs));
+  const list = data && Array.isArray(data.observation_case_links) ? data.observation_case_links : [];
+  return new Map(list.filter((entry) => entry && typeof entry.ref === 'string' && cases(entry.opened_from) && cases(entry.cited_by)).map((entry) => [entry.ref, entry]));
+}
+
+// One record's links, read now. The search is narrowed to the moment the record came in.
+async function readLinks(record) {
+  const at = Date.parse(record.received_at);
+  if (!Number.isFinite(at)) return null;
+  const { org_id: org, source, native_invoice_id: item } = record.subject;
+  const query = new URLSearchParams({ org, source, item, from: new Date(at).toISOString(), to: new Date(at + 1).toISOString() });
+  const result = await api(`/api/v1/search?${query}`, { quiet: true }).catch(() => null);
+  return (result && result.ok && linksIn(result.data).get(record.ref)) || null;
+}
+
+function caseLabel(record, cases, links) {
+  const { own: listed, related } = casesForRecord(record, cases || []);
+  const own = listed.length ? listed : links ? links.opened_from : [];
+  if (!cases && !own.length) return { label: 'Unknown', tone: 'warn', under: "Case list didn't load" };
   if (own.length) {
     const open = own.some((item) => item.status === 'open');
     return { label: open ? 'Open case' : 'Resolved', tone: '', under: own.length > 1 ? `${own.length} cases` : own[0].owner_display_name };
   }
-  return { label: 'No case', tone: '', under: related.length ? `${related.length} on this item` : '' };
+  const cited = links ? links.cited_by.length : 0;
+  return { label: 'No case', tone: '', under: cited ? `Cited by ${cited} ${cited === 1 ? 'case' : 'cases'}` : !links ? 'Cited: unknown' : related.length ? `${related.length} on this item` : '' };
 }
 
 function shortTime(iso) {
@@ -7317,8 +7355,8 @@ function recordAction(record) {
   return `${record.operation || 'Not recorded'}${amount ? `, ${amount}` : ''}`;
 }
 
-function recordRow(record, cases, selected) {
-  const found = caseLabel(record, cases);
+function recordRow(record, cases, selected, links) {
+  const found = caseLabel(record, cases, links);
   const happened = shortTime(record.occurred_at) || (record.unread ? 'Unknown' : 'Not recorded');
   const received = shortTime(record.received_at);
   const name = record.subject.native_invoice_id;
@@ -7364,6 +7402,7 @@ function caseResult(item) {
 // The type of a case listed beside a record: the server's answer for a found case,
 // otherwise the record the case was opened from. Undefined means neither is here.
 function caseType(item, records) {
+  if ('simulated' in item) return item.simulated;
   const found = ((state.hunt && state.hunt.foundCases) || []).find((each) => each.case_id === item.case_id);
   if (found) return found.simulated;
   const opening = records.find((record) => record.ref === item.evidence_refs[0]);
@@ -7376,7 +7415,7 @@ const SEARCH_LIMIT = 50;
 
 // Reads the record and everything filed under the same item. The record comes
 // from its own address, so a link still opens it after the results change.
-async function readRecord(ref, listed) {
+async function readRecord(ref, listed, tied = true) {
   try {
     let record = listed || null;
     if (!record) {
@@ -7386,16 +7425,18 @@ async function readRecord(ref, listed) {
       if (!record || !record.subject) return { failed: 'record' };
     }
     const { org_id: org, source, native_invoice_id: name } = record.subject;
-    const entity = await api(`/api/v1/entities/${encodeURIComponent(`${org}:${source}:${name}`)}`).catch(() => ({ ok: false }));
+    const [entity, links] = await Promise.all([api(`/api/v1/entities/${encodeURIComponent(`${org}:${source}:${name}`)}`).catch(() => ({ ok: false })), tied ? readLinks(record) : null]);
     if (entity.ok && entity.data && Array.isArray(entity.data.observations)) entity.data.observations = entity.data.observations.map(takeRecord);
-    return { record, entity: entity.ok ? entity.data : null };
+    return { record, entity: entity.ok ? entity.data : null, links };
   } catch { return { failed: 'record' }; }
 }
 
-function caseLine(item, records) {
+function caseLine(item, records, record, id = 'linked') {
+  // A case about another item or source says which one.
+  const about = sameItem(item.scope, record.subject) ? '' : `, about ${item.scope.native_invoice_id} from ${item.scope.source}`;
   return el('li', {},
-    el('a', { id: `linked-${item.case_id}`, class: 'link mono', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.case_id.slice(0, 8), 'aria-label': `Open case ${item.case_id.slice(0, 8)}` }),
-    ` ${item.status === 'open' ? 'open' : 'resolved'}, owner ${item.owner_display_name}, opened ${formatTime(item.opened_at)} `, typeMark(caseType(item, records)));
+    el('a', { id: `${id}-${item.case_id}`, class: 'link mono', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.case_id.slice(0, 8), 'aria-label': `Open case ${item.case_id.slice(0, 8)}` }),
+    ` ${item.status === 'open' ? 'open' : 'resolved'}, owner ${item.owner_display_name}, opened ${formatTime(item.opened_at)}${about} `, typeMark(caseType(item, records)));
 }
 
 function recordPreview(detail) {
@@ -7404,18 +7445,27 @@ function recordPreview(detail) {
     return [el('div', { class: 'p-head' }, back, el('div', { class: 'p-title' }, el('h2', { id: 'record-title', tabindex: '-1', text: 'Record not shown' }))),
       el('p', { class: 'empty', text: detail.failed === 'missing' ? "That record isn't in this lab. Nothing else is shown in its place." : "That record couldn't be loaded. Refresh to try again." })];
   }
-  const { record, entity } = detail;
+  const { record, entity, links } = detail;
   const { org_id: org, source, native_invoice_id: name } = record.subject;
   const known = entity ? knownCases(record, entity.cases) : [];
-  const { own, related } = casesForRecord(record, known);
-  const added = own.filter((item) => item.evidence_refs[0] !== record.ref);
+  const { own: holding, related: about } = casesForRecord(record, known);
+  // Three separate ties: opened from this exact record, added to a case, or only cited.
+  const openedIds = (links ? links.opened_from : []).map((item) => item.case_id);
+  const opened = [...(links ? links.opened_from : []), ...holding.filter((item) => item.evidence_refs[0] === record.ref && !openedIds.includes(item.case_id))];
+  const added = holding.filter((item) => item.evidence_refs[0] !== record.ref);
+  const own = [...opened, ...added];
+  const cited = links ? links.cited_by : [];
+  const related = about.filter((item) => !cited.some((other) => other.case_id === item.case_id));
   const listed = Boolean(state.hunt && state.hunt.cases);
   const near = [record, ...(entity ? entity.observations : [])];
+  const lines = (list, id) => el('ul', { class: 'p-list' }, list.map((item) => caseLine(item, near, record, id)));
+  const head = (text) => el('h4', { class: 'f-head', text });
+  const apart = related.length || cited.length || !links;
   const others = entity ? entity.observations.filter((other) => other.ref !== record.ref) : [];
   const claim = entity && !own.length && state.me.can_write
     ? el('button', {
-      id: 'record-claim', class: `button${related.length ? ' secondary' : ''}`, type: 'button', text: related.length ? 'Open a separate case' : 'Claim case',
-      onclick: (event) => { void claimRecord(record, event.currentTarget); },
+      id: 'record-claim', class: `button${apart ? ' secondary' : ''}`, type: 'button', text: related.length || cited.length ? 'Open a separate case' : 'Claim case',
+      onclick: (event) => { void claimRecord(record, event.currentTarget, links); },
     }) : null;
   return [
     el('div', { class: 'p-head' }, back,
@@ -7423,18 +7473,19 @@ function recordPreview(detail) {
         el('h2', { id: 'record-title', tabindex: '-1', text: name }),
         el('p', { class: 'row-sub' }, typeMark(simulatedRecord(record)), simulatedRecord(record) === false ? null : ' ', `Record ${record.native_id} · ${org} / ${source}`)),
       own.length === 1 ? el('a', { class: 'button', href: `#/cases/${encodeURIComponent(own[0].case_id)}`, text: 'Open case' }) : null),
-    el('section', { class: `state-block${entity ? '' : ' warn'}`, 'aria-label': 'Case' },
-      el('p', { class: 'state-text', text: !entity ? "Unknown. ARES couldn't check for cases."
-        : own.length ? (added.length ? (own.length === 1 ? 'This record was added to a case.' : `This record is in ${own.length} cases.`)
-          : own.length === 1 ? 'A case was opened from this record.' : `${own.length} cases were opened from this record.`)
-          : listed ? 'No case has been opened from this record.' : "No case on this item uses this record. ARES couldn't check the other cases." }),
-      own.length ? el('ul', { class: 'p-list' }, own.map((item) => caseLine(item, near))) : null,
-      related.length ? el('p', { class: 'p-note', text: `${related.length === 1 ? 'A case' : `${related.length} cases`} opened from other records about the same item:` }) : null,
-      related.length ? el('ul', { class: 'p-list' }, related.map((item) => caseLine(item, near))) : null,
+    el('section', { id: 'record-cases', class: `state-block case-ties${entity && links ? '' : ' warn'}`, 'aria-label': 'Case' },
+      head('Opened from this record'),
+      opened.length ? lines(opened, 'linked') : el('p', { text: entity || links ? 'No case has been opened from this record.' : "Unknown. ARES couldn't check for cases." }),
+      head('Cited by shared findings'),
+      cited.length ? lines(cited, 'cited') : el('p', { text: links ? "No case's shared findings cite this record." : "Unknown. ARES couldn't check whether a case's shared findings cite this record." }),
+      added.length ? [head('This record was added to'), lines(added, 'linked')] : null,
+      related.length ? [head('Opened from other records about this item'), lines(related, 'linked')] : null,
+      !entity && links ? el('p', { class: 'p-note', text: "ARES couldn't check for other cases about this item." }) : null,
+      entity && !listed && !added.length ? el('p', { class: 'p-note', text: "ARES couldn't check whether this record was added to a case about another item." }) : null,
       claim ? el('div', { class: 'p-actions' }, claim, el('span', { class: 'hint', text: 'You become the owner.' }))
-        : !entity ? el('p', { class: 'p-note', text: 'Refresh before opening a case, so you don\'t open a second one.' })
+        : !entity ? own.length ? null : el('p', { class: 'p-note', text: 'Refresh before opening a case, so you don\'t open a second one.' })
           : !own.length ? el('p', { class: 'p-note', text: 'Your role is read only, so you can\'t open a case.' }) : null,
-      entity && state.me.can_write ? attachPart(record, own, related) : null),
+      entity && state.me.can_write ? attachPart(record, own, related, cited) : null),
     el('section', { class: 'p-part' }, el('h3', { text: 'Source record' }), record.unread ? el('p', { class: 'warn-text', text: UNREAD_RECORD }) : fieldInspector(record)),
     el('section', { class: 'p-part' }, el('h3', { text: 'Other records about this item' }),
       !entity ? el('p', { class: 'row-sub', text: "Unknown. These couldn't be loaded." })
@@ -7528,7 +7579,7 @@ function caseTag(item) {
   return `${item.scope.native_invoice_id}, case ${item.case_id.slice(0, 8)}`;
 }
 
-function attachPart(record, own, related) {
+function attachPart(record, own, related, cited = []) {
   const { ref } = record;
   const { open, said, busy } = state.attach;
   const cases = state.hunt ? state.hunt.cases : null;
@@ -7556,14 +7607,15 @@ function attachPart(record, own, related) {
   if (!cases) return el('div', { class: 'attach' }, message, el('p', { class: 'p-note', text: "The case list couldn't be loaded, so you can't add this to a case. Refresh to try again." }));
   const showing = open.has(ref) ? open.get(ref) : Boolean((picked && !picked.gone) || readDraft(attachNoteDraft(ref)));
   const toggle = el('button', {
-    id: 'record-attach', class: `button${own.length || !related.length || showing ? ' secondary' : ''}`, type: 'button', 'aria-expanded': String(showing),
+    id: 'record-attach', class: `button${own.length || !(related.length || cited.length) || showing ? ' secondary' : ''}`, type: 'button', 'aria-expanded': String(showing),
     text: showing ? 'Close' : own.length ? 'Add to another case' : 'Add to a case', disabled: busy.has(ref) ? 'disabled' : undefined,
     onclick: () => { open.set(ref, !showing); repaintRecord(ref, showing ? 'record-attach' : 'attach-case'); },
   });
   const head = el('div', { class: 'p-actions' }, toggle, showing ? el('span', { class: 'hint', text: 'Closing keeps your note.' }) : null);
   if (!showing) return el('div', { class: 'attach' }, message, head);
+  const citing = free.filter((item) => cited.some((other) => other.case_id === item.case_id));
   const near = free.filter((item) => related.some((other) => other.case_id === item.case_id));
-  const far = free.filter((item) => !near.includes(item));
+  const far = free.filter((item) => !near.includes(item) && !citing.includes(item));
   const option = (item) => el('option', {
     value: item.case_id, selected: picked && !picked.gone && picked.text === item.case_id ? 'selected' : undefined,
     text: `${item.scope.native_invoice_id} · ${item.case_id.slice(0, 8)} · ${item.owner_display_name} · opened ${shortTime(item.opened_at)}`,
@@ -7572,8 +7624,9 @@ function attachPart(record, own, related) {
     id: 'attach-case', name: 'case', required: 'required', disabled: busy.has(ref) ? 'disabled' : undefined,
     onchange: (event) => { pickCase(ref, free.find((item) => item.case_id === event.currentTarget.value)); said.delete(ref); repaintRecord(ref, 'attach-case'); },
   }, el('option', { value: '', text: free.length ? 'Choose an open case' : 'No other open cases' }),
+  citing.length ? el('optgroup', { label: 'Shared findings cite this record' }, citing.map(option)) : null,
   near.length ? el('optgroup', { label: 'About the same item' }, near.map(option)) : null,
-  far.length ? el('optgroup', { label: near.length ? 'Other open cases' : 'Open cases' }, far.map(option)) : null);
+  far.length ? el('optgroup', { label: near.length || citing.length ? 'Other open cases' : 'Open cases' }, far.map(option)) : null);
   const note = draftField(el('textarea', { id: 'attach-note', name: 'note', maxlength: '400', placeholder: 'Why does this record belong in that case?', disabled: busy.has(ref) ? 'disabled' : undefined }), attachNoteDraft(ref));
   return el('div', { class: 'attach' }, message, head,
     el('form', {
@@ -7716,17 +7769,35 @@ async function attachRecord(record, shownIn) {
   } else await tell(`${errorMessage(result, "The record couldn't be added.")} Nothing was added.${typed}`, 'warn', { caseId: error === 'evidence_already_attached' ? picked.text : null });
 }
 
-// A case may have been opened since this page loaded.
-async function claimRecord(record, button) {
+// A case may have been opened, or a shared finding may have cited this record, since the
+// page loaded. `shown` is what the page said about citations: the links, null for unknown,
+// or nothing where the page doesn't show them. Anything new is shown before a case opens.
+async function claimRecord(record, button, shown) {
   button.disabled = true;
   setNotice(null);
   const { page } = document.getElementById('view').dataset;
   try {
-    const { entity } = await readRecord(record.ref, record);
+    const { entity, links } = await readRecord(record.ref, record);
+    const news = links ? links.cited_by.filter((item) => !(shown ? shown.cited_by : []).some((other) => other.case_id === item.case_id)) : [];
     if (!entity) setNotice("ARES couldn't check for existing cases, so no case was opened. Try again.", 'error');
     else if (casesForRecord(record, entity.cases).own.length) {
       const { own } = casesForRecord(record, entity.cases);
       await showExistingCase(own.find((item) => item.status === 'open') || own[0], page, record.ref);
+    } else if (news.length || (!links && shown !== null)) {
+      const { hunt } = state;
+      if (hunt && hunt.details.has(record.ref)) hunt.details.set(record.ref, { record, entity, links });
+      const listed = hunt && links ? hunt.found.find((each) => each.ref === record.ref) : null;
+      const line = listed && document.getElementById(`hit-${record.ref}`);
+      if (listed) hunt.links.set(record.ref, links);
+      if (line) line.replaceWith(recordRow(listed, hunt.cases, hunt.selected === record.ref, links));
+      const here = repaintRecord(record.ref, news.length ? `cited-${news[0].case_id}` : null);
+      setNotice(`${!links ? "ARES couldn't check whether a case's shared findings cite this record" : news.length === 1 ? "A case's shared finding cites this record" : `Shared findings on ${news.length} cases cite this record`}, so no case was opened. ${here ? 'Read the record again before you open one.' : ''}`, 'info');
+      if (!here) document.getElementById('notice').append(el('a', { id: 'notice-record', class: 'link', href: searchHash({ q: record.subject.native_invoice_id, record: record.ref }), text: 'Open the record in Hunt' }));
+      // The reason sits above the page, which may be scrolled past it.
+      if (!here && !isEditableTarget(document.activeElement) && !state.overlay && document.getElementById('view').dataset.page === page) {
+        document.getElementById('notice').scrollIntoView({ block: 'center' });
+        document.getElementById('notice-record').focus({ preventScroll: true });
+      }
     } else await claimObservation(record.ref, page);
   } catch {
     setNotice("The connection dropped, so ARES can't tell whether the case was opened. Refresh before you try again.", 'error');
@@ -7888,7 +7959,8 @@ function sourceRead(entry) {
   if (read === 'unavailable') return 'not collected by ARES';
   const { failure, event } = sourceFacts(entry);
   const good = read === 'fresh' ? `last good read ${formatTime(at)}` : read === 'stale' ? `last good read ${formatTime(at)}, out of date` : 'no confirmed read';
-  return `${failure ? `last try failed ${failure}; ` : ''}${good}; last event ${event}`;
+  const { line } = pastFailure(entry);
+  return `${failure ? `last try failed ${failure}; ` : ''}${good}${line ? `; ${line}` : ''}; last event ${event}`;
 }
 
 function sourceSummary(hunt) {
@@ -7898,7 +7970,7 @@ function sourceSummary(hunt) {
   if (list.length === 1) return `Source ${list[0].source}: ${sourceRead(list[0])}.`;
   const count = (read) => list.filter((entry) => entry.state === read).length;
   const minutes = Math.round(hunt.sources.stale_after_seconds / 60);
-  const parts = [[list.filter((entry) => entry.last_error).length, 'failed the last try'], [count('stale'), 'out of date'], [count('unknown'), 'with no confirmed read'], [count('unavailable'), 'not collected']].filter(([number]) => number);
+  const parts = [[list.filter((entry) => entry.last_error).length, 'failed the last try'], [count('stale'), 'out of date'], [count('unknown'), 'with no confirmed read'], [count('unavailable'), 'not collected'], [recoveredIn(list), 'recovered after a failed try']].filter(([number]) => number);
   return `Sources: ${count('fresh')} of ${list.length} read in the last ${minutes} minutes${parts.length ? `, ${parts.map(([number, text]) => `${number} ${text}`).join(', ')}` : ''}.`;
 }
 
@@ -8063,7 +8135,7 @@ function searchCounts(hunt) {
 // The loaded pages are kept in the history entry, so Back and reload return to them.
 function keepPages(hunt) {
   if (hunt.problem || scopeKey(parseHash()) !== scopeKey(hunt)) return;
-  state.huntPages = { key: scopeKey(hunt), pin: hunt.pin, found: hunt.found, next: hunt.next };
+  state.huntPages = { key: scopeKey(hunt), pin: hunt.pin, found: hunt.found, next: hunt.next, links: hunt.links };
   // A page that failed to load again is still wanted next time.
   savePlace({ pin: hunt.pin, loaded: hunt.next ? Math.max(hunt.found.length, hunt.wanted) : hunt.found.length });
 }
@@ -8080,12 +8152,14 @@ async function loadOlder() {
   let result = await searchPage(hunt, { cursor: hunt.next }).catch(() => null);
   let stopped = null;
   const older = result && result.ok ? [...result.data.observations] : [];
+  const links = linksIn(result && result.ok ? result.data : null);
   // After a partly failed reload, carry on to where the list was before.
   while (result && result.ok && result.data.next_cursor && hunt === state.hunt && hunt.found.length + older.length < hunt.wanted) {
     const more = await searchPage(hunt, { cursor: result.data.next_cursor }).catch(() => null);
     if (!more || !more.ok) { stopped = searchProblem(more); break; }
     result = more;
     older.push(...more.data.observations);
+    for (const [ref, entry] of linksIn(more.data)) links.set(ref, entry);
   }
   hunt.busy = false;
   // A redraw during the load has its own button and its own pages.
@@ -8095,8 +8169,9 @@ async function loadOlder() {
   if (result && result.ok) {
     Object.assign(hunt, { found: [...hunt.found, ...older], next: result.data.next_cursor, stopped, newer: result.data.totals.newer, newerCases: result.data.totals.newer_cases, sources: result.data.source_freshness || null });
     noteSources(older);
+    for (const [ref, entry] of links) hunt.links.set(ref, entry);
     hunt.withoutCase = withoutCases(hunt.found, hunt.cases);
-    const added = rowsFor(hunt).slice(hunt.rows.length).map((record) => recordRow(record, hunt.cases, record.ref === hunt.selected));
+    const added = rowsFor(hunt).slice(hunt.rows.length).map((record) => recordRow(record, hunt.cases, record.ref === hunt.selected, hunt.links.get(record.ref)));
     const list = document.getElementById('hunt-list');
     if (!hunt.rows.length && added.length) { list.replaceChildren(); list.setAttribute('role', 'listbox'); list.setAttribute('aria-label', 'Records'); }
     hunt.rows = rowsFor(hunt);
@@ -8150,7 +8225,7 @@ function renderSearch(hunt, typed) {
       void rerender();
     },
   }, label, el('span', { class: 'q-count', text: counts[id] }))));
-  const list = inCases ? hunt.foundCases.map(caseResult) : hunt.rows.map((record) => recordRow(record, hunt.cases, record.ref === hunt.selected));
+  const list = inCases ? hunt.foundCases.map(caseResult) : hunt.rows.map((record) => recordRow(record, hunt.cases, record.ref === hunt.selected, hunt.links.get(record.ref)));
   if (!inCases && list.length && !list.some((node) => node.tabIndex === 0)) list[0].tabIndex = 0;
   return el('div', { id: 'hunt', class: `queue${inCases ? ' list-only' : ''}` },
     el('section', { class: 'q-list h-list', 'aria-labelledby': 'hunt-title' },
@@ -8222,11 +8297,13 @@ async function renderSearchView(token) {
   const none = { count: 0, exact: true };
   const totals = data.totals || { observations: none, cases: none, newer: none, newer_cases: none };
   let { observations: found, next_cursor: next } = data;
+  // Each record keeps the entry from its own page. Opening a record reads its links again.
+  let links = linksIn(data);
   let stopped = null;
   // The same pin gives the same pages, so pages already read are used again.
   const reuse = () => {
     const kept = state.huntPages;
-    if (!problem && kept && kept.key === key && kept.pin === data.pinned_at && kept.found.length > found.length) { ({ found, next } = kept); stopped = null; }
+    if (!problem && kept && kept.key === key && kept.pin === data.pinned_at && kept.found.length > found.length) { ({ found, next } = kept); links = new Map([...kept.links, ...links]); stopped = null; }
   };
   reuse();
   while (next && found.length < wanted) {
@@ -8234,6 +8311,7 @@ async function renderSearchView(token) {
     if (token !== state.renderToken) return null;
     if (!page || !page.ok) { stopped = searchProblem(page); break; }
     found = [...found, ...page.data.observations];
+    for (const [ref, entry] of linksIn(page.data)) links.set(ref, entry);
     next = page.data.next_cursor;
   }
   const cases = open.ok && closed.ok ? [...open.data.items, ...closed.data.items] : null;
@@ -8251,7 +8329,7 @@ async function renderSearchView(token) {
   const { from, to } = data.window || {};
   const hunt = {
     ...scopeOf(route), view: route.view, problem, wanted, resuming: Boolean(stopped === 'failed' && found.length < wanted), badField: problem === 'filter' ? first.data.field : null, stopped, busy: false,
-    pin: data.pinned_at, next, found, cases, withoutCase: withoutCases(found, cases), foundCases: data.cases,
+    pin: data.pinned_at, next, found, links, cases, withoutCase: withoutCases(found, cases), foundCases: data.cases,
     total: totals.observations, caseTotal: totals.cases, newer: totals.newer, newerCases: totals.newer_cases, sources: data.source_freshness || null,
     buckets: data.buckets, window: { from: from ? Date.parse(from) : -Infinity, to: to ? Date.parse(to) : Infinity },
     saved, selected, load: 0, details: new Map(),

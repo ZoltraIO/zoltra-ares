@@ -476,7 +476,7 @@ h1:focus, h2:focus { outline: none; }
 .h-form { display: flex; flex: 1; gap: 8px; min-width: 0; max-width: 420px; }
 .h-form input { flex: 1; min-width: 0; padding: 5px 10px; border: 1px solid var(--rule); border-radius: 5px; background: var(--recess); }
 .h-form .button { padding: 5px 12px; }
-.h-list .q-head, .h-list .q-row { grid-template-columns: 124px minmax(0, 1fr) minmax(0, 1fr) 96px; }
+.h-list .q-head, .h-list .q-row { grid-template-columns: 124px minmax(0, 1fr) minmax(0, 1fr) 112px; }
 .queue.list-only .h-form { max-width: 560px; }
 .h-more { display: none; }
 .h-filters { flex: none; }
@@ -524,6 +524,8 @@ h1:focus, h2:focus { outline: none; }
 .f-acts .link { margin-left: 10px; color: var(--second); font-size: 12px; }
 .f-acts .link:hover { color: var(--text); }
 .f-head { margin: 14px 0 4px; font: 600 13px/18px var(--body); }
+.case-ties > .f-head:first-child { margin-top: 0; }
+.case-ties > p:not(.p-note) { margin: 0; font-size: 13px; line-height: 18px; }
 .q-tab.pending { color: var(--text); box-shadow: inset 0 -2px 0 var(--caution); }
 .view.switching .q-rows { opacity: .45; }
 .fact-note { margin-top: 4px; color: var(--caution); font-size: 13px; line-height: 18px; }
@@ -781,6 +783,9 @@ h1:focus, h2:focus { outline: none; }
   .p-hide { display: none; }
   .q-tab { min-height: 44px; display: inline-flex; align-items: center; }
   .h-form { max-width: none; flex-basis: 100%; }
+  .h-list .q-tools { flex-wrap: wrap; }
+  .h-list .h-form { flex-basis: 0; min-width: 220px; }
+  .h-list .q-tabs { flex-basis: 100%; }
   .attach .button, .attach select, .h-form input, .h-form .button, .h-controls select, .h-chips select, .h-sub input, .h-sub .button, .chip, .h-chips .link { min-height: 44px; }
   .h-controls, .h-chips, .h-time, .h-sub { padding-left: 12px; padding-right: 12px; }
   .h-chips { max-height: none; }

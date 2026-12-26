@@ -39,6 +39,8 @@ const state = {
   precedentCheck: null,
   precedentCheckInput: '',
   authority: null,
+  status: { pauses: null, sources: null, at: null, busy: false },
+  inspect: null,
 };
 
 const ROLE_LABELS = { viewer: 'Viewer', operator: 'Operator', owner: 'Owner' };
@@ -279,13 +281,6 @@ function capitalize(text) {
   return text ? text[0].toUpperCase() + text.slice(1) : '';
 }
 
-function statusTone(status) {
-  if (status === 'needs_investigation' || status === 'refused' || status === 'declined') return 'danger';
-  if (status === 'awaiting_decision' || status === 'requested' || status === 'dispatching' || status === 'partial' || status === 'unknown') return 'warn';
-  if (status === 'executed') return 'ok';
-  return '';
-}
-
 // ---------- Unsaved text ----------
 // What an analyst types is kept in this tab until it is submitted, discarded
 // or they sign out. It is keyed by lab, person, case (or lab), kind and object,
@@ -437,7 +432,7 @@ function draftsFor(scope) {
     const [caseId, kind, ref] = key.slice(owner.length).split('|').map(decodeURIComponent);
     return { scope: caseId, kind, ref, ...readKey(key) };
   }).filter((entry) => (entry.text || entry.choice) && !['handoff receiver', 'attach case'].includes(entry.kind) && (!scope || entry.scope === scope)
-    && (entry.kind !== HANDOFF_DRAFT.kind || parseHandoff(entry.text).notes || parseHandoff(entry.text).checks.length));
+    && (entry.kind !== HANDOFF_DRAFT.kind || ((parseHandoff(entry.text).notes || parseHandoff(entry.text).checks.length) && handoffTouched(parseHandoff(entry.text)))));
 }
 
 // Text whose form is not on this page, for example because a colleague took
@@ -507,7 +502,7 @@ function announceChatSave(saved) {
 // ---------- Return to place ----------
 // Each history entry remembers where it came from, its scroll and its focus.
 const PLACE_NAMES = {
-  shift: 'Shift', queue: 'queue', search: 'search', case: 'case', conversation: 'conversation', authority: 'Authority',
+  shift: 'Shift', queue: 'queue', actions: 'Actions', search: 'Hunt', case: 'case', conversation: 'conversation', authority: 'Authority',
   coverage: 'coverage', handoffs: 'handoffs', members: 'members', profile: 'profile',
 };
 
@@ -817,11 +812,11 @@ function needOf(obligation, protection) {
 
 // The one list behind Needs you in the queue, its count and Shift.
 function casesNeedingYou(obligations) {
-  return sortQueue(obligations.map((entry) => queueEntry(caseFromObligation(entry), entry, obligations)).filter((entry) => entry.need));
+  return byUrgency(obligations.map((entry) => queueEntry(caseFromObligation(entry), entry, obligations)).filter((entry) => entry.need));
 }
 
 function lapseStep(isOpen) {
-  return isOpen ? "Ask Finance whether this change was intended. Closing the case won't restore the hold."
+  return isOpen ? "Ask Finance whether this change was intended, then check the invoice again in the ERP. Closing the case won't restore the hold."
     : "Closing this case didn't restore the hold. Ask Finance what should happen to this invoice next.";
 }
 
@@ -996,7 +991,7 @@ function joinedFacts(item, obligation, all, labels = {}) {
   facts.push(...(observation
     ? line('Source record', `${observation.native_id}${formatAmount(record) ? `, ${formatAmount(record)}` : ''}`,
       quiet(`${obligation.org_id} / ${obligation.source}. Received ${formatTime(observation.received_at)}.`),
-      el('a', { id: 'facts-record', class: 'state-link', href: searchHash({ q: invoice, record: observation.ref }), text: 'Open this record in Search' }))
+      el('a', { id: 'facts-record', class: 'state-link', href: searchHash({ q: invoice, record: observation.ref }), text: 'Open this record' }))
     : line('Source record', "Unknown. The record this case was opened from couldn't be loaded.")));
   if (!action) {
     facts.push(...line('ERP invoice', 'Not linked. No hold request on this case names an ERP invoice.'),
@@ -1119,6 +1114,365 @@ function currentStateBlock(item, obligation, all, caseState, { owner = null } = 
   );
 }
 
+// ---------- One brief for every page ----------
+// Shift, the queue preview, the case and a prepared handoff all read this one
+// account, so they can't disagree. Every line comes from a stored field. What
+// isn't stored is named as missing, never filled in.
+
+// Every ERP read of this exact invoice that a hold or a check stored.
+function erpReads(obligation) {
+  const invoice = obligation.native_invoice_id;
+  const reads = [];
+  const add = (read, at, actionId, anchor, by) => {
+    if (read && read.name === invoice && typeof read.on_hold === 'boolean' && Number.isFinite(Date.parse(at))) reads.push({ read, at, actionId, anchor, by, caseId: obligation.case_id });
+  };
+  for (const action of (obligation.actions || []).filter((entry) => entry.request)) {
+    const target = targetOf(action, invoice);
+    if (target) {
+      add(target.before, (target.before || {}).observed_at, action.action_id, `event-done-${action.action_id}`, 'Read just before a hold request ran');
+      add(target.after, target.completed_at || (target.after || {}).observed_at, action.action_id, `event-done-${action.action_id}`, 'Read right after the action ran');
+    }
+  }
+  for (const { actionId, conflict } of foundChanges(obligation)) add(conflict.current_readback, conflict.observed_at, actionId, `event-found-${actionId}-${conflict.appeared_at}`, 'Read by an ARES check');
+  const last = obligation.recheck && obligation.recheck.independent;
+  if (last) add(last.invoice, last.finished_at, null, null, 'Read by an ARES check');
+  return reads;
+}
+
+// The newest one across every case on the same invoice in the same organization.
+// It is a fact about the invoice, and never evidence of what one action did.
+function latestInvoiceRead(obligation, all) {
+  if (!obligation) return null;
+  const same = [obligation, ...(all || []).filter((entry) => entry.case_id !== obligation.case_id
+    && entry.org_id === obligation.org_id && entry.native_invoice_id === obligation.native_invoice_id)];
+  return same.flatMap(erpReads).reduce((best, entry) => {
+    const [a, b] = [Date.parse(entry.at), best ? Date.parse(best.at) : -Infinity];
+    // The same moment can be stored twice. Keep the one a reader can open.
+    return a > b || (a - b > -1500 && !best.anchor && entry.anchor && entry.caseId === best.caseId) ? entry : best;
+  }, null);
+}
+
+function readWords(read) {
+  const left = outstanding(read);
+  return `${read.is_paid ? 'Paid' : read.on_hold ? 'On hold' : 'Not on hold'}${left ? `, with ${left} left to pay` : ''}`;
+}
+
+function agoText(iso) {
+  const age = ageText(iso);
+  return age === 'Unknown' ? '' : age === 'Now' ? 'less than a minute ago' : `${age} ago`;
+}
+
+function whenAgo(iso) {
+  const ago = agoText(iso);
+  return `${formatTime(iso) || 'at a time not recorded'}${ago ? ` (${ago})` : ''}`;
+}
+
+const REQUEST_ASKS = {
+  'bill.hold': 'Should this invoice go on hold?', 'bill.batch_hold': 'Should these invoices go on hold together?', 'bill.release': 'Should this hold be released?',
+};
+
+const OPENED_BY = {
+  'invoice.dispute.recorded': ['A dispute was recorded on this invoice. Is it valid?', 'Dispute recorded'],
+  'erp.purchase_invoice.revision_recorded': ['This invoice was changed in the ERP. Was that authorized?', 'Invoice changed in the ERP'],
+};
+
+// The question a person has to answer, and a short name for a list row.
+function questionOf(item, obligation, protection) {
+  if (!obligation) return ["This case's protection and decisions couldn't be loaded.", 'State not loaded'];
+  const { kind, conflict, stuck } = protection;
+  const { forMe, any } = waitingDecision(obligation);
+  if (kind === 'lapsed') {
+    const changed = (conflict.current_readback || {}).name;
+    if (changed && changed !== item.scope.native_invoice_id) return [`The batch hold no longer covers ${changed}. Was that intended?`, `Hold lost on ${changed}`];
+    if (conflict.kind === 'released_by_finance') return ['Finance released the hold. Was that intended?', 'Finance released the hold'];
+    if (conflict.kind === 'paid') return ['This invoice was paid after the hold. Was that payment right?', 'Paid after the hold'];
+    if (conflict.kind === 'edited') return ['This invoice changed after the hold. Does the hold still apply?', 'Invoice changed after the hold'];
+    return ['The hold no longer matches the invoice. Was that intended?', 'Hold no longer matches'];
+  }
+  if (forMe) return [REQUEST_ASKS[forMe.request.capability] || `${actionLabel(forMe)} needs a decision.`, `${actionLabel(forMe)} needs you`];
+  if (kind === 'peer') return ['The peer invoice changed. Should it still be payable?', 'Peer invoice changed'];
+  if (kind === 'unknown') return ['Is the hold in place? The last result is unknown.', 'Hold result unknown'];
+  if (stuck) return ["The hold was placed, but a check of it didn't pass. Is it safe to rely on?", 'Hold needs a check'];
+  if (any) return [`${actionLabel(any)} is waiting for another lab member. Who can decide it?`, `${actionLabel(any)} waiting`];
+  if (kind === 'superseded') return ['Another case has held this invoice since. Does this case still need work?', 'Held by a newer case'];
+  if (kind === 'overdue') return ['The next check of this hold is late. Is it still in place?', 'Hold check is late'];
+  if (kind === 'unchecked') return ['No independent check has confirmed this hold. Is it in place?', 'Hold not checked'];
+  if (item.status !== 'open') return ['This case is resolved.', 'Resolved'];
+  if (kind === 'held') return ['The hold is in place. Is the question behind it settled?', 'Hold in place'];
+  if (kind === 'released') return ['The hold was released through ARES. Is anything left to do?', 'Hold released'];
+  const { operation } = (obligation.observation && obligation.observation.record) || {};
+  return OPENED_BY[operation] || [operation ? `${operation} was recorded. Does it need action?` : 'What this case was opened from is not recorded.', operation || 'Opened from a record'];
+}
+
+function atStake(item, obligation, latest) {
+  if (!obligation) return NOT_LOADED;
+  const amount = obligation.observation ? formatAmount(obligation.observation.record) : '';
+  const { operation } = (obligation.observation && obligation.observation.record) || {};
+  const words = operation === 'invoice.dispute.recorded' ? 'disputed' : 'in the record that opened this case';
+  const left = latest && !latest.read.is_paid ? outstanding(latest.read) : '';
+  return [amount ? `${amount} ${words}.` : 'No amount is recorded in the record that opened this case.',
+    latest && latest.read.is_paid ? 'The ERP showed the invoice as paid at the last check.' : left ? `${left} was left to pay at the last ERP check.` : ''].filter(Boolean).join(' ');
+}
+
+// What leaving it alone can cost, as far as the last read supports.
+function ifYouWait(obligation, protection, latest) {
+  const deadline = 'No payment deadline is recorded.';
+  if (!obligation) return "Unknown. Don't assume payment is stopped.";
+  if (!latest) return `Unknown. ARES has no ERP check of this invoice. ${deadline}`;
+  if (latest.read.is_paid) return "The invoice was already paid at that check, so a hold can't stop it.";
+  if (!latest.read.on_hold) return `If nothing changed since that check, this invoice can be paid at any time. ${deadline}`;
+  if (protection.kind === 'held') return 'The hold was stopping payment at the last check. The supplier may be paid late while it stays on.';
+  return "The invoice showed a hold at that check. Don't assume payment is still stopped.";
+}
+
+function checkedSoFar(item, obligation, protection) {
+  if (!obligation) return [];
+  const { action, kind } = protection;
+  const lines = [];
+  if (action) {
+    const { recheck, checks, confirmed } = holdChecks(obligation, action);
+    const good = confirmed && !checkedInstead(action, item.scope.native_invoice_id) ? `last found the hold in place ${formatTime(recheck.last_confirmed_at)}` : 'none found the hold in place';
+    lines.push(!checks.length ? 'ARES: no finished check of this hold.'
+      : `ARES: ${checks.length === 1 ? '1 finished check' : `${checks.length} finished checks`} of this hold, ${good}${kind === 'lapsed' ? `, then found the change ${formatTime(protection.at)}` : ''}.`);
+  }
+  const found = (Array.isArray(obligation.defender_findings) ? obligation.defender_findings : [])[0];
+  const said = found && Array.isArray(found.outputs) ? found.outputs[0] : null;
+  if (said && (said.observed_behavior || said.why)) {
+    const early = kind === 'lapsed' && Date.parse(found.recorded_at) < Date.parse(protection.at);
+    lines.push(`Zoltra, ${formatTime(found.recorded_at) || 'time not recorded'}: ${said.observed_behavior || said.why}${/[.!?]$/.test(said.observed_behavior || said.why) ? '' : '.'}${early ? ' That was before this change was found.' : ''}`);
+  } else lines.push('Zoltra: no statement about this invoice in the latest results.');
+  const replies = repliesOf(obligation) || [];
+  if (replies.length && replies.every((reply) => replyState(reply).label === 'Verified')) lines.push(`Customer: ${replies.length === 1 ? '1 reply' : `${replies.length} replies`} found on the ticket.`);
+  return lines;
+}
+
+function stillUnknown(obligation, protection, latest) {
+  if (!obligation) return ['Everything about holds, checks and decisions on this case. Refresh to try again.'];
+  const { kind, conflict } = protection;
+  const open = [];
+  if (kind === 'lapsed') {
+    const by = (conflict.current_readback || {}).modified_by;
+    open.push(`Why the invoice changed. The ERP names ${by || 'no one'} and gives no reason.`);
+  }
+  if (latest) open.push(`Anything after ${formatTime(latest.at)}. No newer check is recorded.`);
+  else open.push("The invoice's state in the ERP. No check is recorded.");
+  const replies = repliesOf(obligation);
+  if (!replies) open.push("What the customer was told. The replies couldn't be read.");
+  else if (replies.some((reply) => replyState(reply).label !== 'Verified')) open.push(`What the customer was told. Replies: ${replySummary(obligation)}.`);
+  const payment = obligation.payment || {};
+  if (payment.state === 'unlinked') open.push('Whether a payment is in progress. None is linked to this case.');
+  else if (payment.state !== 'linked') open.push("Payments. Those records couldn't be read.");
+  return open;
+}
+
+function briefOf(item, obligation, all) {
+  const protection = protectionOf(obligation, all);
+  const latest = latestInvoiceRead(obligation, all);
+  const [question, short] = questionOf(item, obligation, protection);
+  const { forMe } = waitingDecision(obligation);
+  const { conflict, foundBy } = protection;
+  const [newest] = (obligation && Array.isArray(obligation.defender_findings) ? obligation.defender_findings : []);
+  const said = newest && Array.isArray(newest.outputs) ? newest.outputs[0] : null;
+  const event = protection.kind === 'lapsed' && foundBy ? `event-found-${foundBy}-${conflict.appeared_at}` : null;
+  const next = protection.kind !== 'lapsed' && forMe ? { text: 'Review decision', tab: 'actions', at: `decide-${forMe.action_id}` }
+    : event ? { text: 'See what changed', tab: 'timeline', at: event }
+      : protection.action ? { text: 'See the hold history', tab: 'timeline', at: `event-done-${protection.action.action_id}` }
+        : { text: 'Review the evidence', tab: 'evidence', at: null };
+  return { item, obligation, protection, latest, question, short, next,
+    tone: protection.tone || (forMe ? 'warn' : ''), label: protection.kind === 'lapsed' ? 'Protection lapsed' : forMe ? 'Decision needed' : protection.label,
+    stake: atStake(item, obligation, latest), wait: ifYouWait(obligation, protection, latest),
+    checked: checkedSoFar(item, obligation, protection), unknown: stillUnknown(obligation, protection, latest),
+    amounts: said ? amountNote(`${said.observed_behavior || ''} ${said.why || ''}`, obligation.observation && obligation.observation.record) : null,
+    recommend: `${nextStep(item, obligation, protection)}${protection.kind !== 'lapsed' && forMe ? ' Compare the request with the evidence, then approve it or decline it with a reason.' : ''}` };
+}
+
+function caseHash(caseId, { tab, at } = {}) {
+  const query = new URLSearchParams();
+  if (tab && tab !== 'summary') query.set('tab', tab);
+  if (at) query.set('at', at);
+  const text = query.toString();
+  return `#/cases/${encodeURIComponent(caseId)}${text ? `?${text}` : ''}`;
+}
+
+function caseTitle(item) {
+  return `${item.scope.native_invoice_id} · ${item.scope.org_id} · case ${item.case_id.slice(0, 8)}`;
+}
+
+// The decision, in the same words wherever it is shown.
+function decisionBlock(brief, { spot, heading = 'h2', actions = [], line = null }) {
+  const { item, latest, protection } = brief;
+  const elsewhere = latest && latest.caseId !== item.case_id;
+  return el('section', { class: `decide ${brief.tone}`, 'aria-label': 'The decision', dataset: { case: item.case_id } },
+    el('p', { class: 'decide-top' },
+      el('span', { class: `decide-label ${brief.tone}`, text: brief.label }),
+      severityNode(item, spot),
+      line,
+      protection.changedAt ? el('span', { class: 'decide-age', title: formatTime(protection.changedAt), text: `Changed ${agoText(protection.changedAt)}` }) : null),
+    el(heading, { id: `${spot}-question`, class: 'decide-question', text: brief.question }),
+    el('dl', { class: 'facts decide-facts' },
+      el('dt', { text: 'At stake' }), el('dd', { text: brief.stake }),
+      el('dt', { text: 'If you wait' }), el('dd', { text: brief.wait }),
+      el('dt', { text: 'Last checked' }), el('dd', {}, latest
+        ? [`${readWords(latest.read)}. ${latest.by}, ${whenAgo(latest.at)}. `, latest.anchor ? el('a', { id: `${spot}-check`, class: 'state-link', href: caseHash(latest.caseId, { tab: 'timeline', at: latest.anchor }), text: elsewhere ? `See it on case ${latest.caseId.slice(0, 8)}` : 'See this check' }) : elsewhere ? `From case ${latest.caseId.slice(0, 8)}.` : '']
+        : brief.obligation ? 'Never. No ERP check of this invoice is recorded.' : NOT_LOADED),
+      el('dt', { text: 'Already checked' }), el('dd', {}, brief.checked.length ? [...brief.checked.map((text) => el('p', { class: 'clamp', title: text, text })), brief.amounts] : NOT_LOADED),
+      el('dt', { text: 'Not known' }), el('dd', {}, brief.unknown.map((text) => el('p', { text })))),
+    el('p', { class: 'decide-next' }, el('strong', { text: 'Recommended' }), ` ${brief.recommend}`),
+    actions.some(Boolean) ? el('div', { class: 'decide-actions' }, actions) : null);
+}
+
+// ---------- Severity ----------
+// The server sends the highest severity on a finding a person recorded that
+// nobody has corrected, with that finding's ID. Null means nobody has assessed
+// the case. A value that never arrived is a failed read, which is not the same.
+function severityOf(item) {
+  const value = item ? item.assessed_severity : undefined;
+  if (value === null) return { value: 'none', word: 'Unassessed', title: 'No person has recorded a finding with a severity on this case', finding: null };
+  if (!SEVERITIES.includes(value)) return { value: 'failed', word: 'Not read', title: "This case's severity couldn't be read. Refresh to try again.", finding: null };
+  return { value, word: capitalize(value), title: 'The highest severity on a finding a person recorded on this case', finding: item.finding_id || null };
+}
+
+const severityFields = (from) => ({ assessed_severity: from ? from.assessed_severity : undefined, finding_id: from ? from.finding_id : undefined });
+
+// With a spot, the word links to the finding behind it.
+function severityNode(item, spot = null) {
+  const { value, word, title, finding } = severityOf(item);
+  return spot && finding ? el('a', { id: `${spot}-severity`, class: `sev sev-${value}`, title: `${title}. Open it.`, href: caseHash(item.case_id, { tab: 'timeline', at: `event-finding-${finding}` }), text: word })
+    : el('span', { class: `sev sev-${value}`, title, text: word });
+}
+
+// ---------- Contact, sources and pauses ----------
+// "Connected" is what the last contact found. It is always shown with its age,
+// and a quiet source is not a failed one.
+function contactOf(status) {
+  if (!status || typeof status !== 'object') return { text: 'Zoltra contact unknown', tone: 'warn' };
+  if (!status.checked_at) return { text: 'No contact with Zoltra recorded', tone: 'warn' };
+  const ago = agoText(status.checked_at);
+  if (status.connection !== 'connected') return { text: `Zoltra ${plainText(status.connection) || 'contact unknown'} when tried ${ago}`, tone: 'warn' };
+  return { text: `Zoltra last reached ${ago}`, tone: '' };
+}
+
+function zoltraStatus() {
+  const { data } = state.arrivals;
+  return data && data.defender ? data.defender.status : null;
+}
+
+async function readStatus() {
+  if (!state.me || state.status.busy) return;
+  state.status.busy = true;
+  const read = (path) => api(path, { quiet: true }).catch(() => ({ ok: false }));
+  const [pauses, search] = await Promise.all([read('/api/v1/pauses'), read('/api/v1/search?last=1')]);
+  Object.assign(state.status, { busy: false, at: Date.now(), pauses: pauses.ok ? pauses.data : null, sources: search.ok && search.data ? search.data.source_freshness || null : null });
+  if (state.me) paintStatus();
+}
+
+function sourcesWords(sources) {
+  if (!sources || !Array.isArray(sources.sources)) return { text: 'Source reads unknown', tone: 'warn' };
+  const collected = sources.sources.filter((entry) => entry.state !== 'unavailable');
+  const fresh = collected.filter((entry) => entry.state === 'fresh').length;
+  if (!collected.length) return { text: 'No collected sources', tone: '' };
+  return { text: `${fresh} of ${collected.length} sources current`, tone: fresh < collected.length ? 'warn' : '' };
+}
+
+function paintStatus() {
+  const facts = document.getElementById('strip-facts');
+  if (!facts || !state.me) return;
+  const { data } = state.arrivals;
+  const obligations = data && Array.isArray(data.obligations) ? data.obligations : null;
+  const link = (id, href, text, tone) => el('a', { id, class: tone || '', href, text });
+  const nodes = [];
+  if (obligations) {
+    const needing = casesNeedingYou(obligations);
+    const lapsed = needing.filter(({ need }) => need.rank === 0).length;
+    const free = obligations.filter((entry) => entry.case_status === 'open' && entry.owner === 'admin').length;
+    const late = obligations.filter((entry) => protectionOf(entry, obligations).kind === 'overdue').length;
+    nodes.push(link('strip-needs', '#/queue?view=needs', `${needing.length} ${needing.length === 1 ? 'needs' : 'need'} you`, needing.length ? 'danger' : ''));
+    if (lapsed) nodes.push(el('span', { text: `${lapsed} lapsed` }));
+    nodes.push(link('strip-unassigned', '#/queue?view=unassigned', `${free} unassigned`));
+    if (late) nodes.push(link('strip-late', '#/actions', `${late} ${late === 1 ? 'check' : 'checks'} late`, 'warn'));
+  } else nodes.push(el('span', { text: 'Counts not loaded' }));
+  const contact = contactOf(zoltraStatus());
+  const sources = sourcesWords(state.status.sources);
+  nodes.push(el('span', { class: `strip-contact ${contact.tone}`, text: contact.text }));
+  if (state.status.at) nodes.push(el('span', { class: `strip-sources ${sources.tone}`, text: sources.text }));
+  if (facts.textContent !== nodes.map((node) => node.textContent).join('')) facts.replaceChildren(...nodes);
+  const rail = document.getElementById('rail-contact');
+  rail.textContent = contact.text;
+  rail.className = `rail-contact ${contact.tone}`;
+  const paused = Boolean(state.status.pauses && state.status.pauses.global);
+  const button = document.getElementById('pause-toggle');
+  button.textContent = paused ? 'Paused' : 'Pause';
+  button.classList.toggle('paused', paused);
+  const panel = document.getElementById('shift-sources');
+  if (panel && obligations) panel.replaceWith(sourcesSection(obligations));
+}
+
+function paintClock() {
+  const node = document.getElementById('clock');
+  if (node && state.me) node.textContent = `${new Date(serverNow()).toISOString().slice(11, 16)} UTC`;
+}
+
+// Opens over the page, so what someone was typing stays where it is.
+function drawPausePanel() {
+  const panel = document.getElementById('pause-panel');
+  if (panel.hidden) { panel.replaceChildren(); return; }
+  panel.replaceChildren(state.status.pauses ? shiftPauseSection(state.status.pauses)
+    : section('Automation', 'Unknown', el('p', { class: 'empty', text: "Pauses couldn't be read. Refresh to try again." })));
+}
+
+function togglePause(open, back = true) {
+  const panel = document.getElementById('pause-panel');
+  const button = document.getElementById('pause-toggle');
+  panel.hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+  drawPausePanel();
+  if (open) { const first = panel.querySelector('input, button'); if (first) first.focus(); } else if (back) button.focus();
+}
+
+// ---------- What a grant allows now ----------
+// The server decides this on its own clock. "Eligible" only means the time window,
+// the lab pause and the grant's own scope pass. The invoice, its approval record
+// and the amount are still checked when an action runs, and can refuse it.
+const GRANT_STATES = {
+  eligible: ['Eligible', 'ok'], paused: ['Paused', 'warn'], revoked: ['Revoked', ''], expired: ['Expired', 'warn'],
+  not_yet_valid: ['Not started', ''], scope_restricted: ['No target left', 'warn'], invalid: ['Unknown', 'warn'],
+};
+// How long past its end an open page may wait for the server's own answer.
+const GRANT_ANSWER_MS = 3000;
+
+// The newest answer from the server, or what is known when it can't be reached.
+function grantState(grant, read = {}, now = serverNow()) {
+  const [label, tone] = GRANT_STATES[grant.effective_state] || ['Unknown', 'warn'];
+  const until = Date.parse(grant.valid_until);
+  const ended = Number.isFinite(until) && Date.parse(read.checked_at) >= until;
+  const asOf = formatTime(read.checked_at) || 'an unknown time';
+  const say = (note, live = false) => ({ label, tone, live, ended, note });
+  if (grant.effective_state === 'eligible') {
+    if (read.failed || now >= Date.parse(grant.effective_until) + GRANT_ANSWER_MS) return { label: 'Not confirmed', tone: 'warn', live: false, ended: now >= until, note: `It was eligible at ${asOf}, and ARES couldn't check it again. Don't rely on it.` };
+    return say(`Ends ${formatTime(grant.effective_until)}. ARES still checks each action before it runs.`, true);
+  }
+  if (grant.effective_state === 'paused') return say(`All automated work is paused, so this grant starts nothing now.${ended ? ` Its time also ran out ${formatTime(grant.valid_until)}, so lifting the pause won't bring it back.` : ''}`);
+  if (grant.effective_state === 'expired') return say(`Ended ${whenAgo(grant.valid_until)}. It can't start new actions.`);
+  if (grant.effective_state === 'not_yet_valid') return say(`Starts ${formatTime(grant.valid_from)}.`);
+  if (grant.effective_state === 'scope_restricted') return say('A saved precedent or its own scope leaves it with no invoice it may act on.');
+  if (grant.effective_state === 'revoked') return say('');
+  return say("The server couldn't confirm what it allows, so don't rely on it.");
+}
+
+// Precedents are guidance with dates. No action reads them as permission.
+function precedentState(precedent, now = serverNow()) {
+  if (precedent.status === 'revoked' || precedent.revoked) return { label: 'Revoked', tone: '' };
+  if (now >= Date.parse(precedent.valid_until)) return { label: 'Expired', tone: 'warn' };
+  if (now < Date.parse(precedent.valid_from)) return { label: 'Not started', tone: '' };
+  return { label: 'Current', tone: 'ok' };
+}
+
+// The exact target a hold on this case's invoice would name.
+const targetRef = (item) => `${item.scope.org_id}:ap:${item.scope.native_invoice_id}`;
+
+const authorityOf = (result) => (result.ok && result.data && Array.isArray(result.data.grants)
+  ? { grants: result.data.grants, pauses: result.data.pauses || null, checked_at: result.data.checked_at || null } : null);
+
 function parseHash(hash = window.location.hash) {
   const raw = hash.replace(/^#\/?/, '');
   const [pathPart, queryPart = ''] = raw.split('?');
@@ -1131,7 +1485,12 @@ function parseHash(hash = window.location.hash) {
   if (parts[0] === 'cases' && parts[1] && parts[2] === 'conversation') {
     return { name: 'conversation', id: decodeURIComponent(parts[1]) };
   }
-  if (parts[0] === 'cases' && parts[1]) return { name: 'case', id: decodeURIComponent(parts.slice(1).join('/')) };
+  if (parts[0] === 'cases' && parts[1]) {
+    const query = new URLSearchParams(queryPart);
+    const tab = query.get('tab');
+    return { name: 'case', id: decodeURIComponent(parts.slice(1).join('/')), tab: CASE_TABS.some(([id]) => id === tab) ? tab : 'summary', at: query.get('at') || null };
+  }
+  if (parts[0] === 'actions') return { name: 'actions' };
   if (parts[0] === 'search') {
     const query = new URLSearchParams(queryPart);
     const view = query.get('view');
@@ -1142,7 +1501,7 @@ function parseHash(hash = window.location.hash) {
   }
   if (parts[0] === 'coverage') return { name: 'coverage' };
   if (parts[0] === 'authority') return { name: 'authority' };
-  if (parts[0] === 'handoffs') return { name: 'handoffs', caseId: new URLSearchParams(queryPart).get('case') || null };
+  if (parts[0] === 'handoffs') return { name: 'handoffs', caseId: new URLSearchParams(queryPart).get('case') || null, read: new URLSearchParams(queryPart).get('read') || null };
   if (parts[0] === 'members') return { name: 'members' };
   if (parts[0] === 'profile') return { name: 'profile' };
   return { name: 'shift' };
@@ -1169,19 +1528,27 @@ function renderSignedOut() {
 function renderShell() {
   document.getElementById('signed-out').hidden = true;
   document.getElementById('app').hidden = false;
-  document.getElementById('who').textContent = `${state.me.display_name} · ${roleLabel(state.me.role)}`;
-  document.getElementById('rail-note').textContent = state.me.can_write
-    ? `${roleLabel(state.me.role)} in ${state.me.lab_id}`
-    : `${roleLabel(state.me.role)} in ${state.me.lab_id} (read only)`;
+  document.getElementById('who').textContent = state.me.display_name;
+  document.getElementById('who-mark').textContent = state.me.display_name.split(/\s+/).map((word) => word[0] || '').join('').slice(0, 2).toUpperCase();
+  document.getElementById('rail-note').textContent = `${roleLabel(state.me.role)}${state.me.can_write ? '' : ', read only'}`;
+  document.getElementById('lab').textContent = capitalize(state.me.lab_id);
+  paintClock();
+  paintStatus();
 }
 
-function setActiveNav(name) {
+const CRUMBS = { shift: ['Work', 'Shift'], queue: ['Work', 'Queue'], case: ['Queue', 'Case'], conversation: ['Case', 'Conversation'], search: ['Investigate', 'Hunt'], coverage: ['Investigate', 'Coverage'],
+  actions: ['Coordinate', 'Actions'], handoffs: ['Coordinate', 'Handoffs'], authority: ['ARES', 'Authority'], members: ['Account', 'Members'], profile: ['Account', 'Profile'] };
+
+function setActiveNav(route) {
+  const name = ['case', 'conversation'].includes(route.name) ? 'queue' : route.name;
   for (const link of document.querySelectorAll('[data-nav]')) {
     const active = link.dataset.nav === name;
     link.classList.toggle('active', active);
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
+  const [group, page] = CRUMBS[route.name] || CRUMBS.shift;
+  document.getElementById('crumb').replaceChildren(el('span', { text: group }), el('i', { 'aria-hidden': 'true', text: '/' }), el('strong', { text: page }));
 }
 
 function section(title, meta, body) {
@@ -1389,47 +1756,6 @@ function nextDecisionText(obligation, all) {
   return 'Review the evidence and choose the next step.';
 }
 
-function obligationLine(obligation, all) {
-  const decision = obligation.decision || {};
-  const effect = obligation.effect || {};
-  const recheck = (obligation.recheck && obligation.recheck.recorded) || {};
-  const { kind, label } = protectionOf(obligation, all);
-  return [
-    `Decision: ${plainText(decision.state) || 'not requested'}`,
-    `Action: ${plainText(effect.status) || 'none'}${effectReason(obligation) ? ` (${effectReason(obligation)})` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}`,
-    `Recheck: ${explainedRecheck(obligation, recheck) || `${plainText(recheck.last_result) || 'not run'}${recheck.conflict && recheck.conflict.kind ? ` (${plainText(recheck.conflict.kind)})` : ''}`}`,
-    kind === 'lapsed' ? 'Protection lapsed' : ['peer', 'superseded'].includes(kind) ? label : null,
-    `Customer replies: ${replySummary(obligation)}`,
-  ].filter(Boolean).join(' · ');
-}
-
-function obligationSection(obligations) {
-  if (!Array.isArray(obligations)) return section('Invoices under review', 'Unknown', el('p', { class: 'empty', text: "These couldn't be loaded. Refresh to try again." }));
-  const list = Array.isArray(obligations) ? obligations : [];
-  const body = list.length
-    ? list.map((obligation) => row([
-      el('a', {
-        id: `review-${obligation.case_id}`,
-        class: 'row-title',
-        href: `#/cases/${encodeURIComponent(obligation.case_id)}`,
-        text: `${obligation.native_invoice_id} - ${obligation.org_id}`,
-      }),
-      el('p', { class: 'row-sub', text: obligationLine(obligation, list) }),
-      el('p', { class: 'row-sub', text: nextDecisionText(obligation, list) }),
-    ], [
-      el('button', {
-        class: 'button secondary', type: 'button', text: 'Conversation',
-        onclick: (event) => { openConversationOverlay(obligation.case_id, event.currentTarget); },
-      }),
-      el('span', {
-        class: `pill ${statusTone(obligation.effect && obligation.effect.status)}`,
-        text: obligation.effect && obligation.effect.status ? plainText(obligation.effect.status) : 'pending',
-      }),
-    ]))
-    : el('p', { class: 'empty', text: 'No invoices under review.' });
-  return section('Invoices under review', `${list.length} tracked`, body);
-}
-
 function obligationDetail(obligation, all) {
   const decision = obligation.decision || {};
   const effect = obligation.effect || {};
@@ -1453,7 +1779,7 @@ function obligationDetail(obligation, all) {
     || (conflict && conflict.current_readback) || null;
   const detail = el('dl', { class: 'kv' },
     el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
-    el('dt', { text: 'Defender finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
+    el('dt', { text: 'Zoltra\'s finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
       amountNote(`${finding.observed_behavior || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record)),
     el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
     el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effectReason(obligation) ? `, ${effectReason(obligation)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
@@ -1509,6 +1835,8 @@ async function changePause(kind, scope, caseId, reason, draft) {
       : `Resumed ${scope === 'global' ? 'all automated work' : 'this case'}.`,
     'ok',
   );
+  await readStatus();
+  drawPausePanel();
   await rerender();
 }
 
@@ -1528,7 +1856,7 @@ function shiftPauseSection(pauses) {
       parts.push(el('p', { class: 'hint', text: 'Only the lab owner can lift a lab-wide pause.' }));
     }
   } else if (state.me.can_write) {
-    parts.push(el('p', { class: 'row-sub', text: 'Automated actions are running.' }));
+    parts.push(el('p', { class: 'row-note', text: 'No lab-wide pause is set. Pausing stops new automated actions. It releases no hold.' }));
     parts.push(pauseForm('pause', 'global', null, 'Pause all work', true));
   }
   if (pausedCases.length) {
@@ -1537,143 +1865,252 @@ function shiftPauseSection(pauses) {
       text: `Paused cases: ${pausedCases.map((item) => `${item.case_id} (${item.paused_by})`).join(', ')}`,
     }));
   }
-  return section('Automation', globalPause ? 'Lab paused' : 'Running', parts);
+  return section('Automation', globalPause ? 'Lab paused' : 'Not paused', parts);
 }
 
+// ---------- Shift ----------
+// One shift, not an inventory. The first decision is complete enough to act on.
+// Everything else is a short preview that opens the exact list behind it.
 function shiftNeedsSection(obligations) {
   if (!Array.isArray(obligations)) {
-    return section('Needs you', 'Unknown', el('p', { class: 'empty', text: "Protection and decisions couldn't be loaded. Refresh to try again." }));
+    const lost = section('Needs you', 'Unknown', el('p', { class: 'empty', text: "Protection and decisions couldn't be loaded. Refresh to try again." }));
+    lost.id = 'shift-needs';
+    return lost;
   }
   const needing = casesNeedingYou(obligations);
-  const shown = needing.slice(0, 5);
-  const node = section('Needs you', String(needing.length), needing.length ? [
-    ...shown.map(({ item, obligation, protection, need }) => row([
-      // A case can be listed in several sections, so each link has its own id
-      // and focus returns to the one that was used.
-      el('a', { id: `needs-${item.case_id}`, class: 'row-title', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.scope.native_invoice_id }),
-      el('p', { class: 'row-sub', text: `${item.case_id.slice(0, 8)} · ${item.scope.org_id} · owner ${item.owner_display_name} · case ${item.status === 'open' ? 'open' : 'closed'}` }),
-      el('p', { text: need.text }),
-      nextStep(item, obligation, protection) !== need.text ? el('p', { class: 'row-sub', text: nextStep(item, obligation, protection) }) : null,
-    ], el('span', { class: `pill ${need.rank === 0 ? 'danger' : 'warn'}`, text: need.label }))),
-    needing.length > shown.length ? el('p', { class: 'row-note' }, el('a', { class: 'state-link', href: '#/queue?view=needs', text: `Show all ${needing.length} in the queue` })) : null,
+  const [first, ...rest] = needing;
+  const shown = rest.slice(0, 4);
+  const node = section('Needs you', String(needing.length), first ? [
+    decisionCard(first, obligations),
+    ...shown.map(({ item, obligation, protection, need }) => {
+      const brief = briefOf(item, obligation, obligations);
+      return row([
+        el('a', { id: `needs-${item.case_id}`, class: 'row-title', href: caseHash(item.case_id), text: brief.question }),
+        el('p', { class: 'row-sub', text: `${caseTitle(item)} · owner ${item.owner_display_name}${item.status === 'open' ? '' : ' · case closed'}` }),
+        el('p', { class: 'row-line', text: nextStep(item, obligation, protection) }),
+      ], [severityNode(item, `needs-${item.case_id}`), el('span', { class: `pill ${need.rank === 0 ? 'danger' : 'warn'}`, text: need.label })]);
+    }),
+    needing.length > 1 ? el('p', { class: 'row-note' }, el('a', { class: 'state-link', href: '#/queue?view=needs', text: `Show all ${needing.length} in the queue` })) : null,
   ] : el('p', { class: 'empty', text: QUEUE_EMPTY.needs }));
   node.id = 'shift-needs';
   node.dataset.cases = needing.map(({ item, need }) => `${item.case_id} ${need.label}`).sort().join();
   return node;
 }
 
-function shiftContent(data, pauses) {
-  const labels = data.labels || {};
+function decisionCard({ item, obligation }, all) {
+  const brief = briefOf(item, obligation, all);
+  const lead = brief.next.tab === 'actions';
+  return decisionBlock(brief, { spot: `needs-${item.case_id}`, heading: 'h3',
+    line: el('span', { class: 'decide-id', text: `${caseTitle(item)} · owner ${item.owner_display_name}${item.status === 'open' ? '' : ' · case closed'}` }),
+    actions: [
+      el('a', { id: `needs-${item.case_id}`, class: 'button', href: caseHash(item.case_id, lead ? brief.next : {}), text: lead ? brief.next.text : 'Open case' }),
+      lead ? el('a', { id: `needs-open-${item.case_id}`, class: 'button secondary', href: caseHash(item.case_id), text: 'Open case' })
+        : el('a', { id: `needs-next-${item.case_id}`, class: 'button secondary', href: caseHash(item.case_id, brief.next), text: brief.next.text })] });
+}
+
+function waitingHandoffs(handoffs) {
+  const mine = (handoffs || []).filter((handoff) => !handoff.acknowledged && handoff.receiver_principal_id === state.me.principal_id);
+  if (!mine.length) return null;
+  const [latest] = mine;
+  return el('div', { id: 'shift-handoff', class: 'shift-handoff' },
+    el('p', {}, el('strong', { text: mine.length === 1 ? 'A handoff is waiting for you.' : `${mine.length} handoffs are waiting for you.` }),
+      ` ${mine.length === 1 ? 'Sent' : 'The latest was sent'} ${whenAgo(latest.created_at)} with ${(latest.next_checks || []).length === 1 ? '1 next check' : `${(latest.next_checks || []).length} next checks`}.`),
+    el('a', { id: 'shift-handoff-open', class: 'button secondary', href: `#/handoffs?read=${encodeURIComponent(latest.handoff_id)}`, text: 'Read handoff' }));
+}
+
+// Work the analyst may want next. Each line opens the list it was counted from.
+function shiftWorkSection(obligations, unclaimed) {
+  if (!Array.isArray(obligations)) return null;
+  const open = obligations.filter((entry) => entry.case_status === 'open');
+  const mine = open.filter((entry) => entry.owner === state.me.principal_id);
+  const free = open.filter((entry) => entry.owner === 'admin');
+  const others = open.filter((entry) => waitingRequests(entry).length && !waitingForMe(entry).length);
+  const oldest = (list) => (list.length ? `Oldest opened ${whenAgo(list.map((entry) => entry.opened_at).sort()[0])}.` : '');
+  const line = (id, href, count, name, text) => el('a', { id, class: 'work-line', href },
+    el('span', { class: 'work-count mono', text: count }), el('span', { class: 'work-name', text: name }), el('span', { class: 'work-text', text }));
+  return section('Open work', `${open.length} open`, el('div', { class: 'work-lines' },
+    line('work-mine', '#/queue?view=mine', String(mine.length), 'Mine', oldest(mine)),
+    line('work-unassigned', '#/queue?view=unassigned', String(free.length), 'Unassigned', free.length ? oldest(free) : 'Every open case has an owner.'),
+    others.length ? line('work-others', '#/actions', String(others.length), 'Waiting on others', 'Requests another lab member has to decide.') : null,
+    line('work-zoltra', '#/queue?view=zoltra', '-', 'Zoltra handling', 'Counted when you open the list. Each case is read separately.'),
+    line('work-nocase', '#/search?view=nocase', unclaimed.length >= RECORDS_LISTED ? `${RECORDS_LISTED}+` : String(unclaimed.length), 'Records with no case', unclaimed.length ? `Newest received ${whenAgo(unclaimed[0].received_at)}.` : 'None waiting.')));
+}
+
+// Claiming stays one click away, but only for the newest few.
+function shiftUnclaimedSection(unclaimed) {
+  if (!unclaimed.length) return null;
+  return section('Newest records with no case', `${Math.min(3, unclaimed.length)} of ${unclaimed.length >= RECORDS_LISTED ? `${RECORDS_LISTED} or more` : unclaimed.length}`, [
+    ...unclaimed.slice(0, 3).map((obs) => row([
+      el('a', { id: `record-${obs.ref}`, class: 'row-title', href: searchHash({ q: obs.native_invoice_id, record: obs.ref }), text: obs.native_invoice_id }),
+      el('p', { class: 'row-sub', text: observationSummary(obs) }),
+    ], state.me.can_write ? el('button', { class: 'button secondary', type: 'button', text: 'Claim case', 'aria-label': `Claim case for ${obs.native_invoice_id}, ${obs.native_id}`,
+      onclick: (event) => { void claimRecord({ ...obs.record, ref: obs.ref }, event.currentTarget); } }) : null)),
+    unclaimed.length > 3 ? el('p', { class: 'row-note' }, el('a', { class: 'state-link', href: '#/search?view=nocase', text: 'Show every record with no case' })) : null]);
+}
+
+// Results a check stands behind, with what each one costs. A past success that
+// no longer holds is not listed here.
+function shiftOutcomesSection(obligations) {
+  if (!Array.isArray(obligations)) return section('Verified now', 'Unknown', el('p', { class: 'empty', text: "These couldn't be loaded." }));
+  const held = obligations.map((entry) => ({ entry, protection: protectionOf(entry, obligations) })).filter(({ protection }) => protection.kind === 'held')
+    .sort((a, b) => Date.parse(b.protection.at) - Date.parse(a.protection.at));
+  const node = section('Verified now', held.length ? `${held.length} in place` : 'None', held.length ? [
+    ...held.slice(0, 3).map(({ entry, protection }) => el('div', { class: 'side-item' },
+      el('a', { id: `verified-${entry.case_id}`, class: 'row-title', href: caseHash(entry.case_id), text: `${entry.native_invoice_id} is on hold` }),
+      el('p', { class: 'row-sub', text: `${entry.org_id} · case ${entry.case_id.slice(0, 8)} · checked ${agoText(protection.at)}` }),
+      el('p', { text: protection.action.impact && protection.action.impact.summary ? `Cost: ${protection.action.impact.summary}` : 'Its cost to the business isn\'t recorded.' }))),
+    held.length > 3 ? el('p', { class: 'row-note' }, el('a', { class: 'state-link', href: '#/actions', text: `Show all ${held.length}` })) : null,
+  ] : el('p', { class: 'empty', text: 'No hold has a passing check right now.' }));
+  node.id = 'shift-outcomes';
+  return node;
+}
+
+function shiftChecksSection(obligations, handoffs) {
+  if (!Array.isArray(obligations)) return null;
+  const due = [
+    ...obligations.flatMap((entry) => {
+      const { kind, action } = protectionOf(entry, obligations);
+      const next = ['held', 'overdue'].includes(kind) && action.recheck ? action.recheck.next_at : null;
+      return next ? [{ at: next, text: `Hold on ${entry.native_invoice_id}`, sub: `ARES check · case ${entry.case_id.slice(0, 8)}`, caseId: entry.case_id }] : [];
+    }),
+    ...(handoffs || []).slice(0, 5).flatMap((handoff) => (handoff.next_checks || []).filter((check) => check.owner_principal_id === state.me.principal_id)
+      .map((check) => ({ at: check.due_at, text: check.summary, sub: `From a handoff, yours · case ${check.case_id.slice(0, 8)} · ARES doesn't record if it was done`, caseId: check.case_id }))),
+  ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const node = section('Checks due', due.length ? String(due.length) : 'None', due.length ? due.slice(0, 4).map((entry, index) => el('div', { class: 'side-item' },
+    el('a', { id: `due-${index}-${entry.caseId}`, class: 'row-title clamp', href: caseHash(entry.caseId), text: entry.text }),
+    el('p', { class: 'row-sub', text: entry.sub }),
+    el('p', { class: Date.parse(entry.at) < serverNow() ? 'warn-text' : '', text: `${Date.parse(entry.at) < serverNow() ? 'Was due' : 'Due'} ${formatTime(entry.at)}.` })))
+    : el('p', { class: 'empty', text: handoffs ? 'No hold check or handoff check is scheduled.' : handoffs === null ? "No hold check is scheduled. Handoff checks couldn't be loaded." : 'No hold check is scheduled. Handoff checks are still loading.' }));
+  node.id = 'shift-checks';
+  return node;
+}
+
+// Two separate facts per source: when ARES last read it, and what depends on it.
+function sourcesSection(obligations) {
+  const { sources, at } = state.status;
+  const list = sources && Array.isArray(sources.sources) ? sources.sources : null;
+  const open = obligations.filter((entry) => entry.case_status === 'open');
+  const uses = (entry) => open.filter((other) => other.source === entry.source).length;
+  // Sources that open cases depend on come first. The rest take one line.
+  const used = (list || []).filter(uses);
+  const idle = (list || []).filter((entry) => !uses(entry));
+  const words = { fresh: 'current', stale: 'out of date', unknown: 'no confirmed read', unavailable: 'not collected' };
+  const kinds = [...new Set(idle.map((entry) => entry.state))];
+  const node = section('Sources', !at ? 'Checking' : list ? sourcesWords(sources).text : 'Unknown', !at ? el('p', { class: 'empty', text: 'Checking when each source was last read.' })
+    : !list ? el('p', { class: 'empty', text: "Source reads couldn't be checked. Refresh to try again." })
+      : list.length ? [...used.map((entry) => {
+        const count = uses(entry);
+        const [word, tone] = { fresh: ['Current', ''], stale: ['Out of date', 'warn-text'], unknown: ['No confirmed read', 'warn-text'], unavailable: ['Not collected', ''] }[entry.state] || [plainText(entry.state), 'warn-text'];
+        return el('div', { class: 'side-item' },
+          el('p', { class: 'row-title', text: entry.source }),
+          el('p', {}, el('span', { class: tone, text: word }), entry.source_read_at ? `, last read ${whenAgo(entry.source_read_at)}.` : '.'),
+          count ? el('p', { class: 'row-sub', text: `${count} open ${count === 1 ? 'case uses' : 'cases use'} it.${['stale', 'unknown'].includes(entry.state) ? ' Newer activity may be missing.' : ''}` }) : null);
+      }), idle.length ? el('div', { class: 'side-item' }, el('p', { class: 'row-title', text: 'Not used by an open case' }),
+        kinds.map((kind) => el('p', { class: 'row-sub', text: `${capitalize(words[kind] || plainText(kind))}: ${idle.filter((entry) => entry.state === kind).map((entry) => entry.source).join(', ')}.` }))) : null] : el('p', { class: 'empty', text: 'No sources are recorded.' }));
+  node.id = 'shift-sources';
+  return node;
+}
+
+function shiftZoltraSection(defender, cases) {
+  const contact = contactOf(defender && defender.status);
+  const results = defender && Array.isArray(defender.results) ? defender.results : [];
+  return section('Zoltra', results.length ? `Last statement ${agoText(results[0].recorded_at) || 'time unknown'}` : 'No statements', [
+    el('p', { class: `side-item ${contact.tone ? 'warn-text' : ''}`, text: `${contact.text}. ARES can't tell from this if she is working now.` }),
+    ...results.slice(0, 2).map((item) => {
+      const first = (Array.isArray(item.outputs) ? item.outputs : [])[0] || {};
+      const match = cases.find((entry) => (entry.evidence_refs || []).some((ref) => (item.evidence_refs || []).includes(ref)));
+      return el('div', { class: 'side-item' },
+        el('p', { class: 'clamp', title: first.observed_behavior || '', text: first.observed_behavior || 'No text recorded.' }),
+        el('p', { class: 'row-sub' }, `${formatTime(item.recorded_at) || 'Time not recorded'}. `, match ? el('a', { id: `said-${item.turn_id}`, class: 'state-link', href: caseHash(match.case_id, { tab: 'timeline' }), text: `Case ${match.case_id.slice(0, 8)}` }) : 'No case uses this record.'));
+    })]);
+}
+
+function shiftContent(data, handoffs) {
   const cases = Array.isArray(data.cases) ? data.cases : [];
   const unclaimed = Array.isArray(data.unclaimed) ? data.unclaimed : [];
   const changes = Array.isArray(data.recent_changes) ? data.recent_changes : [];
-
-  const openCases = cases.filter((item) => item.status === 'open');
-  const openBody = openCases.length
-    ? openCases.map((item) => row(
-      [
-        el('a', { id: `open-${item.case_id}`, class: 'row-title', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.scope.native_invoice_id }),
-        el('p', { class: 'row-sub', text: `${item.scope.org_id} · owner ${labels[item.owner] || 'Lab member'} · opened ${formatTime(item.opened_at)}` }),
-      ],
-      [
-        el('button', {
-          class: 'button secondary', type: 'button', text: 'Conversation',
-          onclick: (event) => { openConversationOverlay(item.case_id, event.currentTarget); },
-        }),
-        el('span', { class: 'pill open', text: 'Open' }),
-      ],
-    ))
-    : el('p', { class: 'empty', text: 'No open cases. Claim new evidence to open one.' });
-
-  const unclaimedBody = unclaimed.length
-    ? unclaimed.map((obs) => {
-      const actions = [];
-      if (state.me.can_write) {
-        actions.push(el('button', {
-          class: 'button', type: 'button', text: 'Claim case',
-          onclick: (event) => { void claimRecord({ ...obs.record, ref: obs.ref }, event.currentTarget); },
-        }));
-      } else {
-        actions.push(el('span', { class: 'pill', text: 'Read only' }));
-      }
-      return row([
-        el('a', { id: `record-${obs.ref}`, class: 'row-title', href: searchHash({ q: obs.native_invoice_id, record: obs.ref }), text: obs.native_invoice_id }),
-        el('p', { class: 'row-sub', text: observationSummary(obs) }),
-      ], actions);
-    })
-    : el('p', { class: 'empty', text: 'No unclaimed evidence.' });
-
-  const changeBody = changes.length
-    ? changes.map((item) => row(
-      [
-        el('p', { class: 'row-title', text: `${item.principal_label} ${changeSummary(item.change)}` }),
-        el('p', { class: 'row-sub', text: `Revision ${item.revision} · ${formatTime(item.recorded_at)}` }),
+  return el('div', { class: 'shift' },
+    el('div', { class: 'shift-head' },
+      el('h1', { text: 'Shift' }),
+      el('p', {}, el('span', { id: 'shift-interval', text: intervalText() }), ' ', el('span', { id: 'shift-unseen', text: unseenText() }))),
+    el('div', { class: 'shift-main' },
+      waitingHandoffs(handoffs),
+      shiftNeedsSection(data.obligations),
+      shiftWorkSection(data.obligations, unclaimed),
+      shiftUnclaimedSection(unclaimed),
+      section('Recent changes', changes.length ? `Newest ${Math.min(5, changes.length)}` : 'None', changes.length ? changes.slice(0, 5).map((item) => row([
+        el('p', { text: `${item.principal_label} ${changeSummary(item.change)}` }),
+        el('p', { class: 'row-sub', text: formatTime(item.recorded_at) }),
         ...(attachInput(item) ? [recordLine(attachInput(item).evidence_ref, `recent-${item.change.target || ''}-${item.revision}`), attachNoteLine(attachInput(item))].flat() : []),
-      ],
-      item.change && item.change.target
-        ? [el('a', { class: 'ghost', href: `#/cases/${encodeURIComponent(item.change.target)}`, text: 'Open case' })]
-        : null,
-    ))
-    : el('p', { class: 'empty', text: 'No case activity yet.' });
-
-  return el('div', { class: 'stack' },
-    el('div', { class: 'heading' },
-      el('p', { class: 'eyebrow', text: 'Shift' }),
-      el('h1', { text: `Welcome, ${state.me.display_name}` }),
-      el('p', { id: 'shift-interval', text: intervalText() }),
-      el('p', { id: 'shift-unseen', text: unseenText() }),
-    ),
-    shiftNeedsSection(data.obligations),
-    shiftPauseSection(pauses),
-    section('Open cases', `${openCases.length} in ${data.lab_id}`, openBody),
-    section('Unclaimed evidence', `${unclaimed.length} waiting`, unclaimedBody),
-    defenderShiftSection(data.defender, cases),
-    obligationSection(data.obligations),
-    section('Recent activity', `${changes.length} changes`, changeBody),
-  );
-}
-
-function defenderStatusText(status) {
-  if (!status || typeof status !== 'object') return 'Defender status unavailable.';
-  const connection = status.connection || 'unknown';
-  const checked = status.checked_at ? `checked ${formatTime(status.checked_at)}` : 'not checked yet';
-  return `Defender ${plainText(connection)}, ${checked}`;
-}
-
-function defenderShiftSection(defender, cases) {
-  const status = defender && defender.status ? defender.status : null;
-  const results = defender && Array.isArray(defender.results) ? defender.results : [];
-  const body = [el('p', { class: 'row-sub', text: defenderStatusText(status) })];
-  if (!results.length) {
-    body.push(el('p', { class: 'empty', text: 'No defender findings yet. New evidence is sent to the defender automatically.' }));
-  } else {
-    for (const item of results) {
-      const outputs = Array.isArray(item.outputs) ? item.outputs : [];
-      const first = outputs[0] || {};
-      const matchingCase = cases.find((entry) => Array.isArray(item.evidence_refs)
-        && entry.evidence_refs && entry.evidence_refs.some((ref) => item.evidence_refs.includes(ref)));
-      body.push(row([
-        el('p', { class: 'row-title', text: first.observed_behavior || 'Defender finding' }),
-        el('p', { class: 'row-sub', text: `${item.defender_label || 'Lab defender'} - ${first.why || 'No explanation recorded'} - ${plainText(item.state) || 'state not recorded'} - ${formatTime(item.recorded_at)}` }),
-        el('p', { class: 'row-sub', text: `Uncertainty: ${first.uncertainty || 'not stated'}` }),
-      ], matchingCase
-        ? [el('a', { class: 'ghost', href: `#/cases/${encodeURIComponent(matchingCase.case_id)}`, text: 'Open case' })]
-        : null));
-    }
-  }
-  return section('Lab defender', status ? capitalize(plainText(status.connection || 'unknown')) : 'Unavailable', body);
+      ], item.change && item.change.target ? el('a', { id: `recent-${item.case_id}-${item.revision}`, class: 'state-link', href: caseHash(item.change.target), text: `Case ${String(item.change.target).slice(0, 8)}` }) : null))
+        : el('p', { class: 'empty', text: 'No case activity yet.' }))),
+    el('aside', { class: 'shift-side', 'aria-label': 'Shift status' },
+      shiftOutcomesSection(data.obligations),
+      shiftChecksSection(data.obligations, handoffs),
+      Array.isArray(data.obligations) ? sourcesSection(data.obligations) : null,
+      shiftZoltraSection(data.defender, cases)));
 }
 
 async function renderShiftView(token) {
   const ask = nextAsk();
-  const [result, pausesResult] = await Promise.all([api('/api/v1/shift'), api('/api/v1/pauses')]);
+  // Handoffs are a separate read. A slow one must not hold back the decisions.
+  const handoffs = api('/api/v1/handoffs').then((reply) => (reply.ok && Array.isArray(reply.data.handoffs) ? reply.data.handoffs : null), () => null);
+  const result = await api('/api/v1/shift');
+  const soon = await Promise.race([handoffs, new Promise((resolve) => { setTimeout(() => resolve(undefined), 400); })]);
   if (token !== state.renderToken) return null;
   if (!result.ok) throw new Error(errorMessage(result, 'Shift could not be loaded.'));
   state.shiftRecords = Array.isArray(result.data.unclaimed) ? result.data.unclaimed : null;
   // The page and the notice must describe the same moment.
   if (state.shiftRecords && Array.isArray(result.data.obligations) && !unsureWho()
     && state.arrivals.visit) takeNews(result.data, ask);
-  return shiftContent(result.data, pausesResult.ok ? pausesResult.data : null);
+  if (soon === undefined) void handoffs.then((late) => {
+    if (token !== state.renderToken || !document.getElementById('shift-checks')) return;
+    document.getElementById('shift-checks').replaceWith(shiftChecksSection(result.data.obligations, late));
+    const banner = waitingHandoffs(late);
+    const needs = document.getElementById('shift-needs');
+    if (!banner || !needs) return;
+    // Added above the decisions, so the page is moved by the same amount.
+    const top = needs.getBoundingClientRect().top;
+    needs.before(banner);
+    if (window.scrollY > 0) window.scrollBy(0, needs.getBoundingClientRect().top - top);
+  });
+  return shiftContent(result.data, soon);
+}
+
+// ---------- Actions ----------
+// Every request ARES stores, by case. What each one did is its own history. The
+// invoice's newest read is shown beside it and may come from another action.
+function obligationSection(obligations) {
+  const list = obligations.flatMap((obligation) => (obligation.actions || []).filter((action) => action.request).map((action) => ({ obligation, action })))
+    .sort((a, b) => requestedAt(b.action) - requestedAt(a.action));
+  const line = ({ obligation, action }) => {
+    const invoice = obligation.native_invoice_id;
+    const latest = latestInvoiceRead(obligation, obligations);
+    const { recheck, confirmed } = holdChecks(obligation, action);
+    const did = tookEffect(action, invoice) ? 'Hold carried out' : wasReleased(action, invoice) ? 'Hold released' : resultUnknown(action, invoice) ? 'Result unknown' : capitalize(plainText(action.status));
+    const found = !isHold(action) || !tookEffect(action, invoice) ? null
+      : recheck.conflict ? `Its last check found a change ${formatTime(recheck.conflict.observed_at)}.` : confirmed ? `Its last good check was ${formatTime(recheck.last_confirmed_at)}.` : 'No independent check has confirmed it.';
+    return row([
+      el('a', { id: `action-${action.action_id}`, class: 'row-title', href: caseHash(obligation.case_id, { tab: 'timeline', at: `event-asked-${action.action_id}` }), text: `${actionLabel(action)} on ${invoice}` }),
+      el('p', { class: 'row-sub', text: `${obligation.org_id} · case ${obligation.case_id.slice(0, 8)} · owner ${obligation.owner_display_name} · requested ${formatTime((action.requested || {}).at || action.created_at)}` }),
+      el('p', { class: 'row-line', text: `${did}.${['refused', 'declined'].includes(action.status) && action.reason && action.reason !== 'operator_declined' ? ` Reason: ${plainText(action.reason)}.` : ''}${found ? ` ${found}` : ''}` }),
+      el('p', { class: 'row-sub', text: latest ? `Newest read of this invoice, from any case: ${readWords(latest.read).toLowerCase()}, ${whenAgo(latest.at)}.` : 'No ERP read of this invoice is recorded.' }),
+    ], el('span', { class: `pill ${action.status === 'awaiting_decision' ? 'warn' : ''}`, text: action.status === 'awaiting_decision' ? 'Waiting for a decision' : did }));
+  };
+  const waiting = list.filter(({ action }) => action.status === 'awaiting_decision');
+  const rest = list.filter(({ action }) => action.status !== 'awaiting_decision');
+  return [
+    section('Waiting for a decision', String(waiting.length), waiting.length ? waiting.map(line) : el('p', { class: 'empty', text: 'No request is waiting.' })),
+    section('History', rest.length ? `${rest.length}, newest first` : 'None', rest.length ? rest.map(line) : el('p', { class: 'empty', text: 'No action has been requested yet.' }))];
+}
+
+async function renderActionsView(token) {
+  const result = await api('/api/v1/obligations');
+  if (token !== state.renderToken) return null;
+  if (!result.ok || !Array.isArray(result.data.obligations)) throw new Error(errorMessage(result, "Actions couldn't be loaded."));
+  return el('div', { class: 'stack' },
+    el('div', { class: 'heading' }, el('h1', { text: 'Actions' }), el('p', { text: 'Holds and releases requested on any case, and what their own checks found.' })),
+    obligationSection(result.data.obligations));
 }
 
 // ---------- Queue: list and preview ----------
@@ -1714,15 +2151,23 @@ function caseFromObligation(entry) {
   return {
     case_id: entry.case_id, revision: entry.case_revision, owner: entry.owner, owner_display_name: entry.owner_display_name,
     status: entry.case_status, opened_at: entry.opened_at,
-    scope: { org_id: entry.org_id, source: entry.source, native_invoice_id: entry.native_invoice_id },
+    scope: { org_id: entry.org_id, source: entry.source, native_invoice_id: entry.native_invoice_id }, ...severityFields(entry),
   };
 }
 
-// Cases that need a person first, then the server's order (oldest first).
-function sortQueue(entries) {
+// Shift's order: live loss, then decisions, then checks that need a person.
+function byUrgency(entries) {
   return entries.map((entry, index) => ({ entry, index }))
     .sort((a, b) => (a.entry.need ? a.entry.need.rank : 9) - (b.entry.need ? b.entry.need.rank : 9) || a.index - b.index)
     .map(({ entry }) => entry);
+}
+
+// The queue's order: assessed severity from critical down, then the oldest, then
+// the case ID. Unassessed is not a low severity. Those cases follow, oldest first.
+function sortQueue(entries) {
+  const rank = ({ item }) => { const at = SEVERITIES.indexOf(item.assessed_severity); return at < 0 ? SEVERITIES.length : SEVERITIES.length - 1 - at; };
+  return entries.slice().sort((a, b) => rank(a) - rank(b) || Date.parse(a.item.opened_at) - Date.parse(b.item.opened_at)
+    || (a.item.case_id < b.item.case_id ? -1 : a.item.case_id > b.item.case_id ? 1 : 0));
 }
 
 // What Zoltra has been asked on a case and hasn't finished, from the stored
@@ -1784,7 +2229,7 @@ async function readEachCase(entries, view, token) {
 }
 
 function queueRow(entry, selected) {
-  const { item, protection, need, note } = entry;
+  const { item, obligation, protection, need, note } = entry;
   const invoice = item.scope.native_invoice_id;
   const status = item.status === 'open' ? 'Open' : 'Resolved';
   const main = need && need.rank === 1 ? { label: 'Decision', tone: 'warn' } : protection;
@@ -1792,22 +2237,115 @@ function queueRow(entry, selected) {
   const shown = note && !need ? note : main;
   const under = !note ? status : need ? note.label : note.under || main.label;
   const age = ageText(item.opened_at);
+  const [question, short] = questionOf(item, obligation, protection);
   return el('div', {
     class: `q-row${selected ? ' selected' : ''}`, role: 'option', id: `row-${item.case_id}`,
     'aria-selected': selected ? 'true' : 'false', tabindex: selected ? '0' : '-1',
-    'aria-label': `${invoice}, ${item.scope.org_id}, case ${item.case_id.slice(0, 8)}. ${status}. ${shown.label}. ${note ? `${under}. ` : ''}Owner ${item.owner_display_name}. Age ${age}. Severity not set.`,
+    'aria-label': `${invoice}, ${item.scope.org_id}, case ${item.case_id.slice(0, 8)}. ${short}. ${status}. ${shown.label}. ${note ? `${under}. ` : ''}Owner ${item.owner_display_name}. Age ${age}. Severity ${severityOf(item).word.toLowerCase()}.`,
     dataset: { caseId: item.case_id },
   },
-  el('span', { class: 'q-quiet', title: 'No severity is recorded for this case', text: 'Not set' }),
+  severityNode(item),
   el('span', { class: 'q-cell' },
-    el('span', { class: 'q-main', text: invoice, title: invoice }),
-    el('span', { class: 'q-sub mono', text: `${item.case_id.slice(0, 8)} · ${item.scope.org_id}` })),
-  el('span', { class: 'q-cell' }, el('span', { class: 'q-owner', text: item.owner_display_name, title: item.owner_display_name })),
+    el('span', { class: 'q-main', text: short, title: question }),
+    el('span', { class: 'q-sub', text: `${invoice} · ${item.case_id.slice(0, 8)}`, title: `${invoice}, case ${item.case_id}` })),
+  el('span', { class: 'q-cell' },
+    el('span', { class: 'q-owner', text: item.owner_display_name, title: item.owner_display_name }),
+    el('span', { class: 'q-sub', text: item.scope.org_id, title: item.scope.org_id })),
   el('span', { class: 'q-cell' },
     el('span', { class: `q-state ${shown.tone}`, text: shown.label }),
     el('span', { class: 'q-sub', text: under })),
   el('span', { class: 'q-age mono', text: age, title: `Opened ${formatTime(item.opened_at)}` }));
 }
+
+// A severity recorded while the list is open changes its row but not the order,
+// so nothing moves under someone's hands. They sort again when they want to.
+function queueOrder(moved) {
+  return moved ? el('button', { id: 'queue-order', class: 'q-sort', type: 'button', text: 'Sort again', title: 'A severity or case changed after this list was sorted', onclick: () => { void rerender(); } })
+    : el('span', { id: 'queue-order', text: 'Severity \u2193', title: 'Highest assessed severity first, then oldest. Unassessed cases follow, oldest first.' });
+}
+
+function takeoverPart(item, protection) {
+  const draft = { scope: item.case_id, kind: 'takeover reason', ref: item.case_id, base: item.revision, protection };
+  if (!state.me.can_write || item.status !== 'open' || item.owner === state.me.principal_id) return null;
+  return el('details', { id: 'takeover', class: 'takeover', open: readDraft(draft) ? 'open' : undefined,
+    ontoggle: (event) => { if (event.currentTarget.open && event.currentTarget.contains(document.activeElement)) document.getElementById('takeover-reason').focus(); } },
+  el('summary', { id: 'takeover-open', class: 'button secondary', text: 'Take over' }),
+  el('form', {
+    class: 'form',
+    onsubmit: (event) => {
+      event.preventDefault();
+      const reason = event.currentTarget.elements.takeover_reason.value.trim();
+      if (!reason) { setNotice('Enter a reason before taking over the case.', 'error'); return; }
+      if (draftIsStale(draft)) { setNotice(STALE_DRAFT, 'error'); return; }
+      void takeOverCase(item.case_id, item.revision, reason);
+    },
+  },
+  el('label', { for: 'takeover-reason', text: `Why are you taking this case from ${item.owner_display_name || 'its owner'}?` }),
+  draftField(el('textarea', { id: 'takeover-reason', name: 'takeover_reason', maxlength: '400', required: 'required', placeholder: 'Why does this case need to move to you?' }), draft),
+  draftNote(draft, 'case'),
+  el('div', { class: 'actions' },
+    el('button', { class: 'button', type: 'submit', text: 'Take over case' }),
+    el('span', { class: 'hint', text: 'You become the owner, and automated actions on this case pause.' }))));
+}
+
+function queuePreview(entry, all, caseState) {
+  const { item, obligation, protection } = entry;
+  const invoice = item.scope.native_invoice_id;
+  const siblings = (all || []).filter((other) => other.case_id !== item.case_id && other.case_status === 'open'
+    && other.org_id === item.scope.org_id && other.native_invoice_id === invoice);
+  const findings = obligation && Array.isArray(obligation.defender_findings) ? obligation.defender_findings : [];
+  const finding = findings[0] && Array.isArray(findings[0].outputs) ? findings[0].outputs[0] || null : null;
+  const unsent = draftsFor(item.case_id).length;
+  const brief = briefOf(item, obligation, all);
+  const lead = brief.next.tab === 'actions';
+  return [
+    el('div', { class: 'p-head' },
+      el('button', { id: 'preview-back', class: 'button secondary p-back', type: 'button', text: 'Back to list', onclick: () => { closePreview(); } }),
+      el('div', { class: 'p-title' },
+        el('h2', { id: 'preview-title', tabindex: '-1', text: invoice }),
+        el('p', { class: 'row-sub', text: `${item.scope.org_id} · case ${item.case_id.slice(0, 8)} · owner ${item.owner_display_name} · ${item.status === 'open' ? 'open' : 'resolved'}` })),
+      el('button', { id: 'preview-hide', class: 'button secondary p-hide', type: 'button', text: 'Hide preview', onclick: () => { togglePreview(); } }),
+      takeoverPart(item, obligation ? protection.label : undefined)),
+    el('nav', { class: 'case-tabs p-tabs', 'aria-label': 'Open part of this case' }, CASE_TABS.map(([id, label]) => (id === 'summary' ? el('span', { class: 'case-tab active', 'aria-current': 'true', text: label })
+      : el('a', { id: `preview-${id}`, class: 'case-tab', href: caseHash(item.case_id, { tab: id }), text: label })))),
+    unsent ? el('p', { class: 'row-note', text: `You have unsent text on this case. Open the case to finish it.` }) : null,
+    decisionBlock(brief, { spot: 'preview', heading: 'h3', actions: [
+      el('a', { id: 'preview-open', class: 'button', href: caseHash(item.case_id, lead ? brief.next : {}), text: lead ? brief.next.text : 'Open case' }),
+      lead ? null : el('a', { id: 'preview-next', class: 'button secondary', href: caseHash(item.case_id, brief.next), text: brief.next.text }),
+      state.me.can_write && item.status === 'open' ? el('a', { id: 'preview-handoff', class: 'button secondary', href: `#/handoffs?case=${encodeURIComponent(item.case_id)}`, text: 'Prepare handoff' }) : null] }),
+    entry.note ? el('section', { class: 'p-part' }, el('h3', { text: state.queue && state.queue.view === 'zoltra' ? 'What Zoltra is doing' : 'Review' }), el('p', { text: entry.note.detail })) : null,
+    el('section', { class: 'p-part', 'aria-label': 'Current state' }, el('h3', { text: 'This case\'s hold' }), currentStateBlock(item, obligation, all, caseState)),
+    siblings.length ? el('section', { class: 'p-part' }, el('h3', { text: 'Other open cases on this invoice' }),
+      siblings.map((other) => el('p', {}, el('button', {
+        class: 'link mono', type: 'button', text: other.case_id.slice(0, 8), 'aria-label': `Preview case ${other.case_id.slice(0, 8)}`,
+        onclick: () => { void selectCase(other.case_id, { focus: 'preview' }); },
+      }), ` ${questionOf(caseFromObligation(other), other, protectionOf(other, all))[1]}, opened ${formatTime(other.opened_at)}, owner ${other.owner_display_name}`))) : null,
+    el('section', { class: 'p-part' }, el('h3', { text: 'What the records show' }), joinedFacts(item, obligation, all)),
+    el('section', { class: 'p-part' }, el('h3', { text: 'What opened this case' }), sourceRecord(obligation && obligation.observation)),
+    el('section', { class: 'p-part' }, el('h3', { text: 'Zoltra\'s latest statement' }),
+      finding
+        ? el('div', {},
+          el('p', { text: finding.observed_behavior || finding.why || 'No text recorded.' }),
+          amountNote(`${finding.observed_behavior || finding.why || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record),
+          finding.uncertainty ? el('p', { class: 'row-sub', text: `Unsure about: ${finding.uncertainty}` }) : null,
+          el('p', { class: 'row-sub', text: formatTime(findings[0].recorded_at) }))
+        : el('p', { class: 'row-sub', text: 'None in the latest results. Open the case for its full history.' })),
+    el('section', { class: 'p-part' }, el('h3', { text: 'Case details' }),
+      el('dl', { class: 'facts' },
+        el('dt', { text: 'Severity' }), el('dd', {}, severityNode(item, 'details')),
+        el('dt', { text: 'Opened' }), el('dd', { text: formatTime(item.opened_at) }),
+        el('dt', { text: 'Revision' }), el('dd', { class: 'mono', text: String(item.revision) }),
+        el('dt', { text: 'Case ID' }), el('dd', { class: 'mono', text: item.case_id }))),
+  ].filter(Boolean);
+}
+
+function togglePreview() {
+  state.queuePreviewHidden = !state.queuePreviewHidden;
+  document.getElementById('queue').classList.toggle('list-only', state.queuePreviewHidden);
+  if (state.queuePreviewHidden) document.getElementById('preview-show').focus();
+  else { const hide = document.getElementById('preview-hide'); if (hide) hide.focus(); }
+}
+
 
 function sourceRecord(observation) {
   if (!observation || !observation.record) return el('p', { class: 'empty', text: "The source record couldn't be loaded." });
@@ -1831,48 +2369,6 @@ function storedRecord(record) {
     el('pre', { id: 'stored-record', class: 'record', tabindex: '0', text: JSON.stringify(record, null, 2) }));
 }
 
-function queuePreview(entry, all, caseState) {
-  const { item, obligation } = entry;
-  const invoice = item.scope.native_invoice_id;
-  const siblings = (all || []).filter((other) => other.case_id !== item.case_id && other.case_status === 'open'
-    && other.org_id === item.scope.org_id && other.native_invoice_id === invoice);
-  const findings = obligation && Array.isArray(obligation.defender_findings) ? obligation.defender_findings : [];
-  const finding = findings[0] && Array.isArray(findings[0].outputs) ? findings[0].outputs[0] || null : null;
-  const unsent = draftsFor(item.case_id).length;
-  const href = `#/cases/${encodeURIComponent(item.case_id)}`;
-  return [
-    el('div', { class: 'p-head' },
-      el('button', { id: 'preview-back', class: 'button secondary p-back', type: 'button', text: 'Back to list', onclick: () => { closePreview(); } }),
-      el('div', { class: 'p-title' },
-        el('h2', { id: 'preview-title', tabindex: '-1', text: invoice }),
-        el('p', { class: 'row-sub', text: `${item.scope.org_id} · owner ${item.owner_display_name} · ${item.status === 'open' ? 'open' : 'resolved'}` })),
-      el('a', { class: 'button', href, text: 'Open case' })),
-    unsent ? el('p', { class: 'row-note', text: `You have unsent text on this case. Open the case to finish it.` }) : null,
-    el('section', { 'aria-label': 'Current state' }, currentStateBlock(item, obligation, all, caseState)),
-    el('section', { class: 'p-part' }, el('h3', { text: 'What the records show' }), joinedFacts(item, obligation, all)),
-    entry.note ? el('section', { class: 'p-part' }, el('h3', { text: state.queue && state.queue.view === 'zoltra' ? 'What Zoltra is doing' : 'Review' }), el('p', { text: entry.note.detail })) : null,
-    el('section', { class: 'p-part' }, el('h3', { text: 'What opened this case' }), sourceRecord(obligation && obligation.observation)),
-    el('section', { class: 'p-part' }, el('h3', { text: 'Defender analysis' }),
-      finding
-        ? el('div', {},
-          el('p', { text: finding.observed_behavior || finding.why || 'No text recorded.' }),
-          amountNote(`${finding.observed_behavior || finding.why || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record),
-          finding.uncertainty ? el('p', { class: 'row-sub', text: `Unsure about: ${finding.uncertainty}` }) : null,
-          el('p', { class: 'row-sub', text: `${findings[0].defender_label || 'Lab defender'}, ${formatTime(findings[0].recorded_at)}` }))
-        : el('p', { class: 'row-sub', text: 'None in the latest results. Open the case for its full history.' })),
-    siblings.length ? el('section', { class: 'p-part' }, el('h3', { text: 'Other open cases on this invoice' }),
-      siblings.map((other) => el('p', {}, el('button', {
-        class: 'link mono', type: 'button', text: other.case_id.slice(0, 8), 'aria-label': `Preview case ${other.case_id.slice(0, 8)}`,
-        onclick: () => { void selectCase(other.case_id, { focus: 'preview' }); },
-      }), ` opened ${formatTime(other.opened_at)}, owner ${other.owner_display_name}`))) : null,
-    el('section', { class: 'p-part' }, el('h3', { text: 'Case details' }),
-      el('dl', { class: 'facts' },
-        el('dt', { text: 'Severity' }), el('dd', { text: 'Not set' }),
-        el('dt', { text: 'Opened' }), el('dd', { text: formatTime(item.opened_at) }),
-        el('dt', { text: 'Revision' }), el('dd', { class: 'mono', text: String(item.revision) }),
-        el('dt', { text: 'Case ID' }), el('dd', { class: 'mono', text: item.case_id }))),
-  ].filter(Boolean);
-}
 
 function findQueueEntry(caseId) {
   const queue = state.queue;
@@ -1927,21 +2423,23 @@ async function selectCase(caseId, { focus = null } = {}) {
   }
   const paint = (caseState) => {
     const inside = pane.contains(document.activeElement);
-    const key = inside ? focusKey(document.activeElement) : null;
+    const { key, caret } = inside ? typingPlace(pane) : { key: null, caret: null };
+    const takeover = pane.dataset.caseId === caseId && pane.querySelector('#takeover') ? pane.querySelector('#takeover').open : false;
     const again = pane.dataset.caseId === caseId;
     const top = again ? pane.scrollTop : 0;
-    const stored = again ? pane.querySelector('details') : null;
+    const stored = again ? pane.querySelector('details.original') : null;
     const storedTop = stored ? stored.querySelector('pre').scrollTop : 0;
     const fresh = el('div', {}, queuePreview(findQueueEntry(caseId) || entry, queue.obligations, caseState));
     if (again && fresh.textContent === pane.textContent) return;
     pane.dataset.caseId = caseId;
     pane.replaceChildren(...fresh.childNodes);
-    if (stored && stored.open && pane.querySelector('details')) {
-      pane.querySelector('details').open = true;
+    if (stored && stored.open && pane.querySelector('details.original')) {
+      pane.querySelector('details.original').open = true;
       pane.querySelector('pre').scrollTop = storedTop;
     }
     pane.scrollTop = top;
-    if (inside && key && pane.querySelector(key)) pane.querySelector(key).focus({ preventScroll: true });
+    if (takeover && pane.querySelector('#takeover')) pane.querySelector('#takeover').open = true;
+    if (inside && key) restoreFocus(pane, { key, caret });
   };
   queue.repaint = null;
   const known = queue.states.get(caseId);
@@ -2030,11 +2528,6 @@ function queueDivider() {
   });
 }
 
-function togglePreview(button) {
-  state.queuePreviewHidden = !state.queuePreviewHidden;
-  document.getElementById('queue').classList.toggle('list-only', state.queuePreviewHidden);
-  button.textContent = state.queuePreviewHidden ? 'Show preview' : 'Hide preview';
-}
 
 function renderQueue(queue) {
   const needs = queue.needs === null ? '?' : String(queue.needs);
@@ -2055,14 +2548,14 @@ function renderQueue(queue) {
   return el('div', { id: 'queue', class: `queue${state.queuePreviewHidden ? ' list-only' : ''}` },
     el('section', { class: 'q-list', 'aria-labelledby': 'queue-title' },
       el('div', { class: 'q-tools' },
-        el('h1', { id: 'queue-title', tabindex: '-1', text: 'Queue' }), tabs,
-        el('button', { class: 'strip-button q-hide', type: 'button', text: state.queuePreviewHidden ? 'Show preview' : 'Hide preview', onclick: (event) => { togglePreview(event.currentTarget); } })),
+        el('h1', { id: 'queue-title', class: 'sr-only', tabindex: '-1', text: 'Queue' }), tabs,
+        el('button', { id: 'preview-show', class: 'strip-button q-hide', type: 'button', text: 'Show preview', onclick: () => { togglePreview(); } })),
       queue.obligations ? null : el('p', { class: 'q-warn', role: 'status', text: "Protection and decisions couldn't be loaded. This list can't show what needs you." }),
       QUEUE_ABOUT[queue.view] ? el('p', { id: 'queue-about', class: 'q-about', text: `${QUEUE_ABOUT[queue.view]}${unread ? ` ${unread} ${unread === 1 ? "case couldn't" : "cases couldn't"} be checked.` : ''}` }) : null,
       el('p', { id: 'queue-away', class: 'q-warn', hidden: 'hidden', text: "The case you're previewing isn't in this list. It stays open until you pick another." }),
-      el('div', { class: 'q-head', 'aria-hidden': 'true' }, ['Severity', 'Case', 'Owner', queue.view === 'zoltra' ? 'Zoltra' : queue.view === 'unreviewed' ? 'Review' : 'Protection', 'Age'].map((text) => el('span', { text }))),
+      el('div', { class: 'q-head' }, queueOrder(false), ['Case', 'Owner', queue.view === 'zoltra' ? 'Zoltra' : queue.view === 'unreviewed' ? 'Review' : 'Protection', 'Age'].map((text) => el('span', { text }))),
       el('div', {
-        id: 'queue-rows', class: 'q-rows', role: rows.length ? 'listbox' : undefined, 'aria-label': 'Cases',
+        id: 'queue-rows', class: 'q-rows', role: rows.length ? 'listbox' : undefined, 'aria-label': 'Cases, highest severity first, then oldest',
         onkeydown: queueKeys,
         onclick: (event) => {
           const node = event.target.closest('.q-row');
@@ -2100,7 +2593,7 @@ async function renderQueueView(token) {
   const byCase = new Map((obligations || []).map((entry) => [entry.case_id, entry]));
   const needing = casesNeedingYou(obligations || []);
   const items = Array.isArray(result.data.items) ? result.data.items : [];
-  let entries = route.view === 'needs' ? needing
+  let entries = route.view === 'needs' ? sortQueue(needing)
     : sortQueue(items.map((item) => queueEntry(item, byCase.get(item.case_id) || null, obligations)));
   if (deep) {
     entries = await readEachCase(entries, route.view, token);
@@ -2327,6 +2820,13 @@ function intervalText() {
   return `First visit in this browser, started ${at(visit.startedAt)}.${from ? ` It covers ${from}.` : ''}${missing}`;
 }
 
+// Unseen work from before this visit's interval began is carried over, not new.
+function carriedOver() {
+  const { arrivals } = state;
+  const start = intervalStart() || (arrivals.visit ? arrivals.visit.startedAt : 0);
+  return arrivals.items.filter((entry) => unseenKeys(entry).every((key) => Date.parse(entry.at[key]) < start));
+}
+
 function unseenText() {
   const { arrivals } = state;
   if (arrivals.failed) return "Can't check for unseen work right now.";
@@ -2334,9 +2834,8 @@ function unseenText() {
   const count = arrivals.items.length;
   const more = arrivals.gap ? ` ${gapText()}` : '';
   if (!count) return `No unseen items.${(arrivals.floor || arrivals.shownFloor || {}).handoff ? ' Routine cases from before your first handoff here are not counted.' : ''}${more}`;
-  const start = intervalStart();
-  const older = arrivals.items.filter((entry) => unseenKeys(entry).every((key) => Date.parse(entry.at[key]) < start)).length;
-  return `${count} ${count === 1 ? 'item' : 'items'} you haven't seen${older ? `, ${older} from before that` : ''}.${more}`;
+  const older = carriedOver().length;
+  return `${count - older} new since then, ${older} older ${older === 1 ? 'item' : 'items'} you haven't seen.${more}`;
 }
 
 function paintInterval() {
@@ -2579,6 +3078,9 @@ function updatePageInPlace(obligations) {
     node.setAttribute('aria-label', fresh.getAttribute('aria-label'));
     node.replaceChildren(...fresh.childNodes);
   }
+  const order = document.getElementById('queue-order');
+  const moved = sortQueue(queue.entries).some((entry, index) => entry !== queue.entries[index]);
+  if (order && moved !== (order.tagName === 'BUTTON')) order.replaceWith(queueOrder(moved));
   if (queue.repaint) queue.repaint();
 }
 
@@ -2604,6 +3106,11 @@ function arrivalsLabel() {
   if (arrivals.failed) return needing ? `${needing} ${needing === 1 ? 'needs' : 'need'} you, can't check` : "Can't check new items";
   if (!arrivals.checkedAt) return 'Checking for new items';
   if (!count) return arrivals.gap ? 'There may be more records' : 'No new items';
+  const older = carriedOver().length;
+  if (older) {
+    const parts = [count > older ? `${count - older} new` : '', `${older} older unseen`, needing ? `${needing} ${needing === 1 ? 'needs' : 'need'} you` : ''];
+    return parts.filter(Boolean).join(', ');
+  }
   if (!needing) return `${count} new ${count === 1 ? 'item' : 'items'}`;
   return count > needing ? `${count} new, ${needing} ${needing === 1 ? 'needs' : 'need'} you`
     : `${needing} new ${needing === 1 ? 'item needs' : 'items need'} you`;
@@ -2655,7 +3162,7 @@ function arrivalsPanel() {
       el('a', { id: 'arrival-records', class: 'button secondary', href: '#/shift', text: 'See on Shift', onclick: (event) => { openArrival(records[0], event); } })) : null,
     arrivals.gap ? el('div', { class: 'arrivals-item' },
       el('p', { class: 'row-title', text: 'There may be more records' }),
-      el('p', { text: `${gapText()} You can look for them in Search.` }),
+      el('p', { text: `${gapText()} You can look for them in Hunt.` }),
       el('button', {
         id: 'arrivals-gap', class: 'button secondary', type: 'button', text: 'I have checked these',
         onclick: () => {
@@ -2682,12 +3189,13 @@ function paintArrivals() {
   const needing = arrivals.items.filter((entry) => entry.need);
   button.textContent = label;
   button.title = `${label} (F8)`;
-  button.classList.toggle('some', (arrivals.items.length > 0 || Boolean(arrivals.gap)) && !arrivals.failed);
+  button.classList.toggle('some', (needing.length > 0 || arrivals.items.length > carriedOver().length || Boolean(arrivals.gap)) && !arrivals.failed);
   button.classList.toggle('lapsed', needing.some((entry) => entry.need.rank === 0) && !arrivals.failed);
   button.classList.toggle('failed', Boolean(arrivals.failed));
   button.setAttribute('aria-expanded', String(arrivals.open));
   panel.hidden = !arrivals.open;
   paintInterval();
+  paintStatus();
   // Speak once for each thing that is new, and once when checks start failing.
   const unseen = new Set(arrivals.items.flatMap((entry) => unseenKeys(entry)));
   if (arrivals.failed) unseen.add(`failed|${arrivals.failed}`);
@@ -2763,7 +3271,7 @@ function watchArrivals() {
     noteOverlayCaret();
     if (state.arrivals.open && !panel.contains(event.target) && !button.contains(event.target)) closeArrivals(false);
   });
-  setInterval(() => { if (document.visibilityState === 'visible') { void checkArrivals(); void checkNewer(); } }, ARRIVALS_EVERY_MS);
+  setInterval(() => { if (document.visibilityState === 'visible') { void checkArrivals(); void checkNewer(); void readStatus(); } }, ARRIVALS_EVERY_MS);
   // A hidden tab stops asking, then catches up when it is shown again.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') { noteActive(); return; }
@@ -2872,7 +3380,7 @@ function decisionSheet(action, item, drafts) {
   } else {
     parts.push(el('p', { class: 'empty', text: 'Your role is read only. An operator or owner can decide.' }));
   }
-  return el('div', { class: 'decision-sheet' }, parts);
+  return el('div', { id: `decide-${action.action_id}`, class: 'decision-sheet', tabindex: '-1' }, parts);
 }
 
 async function saveDecisionDraft(action, text, local) {
@@ -3087,11 +3595,11 @@ function caseStateSection(item, caseState, pausesState) {
   const waiting = Array.isArray(stateData.waiting_action_ids) ? stateData.waiting_action_ids : [];
   const rows = [
     el('dt', { text: 'Source data' }), el('dd', { text: sourceFreshness(caseState) }),
-    el('dt', { text: 'Defender' }), el('dd', { text: `${capitalize(plainText(stateData.defender_connection || 'unknown'))}${stateData.defender_down ? ' (down)' : ''}` }),
+    el('dt', { text: 'Zoltra' }), el('dd', { text: zoltraStatus() ? `${contactOf(zoltraStatus()).text}.` : `${capitalize(plainText(stateData.defender_connection || 'unknown'))}. The time of that contact isn't recorded here.` }),
     el('dt', { text: 'Waiting on decision' }), el('dd', { text: !caseState ? NOT_LOADED : stateData.worker_waiting_on_decision ? `Yes - ${waiting.join(', ') || 'action pending'}` : 'No' }),
     el('dt', { text: 'Incident' }), el('dd', { text: !caseState ? NOT_LOADED : incident.sustained ? `Ongoing (${(incident.basis || []).map(plainText).join(', ')})` : 'No ongoing incident' }),
-    el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : pausesState ? 'Running' : NOT_LOADED }),
-    el('dt', { text: 'Lab automation' }), el('dd', { text: globalPause ? `Paused by ${globalPause.paused_by} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : pausesState ? 'Running' : NOT_LOADED }),
+    el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
+    el('dt', { text: 'Lab automation' }), el('dd', { text: globalPause ? `Paused by ${globalPause.paused_by} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
   ];
   const controls = [];
   if (!pausesState) {
@@ -3101,11 +3609,6 @@ function caseStateSection(item, caseState, pausesState) {
       local
         ? pauseForm('resume', 'case', item.case_id, 'Resume case', true)
         : pauseForm('pause', 'case', item.case_id, 'Pause case', true),
-      globalPause
-        ? (state.me.role === 'owner'
-          ? pauseForm('resume', 'global', null, 'Resume all work', true)
-          : el('span', { class: 'hint', text: 'Only the lab owner can lift a lab-wide pause.' }))
-        : pauseForm('pause', 'global', null, 'Pause all work', true),
     ));
   } else if (local || globalPause) {
     controls.push(el('p', { class: 'hint', text: 'Your role is read only. An operator or owner can change this.' }));
@@ -3358,6 +3861,7 @@ function findingTargets(caseId) {
 
 function openFinding(caseId, ref) {
   const id = findingId(ref, 'section');
+  if (document.getElementById('finding-forms')) revealPart(document.getElementById('finding-forms'));
   if (!document.getElementById(id)) {
     findingForms.open.add(findingKey(caseId, ref));
     drawFindings();
@@ -3549,7 +4053,7 @@ function findingSection(ctx, ref) {
   box('observed', model, 'observed', 'What happened', 1000, { hint: 'Only what the records show.', required: true }),
   box('why', model, 'why', 'Why it matters', 1000, { required: true }),
   checks('records', 'Records you used', refs.map((entry) => ({ value: entry, text: recordName(entry) })), model, 'refs', {
-    hint: 'Include records that go against your finding. To use a record from another case, add it to this one from Search first.', empty: 'No record is linked to this case. Add one from Search first.', onpick: true }),
+    hint: 'Include records that go against your finding. To use a record from another case, add it to this one from Hunt first.', empty: 'No record is linked to this case. Add one from Hunt first.', onpick: true }),
   list('against', 'What goes against it', 10, () => '', 'Add another', (entry, index) => el('textarea', { id: at(`against-${index}`), maxlength: '500', value: entry, 'aria-label': `What goes against it, ${index + 1}`,
     placeholder: index ? undefined : 'If you found nothing, leave this empty.', oninput: (event) => { model.against[index] = event.target.value; keep(); } })),
   box('unsure', model, 'unsure', "What you're not sure about", 600, { required: true }),
@@ -3744,6 +4248,7 @@ const VOICES = {
 };
 
 function showEntry(node) {
+  revealPart(node);
   // A long entry starts at its title, so its name and time are in view.
   node.scrollIntoView({ block: node.offsetHeight > window.innerHeight / 2 ? 'start' : 'center' });
   node.focus({ preventScroll: true });
@@ -4269,7 +4774,9 @@ function missingBlock(input, records, failed) {
   if (findings && !findings.length) missing.push('No analyst finding is recorded.');
   if (findings && findings.length >= 100) missing.push('Only the first 100 findings are shown. There may be newer ones.');
   if (turns && !turns.some((turn) => outputsAbout(item, turn).length)) missing.push('No Zoltra statement about this item is shown.');
-  if (turns && item.evidence_refs.length > 1) missing.push("Zoltra's reviews of records added later may not be shown here.");
+  // The server sends a review of an added record only once it has finished.
+  if (turns && item.evidence_refs.length > 1) missing.push("A Zoltra review of a record added later is shown once it finishes. One that is still running or failed isn't.");
+  if (turns && turns.length >= 50) missing.push('Only the newest 50 Zoltra reviews are shown. There may be older ones.');
   if (!item.evidence_refs.length) missing.push('No record is linked to this case.');
   if (!missing.length) return null;
   return el('div', { id: 'case-missing', class: 'missing' }, el('h3', { text: "What we don't know" }), el('ul', {}, missing.map((text) => el('li', { text }))));
@@ -4294,7 +4801,7 @@ function holdPlace(change) {
   const started = window.scrollY;
   const active = document.activeElement;
   const at = view.contains(active) ? active.getBoundingClientRect().top : -1;
-  const mark = at >= 0 && at < window.innerHeight ? active : [...view.querySelectorAll('.event, .section')].find((node) => node.getBoundingClientRect().top >= 0);
+  const mark = at >= 0 && at < window.innerHeight ? active : [...view.querySelectorAll('.event, .section')].find((node) => node.getClientRects().length && node.getBoundingClientRect().top >= 0);
   const key = mark ? focusKey(mark) : null;
   const from = mark ? mark.getBoundingClientRect().top : 0;
   change();
@@ -4469,9 +4976,269 @@ function stillToDo({ findings, handoffs, isOpen, person }) {
     missing ? el('p', { text: "Findings or handoffs couldn't be loaded, so there may be more to do. Refresh to try again." }) : null);
 }
 
+// ---------- Case: one decision, stable tabs, sources beside them ----------
+// Every tab stays on the page while another is shown, so half-typed text, a
+// chosen option and an open section are never rebuilt by looking elsewhere.
+const CASE_TABS = [['summary', 'Summary'], ['timeline', 'Timeline'], ['evidence', 'Evidence'], ['entities', 'Entities'], ['actions', 'Actions'], ['notes', 'Notes'], ['finding', 'Finding']];
+const tabScroll = new Map();
+
+function shownTab() {
+  const tab = document.querySelector('#view .case-tab[aria-selected="true"]');
+  return tab ? tab.dataset.tab : null;
+}
+
+function showCaseTab(name, { focus = false } = {}) {
+  const view = document.getElementById('view');
+  const from = shownTab();
+  const bar = view.querySelector('.case-tabs');
+  if (!from || !bar) return;
+  const { id } = parseHash();
+  if (from !== name) tabScroll.set(`${id}|${from}`, window.scrollY);
+  for (const tab of bar.querySelectorAll('.case-tab')) {
+    const on = tab.dataset.tab === name;
+    tab.setAttribute('aria-selected', String(on));
+    tab.classList.toggle('active', on);
+    tab.tabIndex = on ? 0 : -1;
+    document.getElementById(`panel-${tab.dataset.tab}`).hidden = !on;
+    if (on && focus) tab.focus({ preventScroll: true });
+    if (on) tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  if (from === name) return;
+  savePlace({}, caseHash(id, { tab: name }));
+  // Back to where this tab was left, or to its top if the bar has been passed.
+  const top = Math.max(0, bar.parentElement.getBoundingClientRect().top + window.scrollY + bar.offsetTop - 84);
+  if (window.scrollY > top || tabScroll.has(`${id}|${name}`)) window.scrollTo(0, tabScroll.get(`${id}|${name}`) ?? top);
+}
+
+// Anything can ask for a part of the case by its element, whatever tab holds it.
+function revealPart(node) {
+  const panel = node.closest('[role="tabpanel"]');
+  if (panel && panel.hidden) showCaseTab(panel.dataset.tab);
+}
+
+function caseTabs(active, marks) {
+  return el('div', { class: 'case-tabs', role: 'tablist', 'aria-label': 'Parts of this case',
+    onkeydown: (event) => {
+      const names = CASE_TABS.map(([id]) => id);
+      const at = names.indexOf(shownTab());
+      const next = { ArrowRight: (at + 1) % names.length, ArrowLeft: (at + names.length - 1) % names.length, Home: 0, End: names.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      showCaseTab(names[next], { focus: true });
+    } },
+  CASE_TABS.map(([id, label]) => el('button', { id: `tab-${id}`, class: `case-tab${id === active ? ' active' : ''}`, type: 'button', role: 'tab', 'aria-selected': String(id === active), 'aria-controls': `panel-${id}`,
+    tabindex: id === active ? '0' : '-1', dataset: { tab: id }, onclick: () => { showCaseTab(id); } }, label, marks[id] ? el('span', { class: 'tab-mark', text: marks[id] }) : null)));
+}
+
+function casePanel(id, active, ...body) {
+  return el('div', { id: `panel-${id}`, class: 'stack case-panel', role: 'tabpanel', 'aria-labelledby': `tab-${id}`, dataset: { tab: id }, hidden: id === active ? undefined : 'hidden' }, body);
+}
+
+// Names as the records wrote them. ARES doesn't decide that two names are the
+// same person or company, so none are merged here.
+function entitiesSection(item, obligation, all) {
+  const { org_id: org, source, native_invoice_id: invoice } = item.scope;
+  const rows = [];
+  const seen = new Set();
+  const add = (kind, name, from, href) => {
+    if (!name || seen.has(`${kind}|${name}`)) return;
+    seen.add(`${kind}|${name}`);
+    rows.push(row([el('p', { class: 'row-title', text: name }), el('p', { class: 'row-sub', text: `${kind}. ${from}` })],
+      el('a', { id: `entity-${rows.length}`, class: 'state-link', href: href || searchHash({ q: name }), text: 'Find records', 'aria-label': `Find records for ${name}` })));
+  };
+  add('Invoice', invoice, `The item this case is about, in ${org} / ${source}.`, searchHash({ org, source, item: invoice }));
+  add('Organization', org, 'Named by the case.', searchHash({ org }));
+  const latest = latestInvoiceRead(obligation, all);
+  if (latest) {
+    add('Supplier', latest.read.supplier, `From the ERP read ${formatTime(latest.at)}.`);
+    add('Supplier bill', latest.read.bill_no, `From the ERP read ${formatTime(latest.at)}.`);
+  }
+  for (const action of (obligation && obligation.actions) || []) {
+    if (!action.request) continue;
+    add('Peer invoice', afterRef(action.request.peer_ref), `Named in the ${actionLabel(action).toLowerCase()} requested ${formatTime((action.requested || {}).at)}.`);
+    const target = targetOf(action, invoice);
+    add('ERP account', target && target.after && target.after.modified_by, `Changed the invoice ${formatTime((target && target.after && target.after.modified_at) || '')}.`);
+  }
+  for (const { conflict } of obligation ? foundChanges(obligation) : []) add('ERP account', (conflict.current_readback || {}).modified_by, `Changed ${(conflict.current_readback || {}).name || 'an invoice'} ${formatTime(conflict.appeared_at)}.`);
+  const list = el('div', {}, rows);
+  const first = obligation && obligation.observation;
+  const fill = (record, native) => { if (record && record.actor) { add(record.actor_kind === 'human' ? 'Person in a record' : 'Account in a record', record.actor, `From record ${native}.`); list.replaceChildren(...rows); } };
+  if (first) fill(first.record, first.native_id);
+  for (const ref of item.evidence_refs || []) {
+    if (first && first.ref === ref) continue;
+    if (storedRecords.has(ref)) fill(storedRecords.get(ref), storedRecords.get(ref).native_id);
+    else void readStored(ref).then(() => { const record = storedRecords.get(ref); if (record) holdPlace(() => fill(record, record.native_id)); });
+  }
+  return section('Entities', 'As the records name them', [obligation ? null : el('p', { class: 'row-note', text: "Holds and checks couldn't be loaded, so names from them are missing." }), list,
+    el('p', { class: 'row-note', text: "ARES doesn't check whether two names are the same person or company." })]);
+}
+
+// What people wrote on this case, word for word, in one place.
+function notesSection(changes, handoffs, person) {
+  const written = changes.map((change) => ({ change, input: (change.change && change.change.input) || {} })).filter(({ input }) => input.note || input.reason)
+    .map(({ change, input }) => ({ id: `event-change-${change.revision}`, at: change.recorded_at, who: change.principal_label || person(change.principal_id), did: changeSummary(change.change), text: input.note || input.reason }));
+  for (const entry of handoffs || []) written.push({ id: `event-handoff-${entry.handoff_id}`, at: entry.created_at, who: entry.created_by_label || person(entry.created_by), did: 'wrote a next check in a handoff', text: entry.next_check.summary });
+  written.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  return section('Notes', written.length ? `${written.length}, newest first` : 'None', [
+    written.length ? written.map((entry) => el('div', { class: 'row' }, el('div', { class: 'row-main' },
+      el('p', { class: 'row-title', text: `${entry.who} ${entry.did}` }), el('blockquote', { class: 'note-text', text: entry.text }),
+      el('p', { class: 'row-sub' }, `${formatTime(entry.at)}. `, jumpTo(entry.id, 'Go to it in the timeline', 'note')))))
+      : el('p', { class: 'empty', text: handoffs ? 'No one has written a note, takeover reason or resolution on this case.' : "No notes were found, but handoffs couldn't be loaded." }),
+    handoffs || !written.length ? null : el('p', { class: 'row-note', text: "Handoffs couldn't be loaded, so there may be more." })]);
+}
+
+function findingsSection(findings, person, control) {
+  const list = (findings || []).slice().reverse();
+  return section('Findings by people', findings ? (list.length ? `${list.length} recorded` : 'None') : 'Unknown', [
+    !findings ? el('p', { class: 'empty', text: "These couldn't be loaded. Refresh to try again." })
+      : list.length ? list.map((finding) => row([
+        el('p', { class: 'row-title', text: finding.subject }),
+        el('p', { class: 'row-line', text: finding.why }),
+        el('p', { class: 'row-sub' }, `${person(finding.authored_by)}, ${formatTime(finding.recorded_at)}.${(finding.correction_ids || []).length ? ' Corrected since.' : ''} `, jumpTo(`event-finding-${finding.finding_id}`, 'Read it in full', 'finding')),
+      ], el('span', { class: `sev sev-${finding.severity}`, text: capitalize(plainText(finding.severity)) })))
+        : el('p', { class: 'empty', text: 'No person has recorded a finding, so this case has no assessed severity.' }), control]);
+}
+
+// ---------- Source inspector ----------
+// Shows one exact record beside the claim that cites it. The tabs, the scroll
+// and anything being typed stay as they are.
+async function inspectRecord(ref, opener, back = opener ? focusKey(opener) : state.inspect && state.inspect.back) {
+  const box = document.getElementById('inspector');
+  if (!box) return;
+  const { id } = parseHash();
+  savePlace({ inspect: ref, inspectBack: back });
+  state.inspect = { ref, caseId: id, back };
+  const frame = (title, sub, body, hash) => {
+    box.replaceChildren(
+      el('div', { class: 'inspect-head' },
+        el('div', {}, el('h2', { id: 'inspect-title', tabindex: '-1', text: title }), sub ? el('p', { class: 'row-sub', text: sub }) : null),
+        el('button', { id: 'inspect-close', class: 'button secondary', type: 'button', text: 'Close', 'aria-label': 'Close the record', onclick: () => { closeInspector(); } })),
+      el('div', { class: 'inspect-body' }, hash ? el('p', {}, el('a', { id: 'inspect-hunt', class: 'state-link', href: hash, text: 'Open in Hunt' })) : null, body));
+  };
+  const side = box.parentElement;
+  side.classList.add('inspecting');
+  box.hidden = false;
+  frame('Record', 'Loading', el('p', { class: 'empty', role: 'status', text: 'Loading record...' }));
+  if (opener) document.getElementById('inspect-title').focus({ preventScroll: true });
+  const detail = await readRecord(ref, storedRecords.get(ref));
+  if (!box.isConnected || !state.inspect || state.inspect.ref !== ref) return;
+  const hadFocus = box.contains(document.activeElement);
+  if (detail.failed) frame('Record not shown', null, el('p', { class: 'empty', text: detail.failed === 'missing' ? "That record isn't in this lab. Nothing else is shown in its place." : "That record couldn't be loaded. Close this, then select it again." }));
+  else {
+    const { record, entity } = detail;
+    const { org_id: org, source, native_invoice_id: name } = record.subject;
+    const amount = formatAmount(record);
+    const facts = Object.entries(record.facts && typeof record.facts === 'object' ? record.facts : {}).filter(([key]) => !amount || !['amount_minor', 'currency'].includes(key));
+    const others = entity ? entity.cases.filter((item) => item.case_id !== id) : [];
+    frame(`Record ${record.native_id}`, `${name} · ${org} / ${source}`, [
+      el('dl', { class: 'facts' },
+        el('dt', { text: 'What' }), el('dd', { text: record.operation || 'Not recorded' }),
+        el('dt', { text: 'Result' }), el('dd', { text: record.result ? plainText(record.result) : 'Not recorded' }),
+        el('dt', { text: 'Who' }), el('dd', { text: record.actor ? `${record.actor} (${plainText(record.actor_kind) || 'type not recorded'})` : 'Not recorded' }),
+        amount ? [el('dt', { text: 'Amount' }), el('dd', { class: 'mono', text: amount })] : null,
+        el('dt', { text: 'Happened' }), el('dd', { text: formatTime(record.occurred_at) || 'Not recorded' }),
+        el('dt', { text: 'Received' }), el('dd', { text: formatTime(record.received_at) || 'Not recorded' }),
+        facts.map(([key, value]) => [el('dt', { text: capitalize(plainText(key)) }), el('dd', { class: 'mono', text: typeof value === 'object' ? JSON.stringify(value) : String(value) })])),
+      el('p', { class: 'p-note', text: "This is the cleaned-up copy ARES stores. The source's original isn't kept here." }),
+      el('div', { class: 'p-part' }, el('h3', { text: 'Other cases on this item' }), !entity ? el('p', { class: 'row-sub', text: "Unknown. These couldn't be loaded." })
+        : others.length ? el('ul', { class: 'p-list' }, others.map(caseLine)) : el('p', { class: 'row-sub', text: 'None.' })),
+      el('details', { class: 'original' }, el('summary', { text: 'Show stored record' }), el('pre', { class: 'record', tabindex: '0', text: JSON.stringify(record, null, 2) }))],
+    searchHash({ q: name, record: ref }));
+  }
+  if (hadFocus) document.getElementById('inspect-title').focus({ preventScroll: true });
+}
+
+function closeInspector() {
+  const box = document.getElementById('inspector');
+  const { back } = state.inspect || {};
+  state.inspect = null;
+  savePlace({ inspect: null, inspectBack: null });
+  if (!box) return;
+  box.hidden = true;
+  box.replaceChildren();
+  box.parentElement.classList.remove('inspecting');
+  // The link may be on a tab that is hidden now. Its tab bar is the nearest thing in view.
+  const opener = back ? document.querySelector(`#view ${back}`) : null;
+  const near = opener && opener.getClientRects().length ? opener : document.querySelector('#view .case-tab.active');
+  if (near) near.focus({ preventScroll: true });
+}
+
+// A plain click on a record link opens it here. A click with a modifier key, or
+// Open in Hunt, still goes to the full page.
+function caseClicks(event) {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+  const link = event.target instanceof Element ? event.target.closest('a[href^="#/search"], a[href^="#/cases/"]') : null;
+  if (!link || link.id === 'inspect-hunt') return;
+  const route = parseHash(link.getAttribute('href'));
+  if (route.name === 'search' && route.record) {
+    event.preventDefault();
+    void inspectRecord(route.record, link);
+  } else if (route.name === 'case' && route.id === parseHash().id && route.at) {
+    // The same case: go to the exact entry without loading the page again.
+    const node = document.getElementById(route.at);
+    if (!node) return;
+    event.preventDefault();
+    showEntry(node);
+  }
+}
+
+// ---------- Beside the case ----------
+// Whether ARES could act on this exact invoice without asking. A pause comes
+// first, because the server checks it before any grant.
+function caseAuthority(item, read) {
+  const target = targetRef(item);
+  const pauses = (read && read.pauses) || {};
+  const local = (pauses.cases || []).find((entry) => entry.case_id === item.case_id) || null;
+  const naming = read ? read.grants.filter((grant) => (grant.allowed_targets || []).includes(target)).map((grant) => ({ grant, now: grantState(grant, read) })) : [];
+  const live = naming.filter(({ now }) => now.live);
+  const stopped = pauses.global ? 'All automated work is paused.' : local ? 'This case is paused.' : '';
+  const why = pauses.global || local;
+  const shown = state.caseGrants && state.caseGrants.pauses;
+  const paused = (from) => Boolean(from && (from.global || (from.cases || []).some((entry) => entry.case_id === item.case_id)));
+  const word = !read ? 'Unknown' : read.failed ? 'Not confirmed' : stopped ? 'Paused' : live.length ? 'Eligible' : 'None now';
+  return el('div', { id: 'case-authority' }, section('Standing authority', word, el('div', { class: 'side-item' },
+    !read ? el('p', { text: "Grants and pauses couldn't be loaded. Don't assume any action can run without approval." })
+      : stopped ? el('p', { text: `${stopped} ARES starts nothing on this invoice by itself${live.length ? ', even though a grant covers it' : ''}. Paused ${formatTime(why.paused_at)}: ${why.reason}` })
+        : live.length ? el('p', { text: `ARES may try a hold on this invoice without asking, up to ${live[0].grant.limit.max_amount} USD. It checks the invoice, its approval record and the amount first, so the hold can still be refused.` })
+          : el('p', { text: naming.length ? "No grant can act on this invoice now. A person has to approve a hold." : 'No grant names this invoice. A person has to approve a hold.' }),
+    naming.map(({ grant, now }) => el('p', { class: 'row-sub', text: `${grant.grant_id}: ${now.label.toLowerCase()}. ${now.note}` })),
+    el('p', { class: 'row-sub' }, 'Exact target ', el('span', { class: 'mono', text: target })),
+    read && shown && paused(read.pauses) !== paused(shown) ? el('p', { class: 'fact-note', text: 'A pause changed after this page loaded. Refresh to update the rest of it.' }) : null,
+    read ? el('p', { class: 'row-sub', id: 'case-authority-at', text: read.failed ? `Couldn't check again. This was read ${formatTime(read.checked_at)}.` : `Read ${formatTime(read.checked_at)}.` }) : null,
+    el('a', { id: 'case-to-authority', class: 'state-link', href: '#/authority', text: 'Open Authority' }))));
+}
+
+function caseContext(item, obligation, all, { caseState, pauses, authority }) {
+  const latest = latestInvoiceRead(obligation, all);
+  const invoice = item.scope.native_invoice_id;
+  const actions = ((obligation && obligation.actions) || []).filter((action) => action.request).slice().sort((a, b) => requestedAt(b) - requestedAt(a));
+  const did = (action) => {
+    if (tookEffect(action, invoice)) {
+      const { recheck, confirmed } = holdChecks(obligation, action);
+      const lost = foundChanges(obligation).find((entry) => entry.actionId === action.action_id && !conflictIsAboutPeer(obligation, entry.conflict, action.action_id) && !explainedBy(obligation, entry.conflict, action.action_id));
+      return `Worked ${formatTime(targetOf(action, invoice).completed_at)}.${confirmed ? ` Last good check ${formatTime(recheck.last_confirmed_at)}.` : ' Never confirmed by an independent check.'}${lost ? ` Lost by ${formatTime(lost.conflict.observed_at)}.` : ''}`;
+    }
+    if (wasReleased(action, invoice)) return `Released ${formatTime(targetOf(action, invoice).completed_at)}.`;
+    if (resultUnknown(action, invoice)) return 'Result unknown.';
+    return `${capitalize(plainText(action.status))}${action.reason && action.reason !== 'operator_declined' ? `, ${plainText(action.reason)}` : ''}.`;
+  };
+  state.caseGrants = { item, read: authority, pauses };
+  return el('div', { id: 'case-context', class: 'stack' },
+    section('The invoice now', null, el('div', { class: 'side-item' }, latest ? [
+      el('p', { class: 'row-title', text: `${readWords(latest.read)}.` }),
+      el('p', { text: `${latest.by}, ${whenAgo(latest.at)}.` }),
+      el('p', { class: 'row-sub', text: latest.caseId === item.case_id ? 'Newest read across every case on this invoice.' : `Newest read across every case. It came from case ${latest.caseId.slice(0, 8)}.` }),
+    ] : el('p', { text: obligation ? 'No ERP read is recorded, so its state is unknown.' : NOT_LOADED }))),
+    section('This case\'s actions', obligation ? String(actions.length) : 'Unknown', !obligation ? el('p', { class: 'empty', text: NOT_LOADED }) : actions.length ? actions.slice(0, 5).map((action) => el('div', { class: 'side-item' },
+      el('p', { class: 'row-title', text: `${actionLabel(action)}, ${formatTime((action.requested || {}).at || action.created_at)}` }),
+      el('p', { text: did(action) }), jumpTo(`event-asked-${action.action_id}`, 'Go to it in the timeline', 'side'))) : el('p', { class: 'empty', text: 'None requested.' })),
+    caseAuthority(item, authority),
+    caseStateSection(item, caseState, pauses));
+}
+
 function renderCase(data, ctx) {
   state.shownDrafts = new Set();
-  const item = data.case;
+  const item = { ...data.case, ...severityFields(ctx.obligation) };
   const labels = { ...ownerNames(ctx.allObligations), ...ctx.findingLabels, ...(data.labels || {}) };
   const owner = data.owner_display_name || labels[item.owner] || 'Lab member';
   const changes = Array.isArray(data.changes) ? data.changes : [];
@@ -4544,7 +5311,6 @@ function renderCase(data, ctx) {
   }
   const todo = stillToDo({ findings: ctx.findings, handoffs: Array.isArray(data.handoff_next_checks) ? data.handoff_next_checks : null,
     isOpen: item.status === 'open', person: personIn(labels) });
-  const takeoverDraft = { scope: item.case_id, kind: 'takeover reason', ref: item.case_id, base: item.revision, protection };
   const resolveForm = canResolve
     ? el('form', {
       class: 'form',
@@ -4596,35 +5362,11 @@ function renderCase(data, ctx) {
         ? el('p', { class: 'empty', text: 'Your role is read only.' })
         : el('p', { class: 'empty', text: 'Only the case owner can resolve it. An operator can take it over.' });
 
-  const canTakeOver = state.me.can_write && item.status === 'open' && item.owner !== state.me.principal_id;
-  const takeoverForm = canTakeOver
-    ? el('form', {
-      class: 'form',
-      onsubmit: (event) => {
-        event.preventDefault();
-        const reason = event.currentTarget.elements.takeover_reason.value.trim();
-        if (!reason) {
-          setNotice('Enter a reason before taking over the case.', 'error');
-          return;
-        }
-        if (draftIsStale(takeoverDraft)) { setNotice(STALE_DRAFT, 'error'); return; }
-        void takeOverCase(item.case_id, item.revision, reason);
-      },
-    },
-    el('label', { for: 'takeover-reason', text: 'Takeover reason' }),
-    draftField(el('textarea', { id: 'takeover-reason', name: 'takeover_reason', maxlength: '400', required: 'required', placeholder: 'Why does this case need to move to you?' }), takeoverDraft),
-    draftNote(takeoverDraft, 'case'),
-    el('div', { class: 'actions' },
-      el('button', { class: 'button secondary', type: 'submit', text: 'Take over case' }),
-      el('span', { class: 'hint', text: 'You become the owner, and automated actions on this case pause.' }),
-    ))
-    : null;
-
   const observeControl = state.me.can_write
     ? el('div', { class: 'inline-form' },
       el('button', { id: 'record-finding', class: 'button', type: 'button', text: 'Record a finding', onclick: () => { openFinding(item.case_id, 'new'); } }),
       canWriteObserve(evidenceRef, resolving) && el('button', {
-        id: 'ask-defender', class: 'button secondary', type: 'button', text: 'Ask defender to review',
+        id: 'ask-defender', class: 'button secondary', type: 'button', text: 'Ask Zoltra to review',
         onclick: () => { void requestObserveTurn(evidenceRef); },
       }))
     : null;
@@ -4635,49 +5377,69 @@ function renderCase(data, ctx) {
   if (localPause) {
     resolutionParts.push(el('p', {
       class: 'hint',
-      text: `This case is paused (${localPause.reason}). Resume it under Case state to restart automated actions.`,
+      text: `This case is paused (${localPause.reason}). Resume it under Case state, beside the case, to restart automated actions.`,
     }));
   }
-  resolutionParts.push(takeoverForm);
   resolutionParts.push(todo);
   resolutionParts.push(resolveForm);
-  const stateSection = caseStateSection(item, caseState, pausesState);
   const actionSection = caseActionSection(item, obligation, approvals, drafts);
   const findingForm = findingArea({ item, obligation, findings: ctx.findings, protection, person: personIn(labels) });
 
-  return el('div', { class: 'stack' },
-    backLink(),
-    el('div', { class: 'heading' },
-      el('p', { class: 'eyebrow', text: 'Case' }),
-      el('h1', { text: item.scope.native_invoice_id }),
-      el('p', { text: `${item.scope.org_id} · owner ${owner}` }),
-      el('div', { class: 'row-actions' },
-        el('button', {
-          class: 'button secondary', type: 'button', text: 'Open conversation',
-          title: 'Open conversation (Space + /)',
-          onclick: (event) => { openConversationOverlay(item.case_id, event.currentTarget); },
-        }),
-        el('a', { class: 'button secondary', href: `#/cases/${encodeURIComponent(item.case_id)}/conversation`, text: 'Full-screen conversation' }),
-        el('a', { class: 'button secondary', href: `#/handoffs?case=${encodeURIComponent(item.case_id)}`, text: 'Hand off shift' }),
-      ),
-    ),
-    section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState, { owner })),
-    keptDraftsSection(item.case_id, ctx.formsLoaded),
-    timelineSection({
-      item, changes, labels, obligation, all: ctx.allObligations, links,
-      turns: ctx.turns, findings: ctx.findings, inquiries: ctx.inquiries, caseState,
-      handoffs: Array.isArray(data.handoff_next_checks) ? data.handoff_next_checks : null,
-    }, observeControl),
-    findingForm,
-    section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),
-    section('Summary', `Revision ${item.revision}`, summary),
-    stateSection,
-    evidenceSection,
-    caseLinksSection(links),
-    actionSection,
-    casePrecedentSection(item),
-    section('Resolution', canResolve ? 'Owner decision' : item.status === 'resolved' ? 'Recorded' : 'Read only', resolutionParts),
-  );
+  const handoffs = Array.isArray(data.handoff_next_checks) ? data.handoff_next_checks : null;
+  const person = personIn(labels);
+  const brief = briefOf(item, obligation, ctx.allObligations);
+  const { tab } = ctx;
+  const takeover = takeoverPart({ ...item, owner_display_name: owner }, protection);
+  const head = el('div', { class: 'case-head' },
+    el('div', { class: 'case-id' }, backLink(), el('h1', { text: item.scope.native_invoice_id }),
+      el('p', { text: `${item.scope.org_id} · case ${item.case_id.slice(0, 8)} · owner ${owner} · ${item.status === 'open' ? 'open' : 'resolved'}` })),
+    decisionBlock(brief, { spot: 'case', actions: [
+      el('a', { id: 'case-next', class: 'button', href: caseHash(item.case_id, { ...brief.next, tab: brief.next.tab }), text: brief.next.text,
+        onclick: (event) => { if (!brief.next.at) { event.preventDefault(); showCaseTab(brief.next.tab, { focus: true }); } } }),
+      state.me.can_write && item.status === 'open' ? el('a', { id: 'case-handoff', class: 'button secondary', href: `#/handoffs?case=${encodeURIComponent(item.case_id)}`, text: 'Prepare handoff' }) : null,
+      takeover] }));
+  const unsent = new Set(draftsFor(item.case_id).map((entry) => (entry.kind === FINDING_KIND ? 'finding' : ['takeover reason', 'message', 'pause reason', 'resume reason'].includes(entry.kind) ? '' : 'actions')));
+  const marks = Object.fromEntries([...unsent].filter(Boolean).map((name) => [name, 'Draft']));
+  const actionsPanel = casePanel('actions', tab, actionSection || section('Response', 'Unknown', el('p', { class: 'empty', text: "Holds and requests couldn't be loaded. Refresh to try again." })),
+    section('Resolution', canResolve ? 'Owner decision' : item.status === 'resolved' ? 'Recorded' : 'Read only', resolutionParts), casePrecedentSection(item));
+  const kept = keptDraftsSection(item.case_id, ctx.formsLoaded);
+  const node = el('div', { class: 'case', onclick: caseClicks },
+    el('div', { class: 'case-main' },
+      head, kept,
+      caseTabs(tab, marks),
+      casePanel('summary', tab,
+        section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState, { owner })),
+        section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),
+        caseLinksSection(links),
+        section('Case details', `Revision ${item.revision}`, summary)),
+      casePanel('timeline', tab, timelineSection({
+        item, changes, labels, obligation, all: ctx.allObligations, links,
+        turns: ctx.turns, findings: ctx.findings, inquiries: ctx.inquiries, caseState, handoffs,
+      }, observeControl)),
+      casePanel('evidence', tab, evidenceSection),
+      casePanel('entities', tab, entitiesSection(item, obligation, ctx.allObligations)),
+      actionsPanel,
+      casePanel('notes', tab, notesSection(changes, handoffs, person)),
+      casePanel('finding', tab, findingsSection(ctx.findings, person, state.me.can_write ? el('div', { class: 'inline-form' },
+        el('button', { id: 'write-finding', class: 'button secondary', type: 'button', text: 'Write a finding', onclick: () => { openFinding(item.case_id, 'new'); } })) : null), findingForm)),
+    el('aside', { class: 'case-side', 'aria-label': 'Beside this case' },
+      el('div', { id: 'inspector', class: 'inspector', role: 'region', 'aria-label': 'Source record', hidden: 'hidden',
+        onkeydown: (event) => { if (event.key === 'Escape' && !state.overlay) { event.preventDefault(); event.stopPropagation(); closeInspector(); } } }),
+      caseContext(item, obligation, ctx.allObligations, { caseState, pauses: pausesState, authority: ctx.authority })));
+  return { node, late: () => {
+    const { at } = parseHash();
+    if (at) {
+      savePlace({}, caseHash(item.case_id, { tab }));
+      const target = document.getElementById(at);
+      if (target) showEntry(target); else setNotice("That entry isn't in this case's timeline. It may be listed under another check.", 'info');
+    }
+    // An open record is part of the place, so Back and Refresh bring it back.
+    const { inspect, inspectBack, focus } = place() || {};
+    if (inspect) void inspectRecord(inspect, null, inspectBack).then(() => {
+      const link = focus === '#inspect-hunt' ? document.getElementById('inspect-hunt') : null;
+      if (link && (document.activeElement === document.body || document.activeElement.tagName === 'H1')) link.focus({ preventScroll: true });
+    });
+  } };
 }
 
 function canWriteObserve(evidenceRef, resolving) {
@@ -4709,7 +5471,7 @@ async function renderCaseView(token) {
   const id = route.id || '';
   const encoded = encodeURIComponent(id);
   state.allObligations = null;
-  const [result, turnsResult, obligationsResult, approvalsResult, stateResult, pausesResult, findingsResult, draftsResult, linksResult, inquiriesResult] = await Promise.all([
+  const [result, turnsResult, obligationsResult, approvalsResult, stateResult, pausesResult, findingsResult, draftsResult, linksResult, inquiriesResult, grantsResult] = await Promise.all([
     api(`/api/v1/cases/${encoded}`),
     api(`/api/v1/cases/${encoded}/observe-turns`),
     api('/api/v1/obligations'),
@@ -4720,6 +5482,7 @@ async function renderCaseView(token) {
     api(`/api/v1/drafts?case_id=${encoded}`),
     api(`/api/v1/cases/${encoded}/links`),
     api(`/api/v1/cases/${encoded}/inquiries`),
+    api('/api/v1/authority').catch(() => ({ ok: false })),
   ]);
   if (token !== state.renderToken) return null;
   if (!result.ok) {
@@ -4743,6 +5506,7 @@ async function renderCaseView(token) {
   state.caseDrafts = drafts;
   state.allObligations = allObligations;
   return renderCase(result.data, {
+    tab: parseHash().tab || 'summary', authority: authorityOf(grantsResult),
     observation: state.caseEvidence || null,
     resolving: state.resolving === true,
     turns: listOf(turnsResult, 'turns'), findings: listOf(findingsResult, 'findings'), findingLabels: (findingsResult.ok && findingsResult.data && findingsResult.data.labels) || {}, inquiries: listOf(inquiriesResult, 'inquiries'),
@@ -4817,7 +5581,7 @@ async function requestObserveTurn(evidenceRef) {
     body: { v: '1.0', request_id: requestId(), evidence_ref: evidenceRef },
   });
   if (!result.ok) {
-    setNotice(errorMessage(result, 'The defender review could not be requested.'), 'error');
+    setNotice(errorMessage(result, "Zoltra's review couldn't be requested."), 'error');
     return;
   }
   setNotice('Defender review requested.', 'ok');
@@ -5187,7 +5951,7 @@ async function renderConversationView(token) {
     el('div', { class: 'heading' },
       el('p', { class: 'eyebrow', text: 'Conversation' }),
       el('h1', { text: caseInfo ? caseInfo.scope.native_invoice_id : 'Case conversation' }),
-      el('p', { text: 'Your private conversation with the defender about this case.' }),
+      el('p', { text: 'Your private conversation with Zoltra about this case.' }),
       el('div', { class: 'row-actions' },
         el('span', { class: 'conv-chip', text: chipText }),
         el('a', { class: 'button secondary', href: `#/cases/${encoded}`, text: 'Open case' }),
@@ -6363,7 +7127,7 @@ function renderSearch(hunt, typed) {
   return el('div', { id: 'hunt', class: `queue${inCases ? ' list-only' : ''}` },
     el('section', { class: 'q-list h-list', 'aria-labelledby': 'hunt-title' },
       el('div', { class: 'q-tools' },
-        el('h1', { id: 'hunt-title', tabindex: '-1', text: 'Search' }),
+        el('h1', { id: 'hunt-title', tabindex: '-1', text: 'Hunt' }),
         el('form', {
           class: 'h-form', role: 'search',
           onsubmit: (event) => { event.preventDefault(); startSearch(event.currentTarget.elements.q.value.trim()); },
@@ -6512,9 +7276,10 @@ async function renderSearchView(token) {
 const CHECK_LIMIT = 20;
 // The server's handoff snapshot holds this many open cases, oldest first.
 const SNAPSHOT_CASES = 100;
+const NOTES_LIMIT = 2000;
 // Refusals the server only gives after looking for an earlier save of the same request.
 const AFTER_LOOKUP = ['invalid_receiver', 'invalid_next_check', 'invalid_next_check_case', 'invalid_owner'];
-const handoffForm = { ctx: null, busy: false, said: null };
+const handoffForm = { ctx: null, busy: false, said: null, prep: null, review: null, confirmed: false };
 const handoffAt = (part) => `handoff-${part}`;
 
 function parseHandoff(text) {
@@ -6573,8 +7338,278 @@ async function handoffLists() {
       return result.ok && result.data && Array.isArray(result.data[key]) ? result.data[key] : null;
     } catch { return null; }
   };
-  const [members, cases] = await Promise.all([read('/api/v1/members', 'members'), read('/api/v1/queue?view=open', 'items')]);
-  return { members, cases };
+  const [members, cases, obligations] = await Promise.all([read('/api/v1/members', 'members'), read('/api/v1/queue?view=open', 'items'), read('/api/v1/obligations', 'obligations')]);
+  return { members, cases, obligations };
+}
+
+// ---------- Prepared handoffs ----------
+// The brief is copied from what ARES already stores, with the time of each fact.
+// It is ordinary text in an ordinary draft: nothing is sent until someone has
+// read the exact handoff and confirmed it.
+function recordedChecks(caseId) {
+  const { recorded } = handoffForm.ctx;
+  return recorded && recorded.has(caseId) ? recorded.get(caseId) : null;
+}
+
+// What people already wrote about these cases: findings, and every next check a
+// sent handoff names. The checks stay obligations, because ARES never records
+// that one was done.
+async function readRecorded(ids) {
+  const known = handoffForm.ctx.recorded || new Map();
+  const found = handoffForm.ctx.found || new Map();
+  const read = async (path, key) => {
+    const result = await api(path, { quiet: true }).catch(() => ({ ok: false }));
+    return result.ok && result.data && Array.isArray(result.data[key]) ? result.data[key] : null;
+  };
+  await Promise.all([...new Set(ids)].map(async (id) => {
+    const path = `/api/v1/cases/${encodeURIComponent(id)}`;
+    const [checks, findings] = await Promise.all([read(path, 'handoff_next_checks'), read(`${path}/findings`, 'findings')]);
+    known.set(id, checks);
+    found.set(id, findings);
+  }));
+  Object.assign(handoffForm.ctx, { recorded: known, found });
+}
+
+// Cut at a word, and marked where it was cut.
+function clip(text, most) {
+  const said = String(text || '').trim().replace(/\s+/g, ' ');
+  if (said.length <= most) return said && !/[.!?]$/.test(said) ? `${said}.` : said;
+  return `${said.slice(0, most).replace(/\s+\S*$/, '').replace(/[.,;:!?]+$/, '')}...`;
+}
+
+const currentFindings = (caseId) => {
+  const { found } = handoffForm.ctx;
+  const list = found && found.get(caseId);
+  return list ? list.filter((finding) => !(finding.correction_ids || []).length).sort((a, b) => Date.parse(b.recorded_at) - Date.parse(a.recorded_at)) : null;
+};
+
+// How much of each excerpt a brief may hold, from roomy to tight. Only excerpts
+// shrink. The owner, what isn't known, the risk and the sources are in every size.
+// `plain` says the same facts in fewer words: one line for everything with none
+// recorded, each unknown without the sentence that repeats it isn't recorded, and
+// each handed-over check without the date it was sent.
+const FACT_SIZES = [
+  { finding: 400, said: 400, check: 400, refs: 5 },
+  { finding: 150, said: 160, check: 400, refs: 5 },
+  { finding: 150, said: 160, check: 160, refs: 5 },
+  { finding: 80, said: 80, check: 160, refs: 3, plain: true },
+  { finding: 0, said: 80, check: 100, refs: 3, plain: true },
+  { finding: 0, said: 40, check: 60, refs: 3, plain: true },
+];
+const CUT_LINE = 'Some text was shortened. Full text is in the case timeline.';
+
+// The analyst's own conclusion goes over in their words, so nobody writes it twice.
+// The finding that sets the case's severity comes first, then the newest.
+function findingsLine(item, room, trim) {
+  const list = currentFindings(item.case_id);
+  if (!list) return "Couldn't be read. Look in the case timeline.";
+  if (!list.length) return 'None recorded.';
+  const lead = list.filter((finding) => finding.finding_id === item.finding_id);
+  const shown = [...lead, ...list.filter((finding) => !lead.includes(finding))].slice(0, 2);
+  const words = shown.map((finding) => {
+    const against = finding.contrary_evidence || [];
+    const parts = [`${capitalize(plainText(finding.severity))}: ${trim(finding.subject, 120)}`];
+    if (room) {
+      parts.push(trim(finding.observed_behavior, room), `Why it matters: ${trim(finding.why, room)}`);
+      if (against.length) parts.push(`Evidence against it: ${trim(against.join(' '), room)}`);
+    } else parts.push(`What was seen${against.length ? ' and the evidence against it are' : ' is'} in the case timeline.`);
+    if (finding.uncertainty) parts.push(`Not sure: ${trim(finding.uncertainty, Math.max(room, 120))}`);
+    return `${parts.join(' ')} Written by ${finding.authored_by_label || 'a lab member'}, ${formatTime(finding.recorded_at)}.`;
+  });
+  const rest = list.length - shown.length;
+  return `${words.join(' ')}${rest ? ` ${rest} more ${rest === 1 ? 'is' : 'are'} in the case timeline.` : ''}`;
+}
+
+const recordedOwner = (entry) => entry.next_check_owner_label || 'Lab member';
+
+function recordedLine(item, { check: room, plain }, trim) {
+  const list = recordedChecks(item.case_id);
+  if (!list) return "Couldn't be read. Look under Recorded handoffs.";
+  if (!list.length) return 'None.';
+  const shown = list.slice(0, 3);
+  const rest = list.length - shown.length;
+  return `${shown.map((entry) => `${trim(entry.next_check.summary, room)} Owner ${recordedOwner(entry)}, due ${formatTime(entry.next_check.due_at)}${plain ? '' : `, from the handoff sent ${formatTime(entry.created_at)}`}.`).join(' ')}${rest ? ` ${rest} older ${rest === 1 ? 'one is' : 'ones are'} in the case timeline.` : ''}`;
+}
+
+function preparedFacts(item, all, size = FACT_SIZES[0]) {
+  const obligation = all.find((entry) => entry.case_id === item.case_id);
+  if (!obligation) return null;
+  const brief = briefOf(item, obligation, all);
+  const { latest, protection } = brief;
+  const waiting = waitingRequests(obligation);
+  const next = ['held', 'overdue'].includes(protection.kind) && protection.action.recheck ? protection.action.recheck.next_at : null;
+  let cut = !size.finding && Boolean((currentFindings(item.case_id) || []).length);
+  const trim = (text, most) => {
+    if (String(text || '').trim().replace(/\s+/g, ' ').length > most) cut = true;
+    return clip(text, most);
+  };
+  const cited = (currentFindings(item.case_id) || []).flatMap((finding) => finding.evidence_refs || []);
+  const refs = [...new Set([obligation.observation && obligation.observation.ref, ...cited, ...(item.evidence_refs || [])].filter(Boolean))];
+  const sources = [`case ${item.case_id.slice(0, 8)}`, ...(latest && latest.caseId !== item.case_id ? [`case ${latest.caseId.slice(0, 8)}`] : []), ...refs.slice(0, size.refs).map((ref) => `record ${ref}`)];
+  const unnamed = refs.length - size.refs;
+  const checked = brief.checked.map((line) => (line.startsWith('Zoltra,') ? `${trim(line, size.said)}${brief.amounts ? ` ${brief.amounts.textContent}` : ''}` : line));
+  const lines = [
+    [`${item.scope.native_invoice_id}, ${item.scope.org_id}`],
+    ['Question', brief.question],
+    ['Last checked', latest ? `${readWords(latest.read)}. ${latest.by}, ${formatTime(latest.at)}.` : 'No ERP check of this invoice is recorded.'],
+    ['At risk', `${brief.stake} ${brief.wait}`],
+    ['Findings by people', findingsLine(item, size.finding, trim)],
+    ['Already checked', checked.join(' ')],
+    ['Not known', brief.unknown.map((text) => (size.plain ? text.replace(/(?<=[.]) (?:No|None) [^.]*[.]$/, '') : text)).join(' ')],
+    ['Decision waiting', waiting.length ? waiting.map((action) => `${actionLabel(action)}, requested ${formatTime((action.requested || {}).at || action.created_at)}.`).join(' ') : 'None requested.'],
+    ['Case owner', `${item.owner_display_name}.`],
+    ['Next step', brief.recommend],
+    ['Next ARES check', next ? `${formatTime(next)}.` : 'None recorded.'],
+    ['Checks already handed over', recordedLine(item, size, trim)],
+    ['Sources', `${sources.join(', ')}.${unnamed > 0 ? ` ${unnamed} more ${unnamed === 1 ? 'record is' : 'records are'} on the case.` : ''}`],
+  ];
+  if (size.plain) {
+    const none = lines.filter(([, value]) => value && /^None(?: recorded| requested)?[.]$/.test(value));
+    if (none.length > 1) lines.splice(lines.indexOf(none[0]), lines.length, ...lines.slice(lines.indexOf(none[0])).filter((line) => !none.includes(line)), ['None recorded', `${none.map(([name]) => name.toLowerCase().replace('ares', 'ARES')).join(', ')}.`]);
+  }
+  if (cut) lines.push([CUT_LINE]);
+  return { text: lines.map(([name, value]) => (value === undefined ? name : `${name}: ${value}`)).join('\n'), check: brief.recommend.slice(0, 400) };
+}
+
+const handoffTouched = (model) => !model.prepared || Boolean(model.receiver) || model.notes !== model.prepared.notes || JSON.stringify(model.checks) !== model.prepared.checks;
+
+// The text ARES put in the notes for each case, as long as nobody has changed it.
+const placedFacts = (model) => Object.fromEntries(Object.entries({ ...model.facts, ...model.placed }).filter(([, text]) => model.notes.includes(text)));
+
+// Finds room for one case's facts, shortening excerpts first in this case and then
+// in the others ARES wrote. A case someone has edited, or whose facts have moved,
+// stays as it is. Null means the required facts can't all fit.
+function fitFacts(model, item) {
+  const { cases, obligations } = handoffForm.ctx;
+  const placed = placedFacts(model);
+  const others = Object.keys(placed).filter((id) => id !== item.case_id).map((id) => (cases || []).find((entry) => entry.case_id === id))
+    .filter((entry) => entry && (preparedFacts(entry, obligations) || {}).text === model.facts[entry.case_id]);
+  for (const shrink of others.length ? [[], others] : [[]]) {
+    for (const size of FACT_SIZES) {
+      let { notes } = model;
+      const now = { ...placed };
+      const swap = (id, text) => { notes = notes.replace(now[id], () => text); now[id] = text; };
+      for (const other of shrink) {
+        const { text } = preparedFacts(other, obligations, size);
+        if (text.length < now[other.case_id].length) swap(other.case_id, text);
+      }
+      const { text } = preparedFacts(item, obligations, size);
+      if (now[item.case_id]) swap(item.case_id, text);
+      else { notes = [notes.trimEnd(), text].filter(Boolean).join('\n\n'); now[item.case_id] = text; }
+      if (notes.length <= NOTES_LIMIT) return { notes, placed: now };
+    }
+  }
+  return null;
+}
+
+// Adds one case's facts and a check, or changes nothing and returns why. If a sent
+// handoff already names a check for this case, that exact check is carried over with
+// its owner and due time. If not, ARES knows neither, and the person fills them in.
+function addFacts(model, item) {
+  const full = preparedFacts(item, handoffForm.ctx.obligations);
+  if (!full) return `The holds and checks on ${caseTag(item)} couldn't be loaded, so its facts weren't added. Refresh to try again.`;
+  const named = model.checks.some((check) => check.case === item.case_id);
+  if (!named && model.checks.length >= CHECK_LIMIT) return `${caseTag(item)} wasn't added. A handoff holds up to ${CHECK_LIMIT} checks, so put it in a second handoff.`;
+  const fit = fitFacts(model, item);
+  if (!fit) return `${caseTag(item)} doesn't fit in the ${NOTES_LIMIT} characters a handoff holds, so nothing was added. Shorten the notes, or send it in a second handoff.`;
+  Object.assign(model, fit, { facts: { ...model.facts, [item.case_id]: full.text } });
+  if (!named) {
+    const [prior] = recordedChecks(item.case_id) || [];
+    model.checks.push(prior ? { case: item.case_id, name: caseTag(item), summary: prior.next_check.summary, owner: prior.next_check.owner_principal_id, due: boxTime(storedTime(prior.next_check.due_at) || ''), from: prior.created_at }
+      : { case: item.case_id, name: caseTag(item), summary: full.check, owner: '', due: '' });
+  }
+  return '';
+}
+
+// Prepares an empty handoff from the case the page was opened from. A prepared
+// handoff nobody has changed is prepared again, so it never shows old facts. Every
+// case in it comes along, or the handoff stays as it was and the page says why.
+function prepareHandoff(caseId) {
+  const { cases, obligations, found } = handoffForm.ctx;
+  const kept = keptHandoff();
+  const empty = !kept.receiver && !kept.notes && !kept.checks.length && !kept.sent;
+  if (!cases || !obligations || (!empty && (kept.sent || handoffTouched(kept)))) return;
+  const ids = empty ? [caseId] : Object.keys(kept.facts || {});
+  const items = ids.map((id) => cases.find((entry) => entry.case_id === id));
+  const stay = (why) => { handoffForm.prep = empty ? why : `${why} This handoff is as it was.`; };
+  if (items.includes(undefined)) { if (!empty) stay('A case in this handoff is no longer open.'); return; }
+  if (!empty && ids.some((id) => !recordedChecks(id) || !(found && found.get(id)))) { stay("Some findings or checks couldn't be read again."); return; }
+  const model = parseHandoff('');
+  for (const item of items) {
+    const why = addFacts(model, item);
+    if (why) { stay(why); return; }
+  }
+  if (!model.notes) return;
+  model.prepared = { notes: model.notes, checks: JSON.stringify(model.checks) };
+  keepHandoff(model);
+}
+
+// Case and record references in the notes open what they name. Only a case this
+// handoff carries can be linked, so a short number never opens the wrong one.
+function linkedNotes(text, cases, spot) {
+  const parts = [];
+  let last = 0;
+  for (const match of text.matchAll(/\b(case|record) ([0-9a-zA-Z:_.-]{7,}[0-9a-zA-Z])/g)) {
+    const [whole, kind, ref] = match;
+    const found = kind === 'case' ? cases.filter((item) => item.case_id.startsWith(ref)) : null;
+    if (found ? found.length !== 1 : !/\d/.test(ref)) continue;
+    parts.push(text.slice(last, match.index), el('a', { id: `${spot}-link-${match.index}`, class: 'state-link', href: found ? caseHash(found[0].case_id) : searchHash({ record: ref }), text: whole }));
+    last = match.index + whole.length;
+  }
+  return el('div', { class: 'handoff-notes' }, parts, text.slice(last));
+}
+
+// What the receiver gets. The review and the saved handoff use the same view.
+function handoffBrief(handoff, nameOf, spot) {
+  const decisions = handoff.waiting_decisions || [];
+  const pauses = handoff.pauses || {};
+  return el('div', { class: 'handoff-brief' },
+    linkedNotes(handoff.notes, handoff.open_cases || [], spot),
+    savedChecks(handoff, nameOf),
+    decisions.length ? el('p', { class: 'row-line', text: `Decisions waiting when this was sent: ${decisions.map((item) => `${actionLabel({ request: { capability: item.capability } })} ${item.action_id}`).join(', ')}.` }) : null,
+    pauses.global || (pauses.cases || []).length ? el('p', { class: 'row-line', text: `Pauses when this was sent: ${pauses.global ? 'all automated work' : 'no lab-wide pause'}. Paused cases: ${(pauses.cases || []).map((item) => item.case_id.slice(0, 8)).join(', ') || 'none'}.` }) : null);
+}
+
+function handoffMissing(model) {
+  return handoffInput(model, 'check', handoffForm.ctx).problems;
+}
+
+function handoffReview(model, said) {
+  const { cases, members } = handoffForm.ctx;
+  const { busy } = handoffForm;
+  const nameOf = (id) => ((members || []).find((member) => member.principal_id === id) || {}).display_name || 'Lab member';
+  const { input } = handoffInput(model, 'check', null);
+  const attached = Math.min((cases || []).length, SNAPSHOT_CASES);
+  const owners = [...new Set((input.next_checks || []).map((check) => check.owner_principal_id))].filter((id) => id !== input.receiver_principal_id);
+  const node = el('form', { class: 'form handoff-review', novalidate: 'novalidate', onsubmit: (event) => { event.preventDefault(); void sendHandoff(); } },
+    el('h3', { id: 'handoff-review-title', tabindex: '-1', text: `This is what ${nameOf(model.receiver)} will get` }),
+    handoffBrief({ notes: input.notes, next_checks: input.next_checks, open_cases: (cases || []).map((item) => ({ ...item, native_invoice_id: item.scope.native_invoice_id })) }, nameOf, 'review'),
+    el('p', { class: 'hint', text: `ARES also attaches ${cases ? `${attached} open ${attached === 1 ? 'case' : 'cases'}${cases.length > SNAPSHOT_CASES ? `, the oldest of ${cases.length},` : ''}` : 'the open cases'} and any decision still waiting when you send it.` }),
+    owners.length ? el('p', { class: 'row-line', text: `${owners.map(nameOf).join(' and ')} ${owners.length === 1 ? 'owns' : 'own'} a check and ${owners.length === 1 ? "isn't" : "aren't"} the receiver. ARES doesn't notify ${owners.length === 1 ? 'them' : 'any of them'}, so tell them yourself.` }) : null,
+    el('label', { class: 'check' },
+      el('input', { id: 'handoff-confirm', type: 'checkbox', checked: handoffForm.confirmed ? 'checked' : undefined, onchange: (event) => { handoffForm.confirmed = event.target.checked; } }),
+      el('span', { text: input.next_checks ? 'The notes, owners and due times are right.' : 'The notes are right, and there is no next check to hand over.' })),
+    handoffSaid(said),
+    el('div', { class: 'actions' },
+      el('button', { id: 'handoff-save', class: 'button', type: 'submit', text: busy ? 'Sending...' : model.lost ? 'Send handoff again' : 'Send handoff' }),
+      el('button', { id: 'handoff-edit', class: 'button secondary', type: 'button', text: 'Back to editing', onclick: () => { handoffForm.review = null; handoffForm.confirmed = false; handoffForm.said = null; drawHandoffForm('notes'); } }),
+      el('span', { class: 'hint', text: "Once sent, it can't be edited." })));
+  if (busy) for (const field of node.querySelectorAll('input, button')) field.disabled = true;
+  return node;
+}
+
+function openHandoffReview() {
+  const model = keptHandoff();
+  const problems = handoffMissing(model);
+  if (problems.length) {
+    handoffForm.said = { kind: 'error', text: 'Fill these in first:', problems };
+    drawHandoffForm('said');
+    return;
+  }
+  handoffForm.said = null;
+  handoffForm.confirmed = false;
+  handoffForm.review = JSON.stringify(model);
+  drawHandoffForm('review-title');
 }
 
 // A typed due time read back, so a time meant for another time zone stands out.
@@ -6597,12 +7632,22 @@ function drawHandoffForm(focus) {
   if (node) { node.focus({ preventScroll: true }); node.scrollIntoView({ block: 'nearest' }); } else restoreFocus(view, typing);
 }
 
+function handoffSaid(said) {
+  return el('div', { id: handoffAt('said'), class: `finding-said ${said ? said.kind : ''}`, role: 'alert', tabindex: '-1' }, said ? [el('p', { text: said.text }),
+    said.problems && said.problems.length ? el('ul', {}, said.problems.map((problem) => el('li', { 'data-fix': problem.part }, el('button', {
+      class: 'link', type: 'button', text: `${/^check-/.test(problem.part) ? `Check ${Number(problem.part.split('-')[1]) + 1}: ` : ''}${problem.text}`,
+      onclick: () => { const node = document.getElementById(handoffAt(problem.part)); if (node) { node.scrollIntoView({ block: 'center' }); node.focus({ preventScroll: true }); } },
+    })))) : null] : null);
+}
+
 function handoffFormNode() {
   const { members, cases } = handoffForm.ctx;
   const { busy } = handoffForm;
   const model = keptHandoff();
   const said = handoffForm.said || (model.lost && !busy
-    ? { kind: 'warn', text: "We don't know if this handoff was saved. Select Record handoff again to find out. It won't be saved twice." } : null);
+    ? { kind: 'warn', text: "We don't know if this handoff was sent. Select Send handoff again to find out. It won't be sent twice." } : null);
+  if (handoffForm.review && handoffForm.review !== JSON.stringify(model) && !model.lost) handoffForm.review = null;
+  if (handoffForm.review) return handoffReview(model, said);
   const wrong = (part) => ((said && said.problems) || []).filter((problem) => problem.part === part);
   const wrongText = (part) => wrong(part).map((problem) => el('p', { id: handoffAt(`${part}-wrong`), class: 'field-wrong', text: problem.text }));
   const marks = (part, ...about) => ({
@@ -6610,9 +7655,22 @@ function handoffFormNode() {
     'aria-describedby': [...about, wrong(part).length ? `${part}-wrong` : null].filter(Boolean).map(handoffAt).join(' ') || undefined,
   });
   // A change can fix a problem here or in another check. Fixed ones go away.
-  // New ones are only shown on Record handoff.
+  // New ones are only shown on Review handoff.
+  const need = el('div', { id: handoffAt('need'), class: 'handoff-need' });
+  const drawNeed = () => {
+    const left = handoffMissing(model).map((problem) => ({ ...problem, check: /^check-(\d+)-(owner|due|summary|case)$/.exec(problem.part) }));
+    const names = { owner: 'who owns it', due: "when it's due", summary: 'what to check', case: 'which case it is about' };
+    const lines = [left.some((entry) => entry.part === 'receiver') ? 'Who receives this' : '', left.some((entry) => entry.part === 'notes') ? 'Notes' : '',
+      ...model.checks.map((check, index) => {
+        const parts = left.filter((entry) => entry.check && Number(entry.check[1]) === index).map((entry) => names[entry.check[2]]);
+        return parts.length ? `Check ${index + 1}: ${parts.join(' and ')}` : '';
+      })].filter(Boolean);
+    need.replaceChildren(...(lines.length ? [el('p', { class: 'row-title', text: 'Still needed from you' }), el('ul', {}, lines.map((text) => el('li', { text })))] : []));
+  };
   const changed = (part) => {
     keepHandoff(model);
+    drawNeed();
+    count.textContent = `${model.notes.length} of ${NOTES_LIMIT} characters`;
     if (!said || !said.problems) return;
     const left = handoffInput(model, 'check', handoffForm.ctx).problems;
     const gone = said.problems.filter((problem) => problem.part === part || !left.some((entry) => entry.part === problem.part && entry.text === problem.text));
@@ -6663,8 +7721,9 @@ function handoffFormNode() {
     const echo = el('p', { id: handoffAt(part('due-read')), class: 'hint', text: dueWords(check.due) });
     return el('div', { class: 'finding-entry', role: 'group', 'aria-label': `Check ${index + 1}` },
       el('p', { class: 'row-title', text: `Check ${index + 1}` }),
+      check.from ? el('p', { class: 'hint', text: `Carried over from the handoff sent ${formatTime(check.from)}. ARES doesn't record if it was done. Keep it, change it or remove it.` }) : null,
       el('label', { for: handoffAt(part('case')), text: 'Case' }), pick, wrongText(part('case')),
-      check.case ? el('p', {}, el('a', { id: handoffAt(part('open')), class: 'state-link', href: `#/cases/${encodeURIComponent(check.case)}`, text: 'Open this case', 'aria-label': `Open the case for check ${index + 1}` }), el('span', { class: 'hint', text: ' Your handoff stays here.' })) : null,
+      check.case ? el('p', {}, el('a', { id: handoffAt(part('open')), class: 'state-link', href: caseHash(check.case), text: 'Open this case', 'aria-label': `Open the case for check ${index + 1}` }), el('span', { class: 'hint', text: ' Your handoff stays here.' })) : null,
       el('label', { for: handoffAt(part('summary')), text: 'What to check' }),
       el('textarea', { ...marks(part('summary')), maxlength: '400', value: check.summary, oninput: (event) => { check.summary = event.target.value; changed(part('summary')); } }),
       wrongText(part('summary')),
@@ -6687,22 +7746,72 @@ function handoffFormNode() {
   const item = from && cases ? cases.find((entry) => entry.case_id === from) : null;
   const has = item ? model.checks.findIndex((check) => check.case === from) : -1;
   const full = model.checks.length >= CHECK_LIMIT;
+  const facts = model.facts || {};
+  const include = async (entry, button) => {
+    button.disabled = true;
+    await readRecorded([entry.case_id]);
+    // The form was drawn again while this loaded, so it isn't this one's to change.
+    if (!button.isConnected) return;
+    const untouched = model.prepared && !handoffTouched(model);
+    const before = placedFacts(model);
+    const text = addFacts(model, entry);
+    const tighter = Object.keys(before).filter((id) => model.placed && model.placed[id] !== before[id]).map((id) => (cases || []).find((other) => other.case_id === id)).filter(Boolean);
+    handoffForm.prep = tighter.length ? `ARES shortened its own text on ${tighter.map(caseTag).join(' and ')} to make room. What you wrote is unchanged.` : null;
+    if (untouched) model.prepared = { notes: model.notes, checks: JSON.stringify(model.checks) };
+    keepHandoff(model);
+    handoffForm.said = text ? { kind: 'warn', text } : null;
+    drawHandoffForm(text ? 'said' : 'notes');
+  };
+  // Facts can move while a handoff is being written. The text stays as typed.
+  const moved = handoffForm.ctx.obligations ? Object.entries(facts).flatMap(([id, text]) => {
+    const entry = (cases || []).find((other) => other.case_id === id);
+    // A read that failed hasn't shown that anything changed.
+    const now = entry && recordedChecks(id) && currentFindings(id) ? preparedFacts(entry, handoffForm.ctx.obligations) : null;
+    return now && now.text !== text ? [{ entry, now }] : [];
+  }) : [];
+  const placed = placedFacts(model);
+  const cut = Object.keys(placed).filter((id) => placed[id].includes(CUT_LINE)).map((id) => (cases || []).find((entry) => entry.case_id === id)).filter(Boolean);
+  const others = (cases || []).filter((entry) => !facts[entry.case_id]);
+  const pickCase = el('select', { id: handoffAt('add-case'), 'aria-label': 'Case to add' }, el('option', { value: '', text: 'Choose an open case' }),
+    others.map((entry) => el('option', { value: entry.case_id, text: `${caseTag(entry)} · owner ${entry.owner_display_name}` })));
+  const count = el('p', { id: handoffAt('count'), class: 'hint', text: `${model.notes.length} of ${NOTES_LIMIT} characters` });
+  drawNeed();
   const offer = !from || !cases ? null
     : !item ? el('p', { class: 'hint', text: "The case you came from is not open, so a next check can't name it." })
-      : has >= 0 ? el('p', { class: 'hint', text: `Check ${has + 1} is about the case you came from, ${caseTag(item)}.` })
+      : has >= 0 ? null
         : full ? null : el('button', { id: handoffAt('offer'), class: 'button secondary', type: 'button', text: `Add a check for ${caseTag(item)}`, onclick: () => add(item) });
 
   const form = el('form', {
     class: 'form finding-form', novalidate: 'novalidate',
     // Enter in the one-line time box must not record a handoff that can't be edited.
     onkeydown: (event) => { if (event.key === 'Enter' && event.target.tagName === 'INPUT') event.preventDefault(); },
-    onsubmit: (event) => { event.preventDefault(); void sendHandoff(); },
+    onsubmit: (event) => { event.preventDefault(); if (model.lost) void sendHandoff(); else openHandoffReview(); },
   },
   members ? null : el('p', { class: 'field-wrong', text: "Lab members couldn't be loaded. Refresh to choose people. What you wrote is kept." }),
   person('receiver', model, 'receiver', 'Receiver', 'Choose a receiver', active.filter((member) => member.principal_id !== state.me.principal_id)),
+  model.prepared && Object.keys(facts).length ? el('p', { class: 'hint', text: 'Prepared from the facts ARES stores. Nothing is sent yet. Change anything that needs it.' }) : null,
+  handoffForm.prep ? el('p', { id: handoffAt('prep'), class: 'draft-note', role: 'status', text: handoffForm.prep }) : null,
+  cut.length ? el('p', { id: handoffAt('cut'), class: 'draft-note', role: 'status', text: `Some text on ${cut.map(caseTag).join(' and ')} was shortened to fit. Open the case to read all of it.` }) : null,
+  moved.map(({ entry, now }) => el('div', { class: 'draft-note', role: 'status' },
+    el('p', { text: `The facts on ${caseTag(entry)} changed after they were added here. Your text is as you left it.` }),
+    el('details', { class: 'original' }, el('summary', { text: 'Show the facts now' }), el('p', { class: 'saved-draft', text: now.text })),
+    el('div', { class: 'decision-actions' },
+      placed[entry.case_id] ? el('button', { id: handoffAt(`update-${entry.case_id}`), class: 'button secondary', type: 'button', text: 'Replace the old facts', onclick: () => {
+        const fit = fitFacts(model, entry);
+        if (!fit) { handoffForm.said = { kind: 'warn', text: `The new facts don't fit in ${NOTES_LIMIT} characters, so nothing was replaced. Shorten the notes first.` }; drawHandoffForm('said'); return; }
+        Object.assign(model, fit); model.facts[entry.case_id] = now.text; keepHandoff(model); drawHandoffForm('notes');
+      } }) : null,
+      el('button', { id: handoffAt(`keep-${entry.case_id}`), class: 'button secondary', type: 'button', text: 'Keep my text', onclick: () => { model.facts[entry.case_id] = now.text; if (model.placed) delete model.placed[entry.case_id]; keepHandoff(model); drawHandoffForm('notes'); } })))),
+  need,
+  item && !facts[from] ? el('div', {}, el('button', { id: handoffAt('add-from'), class: 'button secondary', type: 'button', text: `Add the facts on ${caseTag(item)}`, onclick: (event) => { void include(item, event.currentTarget); } })) : null,
+  from && !handoffForm.ctx.obligations ? el('p', { class: 'field-wrong', text: "Holds and checks couldn't be loaded, so nothing was prepared. Refresh to try again, or write the notes yourself." }) : null,
   el('label', { for: 'handoff-notes', text: 'Shift notes' }),
   el('textarea', { ...marks('notes'), maxlength: '2000', placeholder: 'What should the next analyst know?', value: model.notes, oninput: (event) => { model.notes = event.target.value; changed('notes'); } }),
-  wrongText('notes'),
+  count, wrongText('notes'),
+  others.length && handoffForm.ctx.obligations ? el('div', { class: 'finding-pair handoff-more' }, pickCase, el('button', { id: handoffAt('add-facts'), class: 'button secondary', type: 'button', text: 'Add case facts', onclick: (event) => {
+    const entry = others.find((other) => other.case_id === pickCase.value);
+    if (entry) void include(entry, event.currentTarget); else pickCase.focus();
+  } })) : null,
   el('fieldset', { class: 'fieldset' },
     el('legend', { text: 'Next checks (optional)' }),
     el('p', { class: 'hint', text: "One per open case. Choose each owner yourself. It doesn't have to be the receiver." }),
@@ -6711,14 +7820,15 @@ function handoffFormNode() {
     model.checks.map(checkFields),
     full ? el('p', { id: handoffAt('add'), class: 'hint', tabindex: '-1', text: `A handoff holds up to ${CHECK_LIMIT} checks.` })
       : el('button', { id: handoffAt('add'), class: 'button secondary', type: 'button', text: item && has < 0 ? 'Add a check for another case' : 'Add a next check', onclick: () => add(null) })),
-  el('div', { id: handoffAt('said'), class: `finding-said ${said ? said.kind : ''}`, role: 'alert', tabindex: '-1' }, said ? [el('p', { text: said.text }),
-    said.problems && said.problems.length ? el('ul', {}, said.problems.map((problem) => el('li', { 'data-fix': problem.part }, el('button', {
-      class: 'link', type: 'button', text: `${/^check-/.test(problem.part) ? `Check ${Number(problem.part.split('-')[1]) + 1}: ` : ''}${problem.text}`,
-      onclick: () => { const node = document.getElementById(handoffAt(problem.part)); if (node) { node.scrollIntoView({ block: 'center' }); node.focus({ preventScroll: true }); } },
-    })))) : null] : null),
+  handoffSaid(said),
   el('div', { class: 'actions' },
-    el('button', { id: handoffAt('save'), class: 'button', type: 'submit', text: busy ? 'Recording...' : 'Record handoff' }),
-    el('span', { class: 'hint', text: "Once recorded, it can't be edited." })));
+    model.lost || busy ? el('button', { id: handoffAt('save'), class: 'button', type: 'submit', text: busy ? 'Sending...' : 'Send handoff again' })
+      : el('button', { id: handoffAt('review'), class: 'button', type: 'submit', text: 'Review handoff' }),
+    el('button', { id: handoffAt('discard'), class: 'button secondary', type: 'button', text: 'Discard', hidden: model.lost || !(model.notes || model.checks.length || model.receiver) ? 'hidden' : undefined, onclick: (event) => {
+      // The first click asks, because typed text can't be brought back.
+      if (handoffTouched(model) && event.currentTarget.dataset.sure !== 'yes') { event.currentTarget.dataset.sure = 'yes'; event.currentTarget.textContent = 'Discard this handoff?'; return; }
+      clearDraft(HANDOFF_DRAFT); handoffForm.said = null; handoffForm.prep = null; drawHandoffForm('receiver');
+    } })));
   // While a save is out, the form can't drift from what was sent.
   if (busy) for (const node of form.querySelectorAll('input, select, textarea, button')) node.disabled = true;
   return form;
@@ -6728,7 +7838,7 @@ async function sendHandoff() {
   if (handoffForm.busy) return;
   const here = () => parseHash().name === 'handoffs';
   // An answer must not take the cursor from someone who has moved on.
-  const idle = () => { const node = document.activeElement; return !node || node === document.body || node.id === handoffAt('save'); };
+  const idle = () => { const node = document.activeElement; return !node || node === document.body || node.id === handoffAt('save') || node.id === 'handoff-confirm'; };
   const say = (kind, text, problems) => {
     handoffForm.said = { kind, text, problems };
     if (!state.me) return;
@@ -6739,12 +7849,16 @@ async function sendHandoff() {
   // An unanswered save may already be recorded. Asking again is safe even if a
   // case has closed since, so only the typed fields are checked here.
   const again = Boolean(model.lost);
+  // Only the exact handoff that was read can be sent.
+  if (!again && handoffForm.review !== JSON.stringify(model)) { openHandoffReview(); return; }
+  if (!again && !handoffForm.confirmed) { say('error', 'Not sent. Check the handoff, then tick the box above.'); document.getElementById('handoff-confirm').focus(); return; }
   const { problems } = handoffInput(model, 'check', again ? null : handoffForm.ctx);
-  if (problems.length) { say('error', 'Not recorded yet. Fix these first:', problems); return; }
+  if (problems.length) { handoffForm.review = null; say('error', 'Not sent yet. Fix these first:', problems); return; }
   model.sent = model.sent || requestId();
   // True until an answer says otherwise, so a reload during the save knows.
   model.lost = true;
   keepHandoff(model);
+  if (handoffForm.review) handoffForm.review = JSON.stringify(model);
   const { input } = handoffInput(model, model.sent, null);
   handoffForm.busy = true;
   handoffForm.said = null;
@@ -6758,8 +7872,11 @@ async function sendHandoff() {
     && (data.next_checks || []).length === model.checks.length) {
     handoffForm.busy = false;
     clearDraft(HANDOFF_DRAFT);
-    setNotice(`Handoff recorded${model.checks.length ? ` with ${model.checks.length === 1 ? '1 next check' : `${model.checks.length} next checks`}` : ''}. It is waiting for the receiver to acknowledge it.`, 'ok');
+    Object.assign(handoffForm, { review: null, confirmed: false });
+    setNotice(`Handoff sent${model.checks.length ? ` with ${model.checks.length === 1 ? '1 next check' : `${model.checks.length} next checks`}` : ''}. It's waiting for the receiver to acknowledge it.`, 'ok');
     if (!here()) return;
+    // The page's address no longer asks for a new handoff to be prepared.
+    savePlace({}, '#/handoffs');
     drawHandoffForm();
     await rerender();
     const entry = document.getElementById(`recorded-${data.handoff_id}`);
@@ -6770,21 +7887,23 @@ async function sendHandoff() {
   const conflict = !lost && data.error === 'request_conflict';
   if (conflict) { delete model.sent; delete model.lost; } else if (!lost) model.lost = again && !AFTER_LOOKUP.includes(data.error);
   keepHandoff(model);
+  if (handoffForm.review) handoffForm.review = JSON.stringify(model);
   let fixes = [];
   if (!lost && AFTER_LOOKUP.includes(data.error)) {
     // Read again, because these lists changed after the page loaded.
     const fresh = await handoffLists();
     const { ctx } = handoffForm;
-    handoffForm.ctx = { members: fresh.members || ctx.members, cases: fresh.cases || ctx.cases };
+    handoffForm.ctx = { members: fresh.members || ctx.members, cases: fresh.cases || ctx.cases, obligations: fresh.obligations || ctx.obligations, recorded: ctx.recorded, found: ctx.found };
     fixes = handoffInput(model, 'check', handoffForm.ctx).problems;
   }
   handoffForm.busy = false;
-  if (lost) say('error', "We don't know if this handoff was saved. Everything you wrote is still here. Select Record handoff again to find out. It won't be saved twice.");
+  if (fixes.length || conflict) handoffForm.review = null;
+  if (lost) say('error', "We don't know if this handoff was sent. Everything you wrote is still here. Select Send handoff again to find out. It won't be sent twice.");
   else if (conflict) {
-    say('error', "An earlier version of this handoff was already saved. Look for it under Recorded handoffs. What you changed since is still here and isn't saved. Recording it now adds a second handoff.");
+    say('error', "An earlier version of this handoff was already sent. Look for it under Recorded handoffs. What you changed since is still here and wasn't sent. Sending it now adds a second handoff.");
     if (here()) await rerender();
-  } else if (fixes.length) say('error', 'Not recorded. Everything you wrote is still here. Fix these first:', fixes);
-  else say('error', `${errorMessage(result, 'This handoff was refused.')} Everything you wrote is still here.${model.lost ? " We still don't know if your earlier try was saved." : ''}`);
+  } else if (fixes.length) say('error', 'Not sent. Everything you wrote is still here. Fix these first:', fixes);
+  else say('error', `${errorMessage(result, 'This handoff was refused.')} Everything you wrote is still here.${model.lost ? " We still don't know if your earlier try was sent." : ''}`);
 }
 
 // The receiver, a check's owner and an acknowledgement are separate facts, and
@@ -6801,7 +7920,7 @@ function savedChecks(handoff, nameOf) {
         el('p', { class: 'row-title', text: checks.length === 1 ? 'Next check' : `Next check ${index + 1} of ${checks.length}` }),
         statement([
           ['What to check', check.summary],
-          ['Case', el('a', { id: `check-${handoff.handoff_id}-${index}`, class: 'state-link', href: `#/cases/${encodeURIComponent(check.case_id)}`, text: item ? `${item.native_invoice_id}, case ${check.case_id.slice(0, 8)}` : `Case ${check.case_id.slice(0, 8)}` })],
+          ['Case', el('a', { id: `check-${handoff.handoff_id}-${index}`, class: 'state-link', href: caseHash(check.case_id), text: item ? `${item.native_invoice_id}, case ${check.case_id.slice(0, 8)}` : `Case ${check.case_id.slice(0, 8)}` })],
           ['Who owns it', `${owner}${check.owner_principal_id === state.me.principal_id ? ' (you)' : ''}`],
           ['Due', `${formatTime(check.due_at)}.${Date.parse(check.due_at) < serverNow() ? ' That time has passed.' : ''}`]]));
     }),
@@ -6815,10 +7934,12 @@ async function renderHandoffsView(token) {
   const memberNames = new Map((lists.members || []).map((member) => [member.principal_id, member.display_name]));
   const nameOf = (id) => memberNames.get(id) || 'Lab member';
   const handoffs = Array.isArray(handoffsResult.data.handoffs) ? handoffsResult.data.handoffs : [];
+  const { caseId, read } = parseHash();
   handoffForm.ctx = lists;
+  if (state.me.can_write) await readRecorded([caseId, ...Object.keys(keptHandoff().facts || {})].filter((id) => (lists.cases || []).some((entry) => entry.case_id === id)));
+  if (token !== state.renderToken) return null;
   // The server lists the newest first.
-  const listBody = handoffs.length
-    ? handoffs.map((handoff) => {
+  const show = (handoff) => {
       const receiver = nameOf(handoff.receiver_principal_id);
       const canAck = state.me.can_write && !handoff.acknowledged
         && handoff.receiver_principal_id === state.me.principal_id;
@@ -6837,39 +7958,38 @@ async function renderHandoffsView(token) {
         actions.push(el('span', { class: 'pill warn', text: `Waiting for ${receiver}` }));
       }
       const node = row([
-        el('p', { class: 'row-title', text: handoff.notes }),
-        el('p', {
-          class: 'row-sub',
-          text: `${nameOf(handoff.created_by)} to ${receiver} · ${handoff.open_cases.length} open cases · ${handoff.waiting_decisions.length} waiting decisions · ${formatTime(handoff.created_at)}${handoff.acknowledged && handoff.acknowledgement ? ` · acknowledged ${formatTime(handoff.acknowledgement.acknowledged_at)}` : ''}`,
-        }),
-        savedChecks(handoff, nameOf),
-        (handoff.waiting_decisions || []).length
-          ? el('p', { class: 'row-sub', text: `Waiting decisions: ${handoff.waiting_decisions.map((item) => `${actionLabel({ request: { capability: item.capability } })} ${item.action_id}`).join(', ')}` })
-          : null,
-        (handoff.pauses && (handoff.pauses.global || (handoff.pauses.cases || []).length))
-          ? el('p', { class: 'row-sub', text: `Pauses: lab ${handoff.pauses.global ? 'paused' : 'running'}; paused cases ${(handoff.pauses.cases || []).map((item) => item.case_id).join(', ') || 'none'}` })
-          : null,
+        el('p', { class: 'row-title', text: `${nameOf(handoff.created_by)} to ${receiver}` }),
+        el('p', { class: 'row-sub', text: `Sent ${whenAgo(handoff.created_at)} · ${handoff.open_cases.length} open ${handoff.open_cases.length === 1 ? 'case' : 'cases'} · ${handoff.waiting_decisions.length} waiting ${handoff.waiting_decisions.length === 1 ? 'decision' : 'decisions'}${handoff.acknowledged && handoff.acknowledgement ? ` · acknowledged ${formatTime(handoff.acknowledgement.acknowledged_at)}` : ''}` }),
+        handoffBrief(handoff, nameOf, `h-${handoff.handoff_id}`),
       ], actions);
       node.classList.add('handoff-row');
       node.id = `recorded-${handoff.handoff_id}`;
       node.tabIndex = -1;
       return node;
-    })
-    : el('p', { class: 'empty', text: 'No handoffs recorded.' });
+  };
+  const mine = handoffs.filter((handoff) => state.me.can_write && !handoff.acknowledged && handoff.receiver_principal_id === state.me.principal_id);
+  const rest = handoffs.filter((handoff) => !mine.includes(handoff));
+  handoffForm.prep = null;
+  if (caseId && state.me.can_write) prepareHandoff(caseId);
 
   const creator = state.me.can_write
     ? el('div', { id: 'handoff-form' }, handoffFormNode())
     : el('p', { class: 'empty', text: 'Your role is read only. An operator or owner can record a handoff.' });
 
-  return el('div', { class: 'stack' },
-    el('div', { class: 'heading' },
-      el('p', { class: 'eyebrow', text: 'Handoffs' }),
-      el('h1', { text: 'Shift handoffs' }),
-      el('p', { text: 'Pass open cases, next checks and pending decisions to the next analyst.' }),
-    ),
-    section('Record a handoff', state.me.can_write ? 'Operator or owner' : 'Read only', creator),
-    section('Recorded handoffs', `${handoffs.length} total, newest first`, listBody),
-  );
+  const forMe = mine.length ? section('Waiting for you', String(mine.length), mine.map(show)) : null;
+  const node = el('div', { class: 'stack narrow' },
+    el('div', { class: 'heading' }, el('h1', { text: 'Handoffs' }), el('p', { text: 'Pass open cases, next checks and pending decisions to the next analyst.' })),
+    // What was sent to this person comes before writing a new one, unless they came to write.
+    caseId ? null : forMe,
+    section('Prepare a handoff', state.me.can_write ? 'Not sent' : 'Read only', creator),
+    caseId ? forMe : null,
+    section('Recorded handoffs', rest.length ? `${rest.length}, newest first` : 'None', rest.length ? rest.map(show) : el('p', { class: 'empty', text: handoffs.length ? 'No others.' : 'No handoffs recorded.' })));
+  return { node, late: () => {
+    if (!read) return;
+    savePlace({}, '#/handoffs');
+    const target = document.getElementById(`recorded-${read}`);
+    if (target) showEntry(target); else setNotice("That handoff isn't in this lab's list.", 'info');
+  } };
 }
 
 async function acknowledgeHandoff(handoffId) {
@@ -6925,7 +8045,8 @@ function grantRows(auth) {
   if (!auth.grants.length) return [el('p', { class: 'empty', text: 'No standing grants. Every action needs approval.' })];
   const canWrite = state.me.can_write;
   const rows = auth.grants.map((grant) => {
-    const active = grant.status === 'active';
+    const now = grantState(grant, auth);
+    const active = grant.status === 'active' && !now.ended && !['Expired', 'Revoked', 'Unknown'].includes(now.label);
     const history = auth.histories[grant.grant_id];
     const controls = [];
     if (canWrite && active) {
@@ -6958,36 +8079,106 @@ function grantRows(auth) {
       onclick: () => { void toggleGrantHistory(grant.grant_id); },
     }));
     if (history) controls.push(grantHistoryTable(history));
-    return el('tr', {},
+    return el('tr', { dataset: { grant: grant.grant_id, state: now.label } },
       el('td', {},
         el('p', { class: 'row-title', text: grant.grant_id }),
-        el('p', { class: 'row-sub', text: `revision ${grant.revision} - owner ${grant.grant_owner}` }),
+        el('p', { class: 'row-sub', text: `revision ${grant.revision} · owner ${grant.grant_owner}` }),
         el('p', { class: 'row-sub', text: `updated ${formatTime(grant.updated_at)}` }),
       ),
       el('td', {},
-        el('p', { text: `${grant.action} - ${grant.org_id} - ${plainText(grant.invoice_class)}` }),
+        el('p', { text: `${grant.action} · ${grant.org_id} · ${plainText(grant.invoice_class)}` }),
         el('p', { class: 'row-sub', text: `targets ${grant.allowed_targets.join(', ') || 'none'}` }),
         el('p', { class: 'row-sub', text: `exclusions ${grant.exclusions.map(plainText).join(', ')}` }),
       ),
       el('td', {},
-        el('p', { text: `Max ${grant.limit.max_amount} USD - ${grant.limit.max_targets} target` }),
+        el('p', { text: `Max ${grant.limit.max_amount} USD · ${grant.limit.max_targets} target` }),
         el('p', { class: 'row-sub', text: `${formatTime(grant.valid_from)} to ${formatTime(grant.valid_until)}` }),
         el('p', { class: 'row-sub', text: plainText(grant.evidence_condition) }),
       ),
       el('td', {},
-        el('span', { class: `pill ${active ? 'ok' : 'danger'}`, text: grant.status }),
+        el('span', { class: `pill ${now.tone}`, text: now.label }),
+        now.note ? el('p', { class: 'row-sub', text: now.note }) : null,
         grant.revoked ? el('p', { class: 'row-sub', text: `Revoked by ${grant.revoked.by}: ${grant.revoked.reason}` }) : null,
       ),
       el('td', {}, controls.length ? el('div', { class: 'table-controls' }, controls) : el('span', { class: 'hint', text: 'Read only' })),
     );
   });
-  return [el('table', { class: 'table' },
+  return [el('table', { class: 'table grants' },
     el('thead', {}, el('tr', {},
       el('th', { text: 'Grant' }), el('th', { text: 'Scope' }), el('th', { text: 'Limit and window' }),
       el('th', { text: 'Status' }), el('th', { text: 'Controls' }),
     )),
     el('tbody', {}, rows),
   )];
+}
+
+// A grant can end, be paused or be narrowed while a page is open, so the server
+// is asked again: when a time limit passes, and with the other background reads.
+const authorityRead = { busy: false, at: 0 };
+
+async function keepAuthority() {
+  if (!state.me || document.visibilityState !== 'visible') return;
+  const { name } = parseHash();
+  const held = name === 'authority' ? state.authority : name === 'case' && document.getElementById('case-authority') ? state.caseGrants && state.caseGrants.read : null;
+  if (!held || (name === 'authority' && !document.querySelector('#view tr[data-grant]'))) return;
+  const now = serverNow();
+  const due = held.grants.some((grant) => (grant.effective_state === 'eligible' && now >= Date.parse(grant.effective_until))
+    || (grant.effective_state === 'not_yet_valid' && now >= Date.parse(grant.valid_from)));
+  repaintAuthority();
+  if (authorityRead.busy || Date.now() - authorityRead.at < (due ? 1000 : ARRIVALS_EVERY_MS)) return;
+  authorityRead.busy = true;
+  const token = state.renderToken;
+  const fresh = authorityOf(await api('/api/v1/authority', { quiet: true }).catch(() => ({ ok: false })));
+  Object.assign(authorityRead, { busy: false, at: Date.now() });
+  if (!state.me || token !== state.renderToken) return;
+  // An answer that didn't come leaves the last one on screen, marked as such.
+  const next = fresh ? { ...fresh, failed: false } : { failed: true };
+  if (name === 'authority') Object.assign(state.authority, next);
+  else state.caseGrants.read = { ...held, ...next };
+  repaintAuthority();
+}
+
+// Only what changed is drawn again. A reason or limit someone is typing stays,
+// unless the grant can no longer be changed.
+function repaintAuthority() {
+  const { authority } = state;
+  for (const row of document.querySelectorAll('#view tr[data-grant]')) {
+    const grant = authority && authority.grants.find((entry) => entry.grant_id === row.dataset.grant);
+    if (!grant) continue;
+    const [table] = grantRows({ ...authority, grants: [grant] });
+    const fresh = table.querySelector('tr[data-grant]');
+    const forms = (node) => node.querySelectorAll('form').length;
+    const was = row.dataset.state;
+    const inside = row.contains(document.activeElement);
+    [...fresh.children].forEach((cell, index) => {
+      const old = row.children[index];
+      if (index === 4 ? forms(cell) !== forms(old) : cell.textContent !== old.textContent) old.replaceWith(cell);
+    });
+    row.dataset.state = fresh.dataset.state;
+    if (inside && !row.contains(document.activeElement)) { row.tabIndex = -1; row.focus({ preventScroll: true }); }
+    if (was !== row.dataset.state) setNotice(`${grant.grant_id} is now: ${row.dataset.state.toLowerCase()}.`, 'warn');
+  }
+  const table = document.querySelector('#view table.grants');
+  const line = document.getElementById('authority-paused-cases');
+  const paused = table && pausedCasesLine(authority);
+  if (line && !paused) line.remove();
+  else if (paused && !line) table.after(paused);
+  else if (paused && paused.textContent !== line.textContent) line.replaceWith(paused);
+  const panel = document.getElementById('case-authority');
+  if (!panel || !state.caseGrants) return;
+  const fresh = caseAuthority(state.caseGrants.item, state.caseGrants.read);
+  if (fresh.textContent === panel.textContent) return;
+  const inside = panel.contains(document.activeElement);
+  panel.replaceWith(fresh);
+  if (inside) document.getElementById('case-to-authority').focus({ preventScroll: true });
+}
+
+// A paused case stops ARES on that case only. The grants themselves stay as they are.
+function pausedCasesLine({ pauses }) {
+  const cases = (pauses && pauses.cases) || [];
+  if (!cases.length) return null;
+  return el('p', { id: 'authority-paused-cases', class: 'row-note' }, `Paused cases: ARES starts nothing by itself on ${cases.length === 1 ? 'this one' : 'these'}, whatever a grant says. `,
+    cases.flatMap((entry, index) => [index ? ', ' : '', el('a', { id: `paused-${entry.case_id}`, class: 'state-link', href: caseHash(entry.case_id), text: `Case ${entry.case_id.slice(0, 8)}` })]), '.');
 }
 
 function precedentForm(auth) {
@@ -7038,7 +8229,7 @@ function precedentForm(auth) {
     el('option', { value: '', text: 'Select a grant...', selected: !form.grant_id ? 'selected' : undefined }),
     ...(auth.grants || []).map((grant) => el('option', {
       value: grant.grant_id,
-      text: `${grant.grant_id} revision ${grant.revision} (${grant.status})`,
+      text: `${grant.grant_id} revision ${grant.revision} (${grantState(grant, auth).label.toLowerCase()})`,
       selected: form.grant_id === grant.grant_id ? 'selected' : undefined,
     })),
   ),
@@ -7070,7 +8261,8 @@ function precedentRows(auth) {
   if (!auth.precedents.length) return [el('p', { class: 'empty', text: 'No saved precedents yet.' })];
   const canWrite = state.me.can_write;
   return auth.precedents.slice().reverse().map((precedent) => {
-    const active = precedent.status === 'active';
+    const now = precedentState(precedent);
+    const active = precedent.status === 'active' && now.label !== 'Expired';
     const history = auth.precedentHistories[precedent.precedent_id];
     const controls = [];
     if (canWrite && active) {
@@ -7115,7 +8307,7 @@ function precedentRows(auth) {
       precedent.revoked
         ? el('p', { class: 'row-sub', text: `Revoked by ${precedent.revoked.by} at ${formatTime(precedent.revoked.at)}: ${precedent.revoked.reason}` })
         : null,
-    ], [el('span', { class: `pill ${active ? 'ok' : 'danger'}`, text: precedent.status })].concat(controls));
+    ], [el('span', { class: `pill ${now.tone}`, text: now.label })].concat(controls));
   });
 }
 
@@ -7148,11 +8340,10 @@ function renderAuthority(auth) {
   );
   return el('div', { class: 'stack' },
     el('div', { class: 'heading' },
-      el('p', { class: 'eyebrow', text: 'Authority' }),
-      el('h1', { text: 'Grants and precedents' }),
-      el('p', { text: 'Standing grants set which actions can run without approval. Precedents record earlier decisions as guidance. Operators can narrow grants; only the owner can enable them or lift a lab-wide pause.' }),
+      el('h1', { text: 'Authority' }),
+      el('p', { text: 'Standing grants set which actions can run without approval. Precedents record earlier decisions as guidance. Operators can narrow grants. Only the owner can enable them or lift a lab-wide pause.' }),
     ),
-    section('Standing grants', `${auth.grants.length} recorded`, grantRows(auth)),
+    section('Standing grants', `${auth.grants.length} recorded`, [...grantRows(auth), pausedCasesLine(auth)]),
     section('New precedent', (auth.precedents || []).length ? `${auth.precedents.length} saved` : 'None saved', [precedentForm(auth), precedentPreviewView(auth.preview)]),
     section('Saved precedents', (auth.precedents || []).length ? `${auth.precedents.length} total` : 'None', precedentRows(auth)),
     section('Check a case against precedents', 'By identity', [checkForm, precedentCheckView(state.precedentCheck)]),
@@ -7165,6 +8356,9 @@ async function renderAuthorityView(token) {
   ]);
   if (token !== state.renderToken) return null;
   if (!grantsResult.ok) throw new Error(errorMessage(grantsResult, 'Authority could not be loaded.'));
+  // An answer that can't be read isn't the same as having no grants.
+  const read = authorityOf(grantsResult);
+  if (!read) throw new Error('Authority could not be loaded.');
   const prior = state.authority || {
     histories: {}, precedentHistories: {}, preview: null, editing: null,
     form: authorityDefaults(), checkCase: '', checkIdentities: 'vendor:changed-payee',
@@ -7172,10 +8366,11 @@ async function renderAuthorityView(token) {
   const openCases = queueResult.ok && Array.isArray(queueResult.data.items) ? queueResult.data.items : [];
   const auth = {
     ...prior,
-    grants: Array.isArray(grantsResult.data.grants) ? grantsResult.data.grants : [],
+    ...read, failed: false,
     precedents: precedentsResult.ok && Array.isArray(precedentsResult.data.precedents) ? precedentsResult.data.precedents : [],
     openCases,
   };
+  authorityRead.at = Date.now();
   if (!auth.form) auth.form = authorityDefaults();
   if (!auth.checkCase && openCases[0]) auth.checkCase = openCases[0].case_id;
   state.authority = auth;
@@ -7684,6 +8879,7 @@ async function rerender() {
     return;
   }
   renderShell();
+  if (!state.status.at || Date.now() - state.status.at > 5000) void readStatus();
   const token = ++state.renderToken;
   const route = parseHash();
   const view = document.getElementById('view');
@@ -7693,7 +8889,7 @@ async function rerender() {
   // Opening a case shows its news. Coming back to it or refreshing does not
   // count, because the reader may be further down the page.
   const opened = route.name === 'case' && (place() || {}).y === undefined;
-  setActiveNav(route.name === 'case' || route.name === 'conversation' ? 'queue' : route.name);
+  setActiveNav(route);
   view.setAttribute('aria-busy', 'true');
   main.classList.toggle('full', ['queue', 'search'].includes(route.name));
   if (!same) {
@@ -7716,6 +8912,7 @@ async function rerender() {
     else if (route.name === 'queue') node = await renderQueueView(token);
     else if (route.name === 'case') node = await renderCaseView(token);
     else if (route.name === 'conversation') node = await renderConversationView(token);
+    else if (route.name === 'actions') node = await renderActionsView(token);
     else if (route.name === 'authority') node = await renderAuthorityView(token);
     else if (route.name === 'search') node = await renderSearchView(token);
     else if (route.name === 'coverage') node = await renderCoverageView(token);
@@ -7749,6 +8946,7 @@ async function rerender() {
     window.scrollTo(0, y);
     const marked = mark ? view.querySelector(mark.key) : null;
     if (marked) window.scrollBy(0, marked.getBoundingClientRect().top - mark.top);
+    if (node.late) node.late();
     markLoaded(Boolean(node.failed));
   } catch (error) {
     if (token !== state.renderToken) return;
@@ -7782,6 +8980,19 @@ async function rerender() {
   }
 }
 
+// On a small screen the navigation opens over the page.
+function openMenu(open) {
+  document.getElementById('app').classList.toggle('menu-open', open);
+  document.getElementById('menu').setAttribute('aria-expanded', String(open));
+  if (open) document.querySelector('#rail .rail-nav a').focus();
+}
+
+function closeMenus() {
+  openMenu(false);
+  document.getElementById('account').open = false;
+  if (!document.getElementById('pause-panel').hidden) togglePause(false, false);
+}
+
 async function boot() {
   history.scrollRestoration = 'manual';
   state.lastHash = window.location.hash;
@@ -7793,10 +9004,14 @@ async function boot() {
     state.renderToken += 1;
     setNotice(null);
     if (state.overlay) closeConversationOverlay(false);
+    state.inspect = null;
+    closeMenus();
     void rerender();
   });
   let spaceHeld = false;
   window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !document.getElementById('pause-panel').hidden) { event.preventDefault(); togglePause(false); return; }
+    if (event.key === 'Escape' && document.getElementById('app').classList.contains('menu-open')) { openMenu(false); document.getElementById('menu').focus(); return; }
     if (event.key === 'Escape' && state.overlay) {
       event.preventDefault();
       closeConversationOverlay(true);
@@ -7817,7 +9032,25 @@ async function boot() {
     if (event.code === 'Space') spaceHeld = false;
   });
   window.addEventListener('blur', () => { spaceHeld = false; });
-  document.getElementById('refresh').addEventListener('click', () => { void rerender(); });
+  document.getElementById('refresh').addEventListener('click', () => { state.status.at = null; void rerender(); });
+  document.getElementById('pause-toggle').addEventListener('click', () => { togglePause(document.getElementById('pause-panel').hidden); });
+  document.getElementById('menu').addEventListener('click', () => { openMenu(!document.getElementById('app').classList.contains('menu-open')); });
+  document.getElementById('top-search').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const box = document.getElementById('top-search-text');
+    const q = box.value.trim();
+    if (!q) { box.focus(); return; }
+    box.value = '';
+    window.location.hash = searchHash({ q });
+  });
+  document.addEventListener('pointerdown', (event) => {
+    const pause = document.getElementById('pause-panel');
+    if (!pause.hidden && !pause.contains(event.target) && event.target.id !== 'pause-toggle') togglePause(false, false);
+    const account = document.getElementById('account');
+    if (account.open && !account.contains(event.target)) account.open = false;
+    if (!document.getElementById('rail').contains(event.target) && event.target.id !== 'menu') openMenu(false);
+  });
+  setInterval(() => { paintClock(); void keepAuthority(); }, 1000);
   document.getElementById('sign-out').addEventListener('click', confirmSignOut);
   watchArrivals();
   // Coming back to Search from another page returns to the last search.

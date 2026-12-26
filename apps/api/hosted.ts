@@ -19,7 +19,7 @@ import type { InvoiceObservation } from '../../packages/contracts/p03.js';
 import { ActionView, ApprovalEvidence } from '../../packages/contracts/p08.js';
 import {
   CaseHandoffNextChecksRead, ChatMessageView, FindingView, FindingsRead, HandoffAckInput,
-  HandoffView, HandoffsRead,
+  HandoffView, HandoffsRead, type FindingSeverity,
 } from '../../packages/contracts/p10.js';
 import {
   HoldReceipt, RecheckReceipt, ReplyReceipt, WorkBeginInput,
@@ -157,7 +157,7 @@ function hostedInquiryChild(pool: Pool, labId: string, defenderTurns?: DefenderT
     },
   };
 }
-export const HOSTED_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'none'";
+export const HOSTED_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'none'";
 
 const ApprovalDecisionInput = Type.Object({
   kind: Type.Literal('attest_source_readback'),
@@ -2025,6 +2025,54 @@ export async function createHostedApp(options: HostedAppOptions) {
     };
   }
 
+  type AssessedSeverity = { assessed_severity: FindingSeverity | null; finding_id: string | null };
+  const UNASSESSED: AssessedSeverity = Object.freeze({
+    assessed_severity: null, finding_id: null,
+  });
+  const SEVERITY_RANK: Record<FindingSeverity, number> = {
+    critical: 5, high: 4, medium: 3, low: 2, informational: 1,
+  };
+  const SEVERITY_VALUES = new Set<string>(Object.keys(SEVERITY_RANK));
+
+  // Highest uncorrected finding a person recorded on each requested case,
+  // strictly lab scoped. Any correction row in the same lab naming a finding
+  // in corrects_finding_id supersedes it, so a correction chain leaves only
+  // its latest correction standing. Equal severity keeps the oldest recorded_at
+  // then finding_id, matching findingsForCase order. A case with no standing
+  // finding is null/null (unassessed); a stored finding whose severity is
+  // missing or not a contract value throws so the read fails instead of
+  // reporting unassessed, and a failed query is never turned into null.
+  async function assessedSeverityByCase(
+    lab: string, caseIds: string[],
+  ): Promise<Map<string, AssessedSeverity>> {
+    const unique = [...new Set(caseIds)];
+    const assessed = new Map<string, AssessedSeverity>();
+    if (!unique.length) return assessed;
+    const { rows } = await options.pool.query<{
+      finding_id: string; case_id: string; severity: unknown;
+    }>(`
+      SELECT f.finding_id, f.case_id::text AS case_id, f.body->'severity' AS severity
+      FROM p10_findings f
+      WHERE f.lab_id=$1 AND f.case_id::text = ANY($2::text[])
+        AND NOT EXISTS (
+          SELECT 1 FROM p10_findings c
+          WHERE c.lab_id=f.lab_id AND c.corrects_finding_id=f.finding_id
+        )
+      ORDER BY f.recorded_at, f.finding_id`, [lab, unique]);
+    for (const row of rows) {
+      if (typeof row.severity !== 'string' || !SEVERITY_VALUES.has(row.severity)) {
+        throw new Error('invalid_finding_severity');
+      }
+      const severity = row.severity as FindingSeverity;
+      const current = assessed.get(row.case_id);
+      if (!current?.assessed_severity ||
+          SEVERITY_RANK[severity] > SEVERITY_RANK[current.assessed_severity]) {
+        assessed.set(row.case_id, { assessed_severity: severity, finding_id: row.finding_id });
+      }
+    }
+    return assessed;
+  }
+
   type CasePaymentFact = {
     state: 'linked' | 'unlinked' | 'unknown';
     reason: 'payment_store_unavailable' | null;
@@ -2087,6 +2135,7 @@ export async function createHostedApp(options: HostedAppOptions) {
       ? await caseRows(lab, 'AND c.case_id::text=$2', [onlyCaseId])
       : await caseRows(lab);
     if (!cases.length) return [];
+    const assessed = await assessedSeverityByCase(lab, cases.map((row) => row.case_id));
     const ownerLabels = await labelsFor(lab, cases.map((row) => row.owner));
     const { rows: turnRows } = await options.pool.query<{
       turn_id: string;
@@ -2258,6 +2307,7 @@ export async function createHostedApp(options: HostedAppOptions) {
       obligations.push({
         obligation_id: `obl-${caseRow.case_id}`,
         case_id: caseRow.case_id,
+        ...(assessed.get(caseRow.case_id) ?? UNASSESSED),
         case_status: caseRow.status,
         case_revision: caseRow.revision,
         owner: caseRow.owner,
@@ -2409,13 +2459,14 @@ export async function createHostedApp(options: HostedAppOptions) {
       ORDER BY (t.result->>'recorded_at')::timestamptz DESC NULLS LAST, t.turn_id DESC
       LIMIT 20`, [actor.labId]);
     const defenderStatus = await defenderTurns.status(actor);
+    const assessed = await assessedSeverityByCase(actor.labId, cases.map((row) => row.case_id));
     const last = changeRows[0];
     return reply.header('Cache-Control', 'no-store').send({
       v: '1.0',
       lab_id: actor.labId,
       generated_at: new Date(nowMs()).toISOString(),
       cursor: last ? encodeCursor({ recorded_at: last.recorded_at, case_id: last.case_id, revision: last.revision }) : null,
-      cases: cases.map(caseView),
+      cases: cases.map((row) => ({ ...caseView(row), ...(assessed.get(row.case_id) ?? UNASSESSED) })),
       unclaimed: unclaimed.map((row) => ({
         ref: row.ref, org_id: row.org_id, source: row.source,
         native_invoice_id: row.native_invoice_id, native_id: row.native_id,
@@ -2463,10 +2514,12 @@ export async function createHostedApp(options: HostedAppOptions) {
     const params = view === 'mine' ? [actor.principalId] : [];
     const rows = await caseRows(actor.labId, where, params);
     const labels = await labelsFor(actor.labId, rows.map((row) => row.owner));
+    const assessed = await assessedSeverityByCase(actor.labId, rows.map((row) => row.case_id));
     return reply.header('Cache-Control', 'no-store').send({
       v: '1.0', lab_id: actor.labId, view,
       items: rows.map((row) => ({
-        ...caseView(row), owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner),
+        ...caseView(row), ...(assessed.get(row.case_id) ?? UNASSESSED),
+        owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner),
       })),
       labels,
     });
@@ -2750,34 +2803,85 @@ export async function createHostedApp(options: HostedAppOptions) {
     return reply.send(body);
   });
 
-  // Defender observe turns whose packets cover this case's evidence record or
-  // subject. Includes attributed results and connection/status, derived only
-  // from persisted turns in this lab.
+  // Defender observe turns for this case: turns whose packets cover the opening
+  // evidence record or its subject (the original read), plus completed finding
+  // reviews that cite an evidence record attached to this case. Attachment is
+  // read from the case's own lab-scoped change history, and a newly eligible
+  // turn must be a completed observe document whose finding output cites that
+  // exact stored ref; a packet that merely observed the ref, a same-invoice
+  // lookalike or a message output does not qualify. For turns eligible only by
+  // attachment, only finding outputs citing an attached ref are returned (and
+  // the result object is copied with those outputs) so unrelated outputs from
+  // a mixed turn are never imported. Opening-record turns keep their stored
+  // outputs, result, status and ordering unchanged. Includes attributed results
+  // and connection/status, derived only from persisted turns in this lab.
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/observe-turns', async (req, reply) => {
     const actor = await requireActor(req, reply);
     if (!actor) return;
     const { rows: [caseRow] } = await options.pool.query<CaseRow>(`
       SELECT c.case_id::text AS case_id, c.revision, c.owner, c.status, c.org_id, c.source,
              c.native_invoice_id, c.evidence_ref::text AS evidence_ref,
+             COALESCE((SELECT array_agg(h.change->'input'->>'evidence_ref' ORDER BY h.revision)
+                       FROM case_changes h
+                       WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id
+                         AND h.change->'input'->>'kind'='attach'), '{}') AS attached_refs,
              COALESCE((SELECT min(h.recorded_at) FROM case_changes h
                        WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id), clock_timestamp()) AS opened_at
       FROM cases c WHERE c.lab_id=$1 AND c.case_id::text=$2`, [actor.labId, req.params.id]);
     if (!caseRow) return reply.code(404).header('Cache-Control', 'no-store').send({ error: 'case_not_found' });
+    const attachedRefs = [...new Set((caseRow.attached_refs ?? []).filter(
+      (ref): ref is string => typeof ref === 'string' && ref.length > 0))];
+    const attachedRefSet = new Set(attachedRefs);
+    const attachedReviewOutput = (output: unknown): boolean => {
+      if (!output || typeof output !== 'object') return false;
+      const entry = output as { type?: unknown; evidence_refs?: unknown };
+      return entry.type === 'finding' && Array.isArray(entry.evidence_refs)
+        && entry.evidence_refs.some((ref) => typeof ref === 'string' && attachedRefSet.has(ref));
+    };
     const { rows: turnRows } = await options.pool.query<{
       turn_id: string; packet: Record<string, unknown>; document: Record<string, unknown> | null;
       result: Record<string, unknown> | null; connection: string; checked_at: Date | null;
+      opener_match: boolean;
     }>(`
-      SELECT t.turn_id, t.packet, t.document, t.result, t.connection, t.checked_at
+      SELECT t.turn_id, t.packet, t.document, t.result, t.connection, t.checked_at,
+             EXISTS (
+               SELECT 1 FROM jsonb_array_elements(t.packet->'observations') AS o
+               WHERE o->>'ref' = $2
+                  OR (o->'subject'->>'org_id' = $3 AND o->'subject'->>'source' = $4
+                      AND o->'subject'->>'native_invoice_id' = $5)
+             ) AS opener_match
       FROM p06_defender_turns t
-      WHERE t.lab_id=$1 AND t.packet->>'kind'='observe' AND EXISTS (
-        SELECT 1 FROM jsonb_array_elements(t.packet->'observations') AS o
-        WHERE o->>'ref' = $2
-           OR (o->'subject'->>'org_id' = $3 AND o->'subject'->>'source' = $4
-               AND o->'subject'->>'native_invoice_id' = $5)
+      WHERE t.lab_id=$1 AND t.packet->>'kind'='observe' AND (
+        EXISTS (
+          SELECT 1 FROM jsonb_array_elements(t.packet->'observations') AS o
+          WHERE o->>'ref' = $2
+             OR (o->'subject'->>'org_id' = $3 AND o->'subject'->>'source' = $4
+                 AND o->'subject'->>'native_invoice_id' = $5)
+        )
+        OR (
+          t.document->>'status' = 'completed'
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(t.document->'outputs') = 'array'
+                   THEN t.document->'outputs' ELSE '[]'::jsonb END
+            ) AS output
+            WHERE output->>'type' = 'finding'
+              AND EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements_text(
+                  CASE WHEN jsonb_typeof(output->'evidence_refs') = 'array'
+                       THEN output->'evidence_refs' ELSE '[]'::jsonb END
+                ) AS cited(ref)
+                WHERE cited.ref = ANY($6::text[])
+              )
+          )
+        )
       )
       ORDER BY t.packet->>'created_at' DESC, t.turn_id DESC
       LIMIT 50`,
-    [actor.labId, caseRow.evidence_ref, caseRow.org_id, caseRow.source, caseRow.native_invoice_id]);
+    [actor.labId, caseRow.evidence_ref, caseRow.org_id, caseRow.source,
+      caseRow.native_invoice_id, attachedRefs]);
     return reply.header('Cache-Control', 'no-store').send({
       v: '1.0',
       lab_id: actor.labId,
@@ -2785,6 +2889,12 @@ export async function createHostedApp(options: HostedAppOptions) {
       turns: turnRows.map((row) => {
         const packet = row.packet as { created_at?: string; kind?: string; batch?: unknown; commander_id?: string };
         const document = row.document as { status?: string; outputs?: unknown[]; error?: unknown } | null;
+        const openerMatch = row.opener_match === true;
+        const storedOutputs = Array.isArray(document?.outputs) ? document.outputs : [];
+        const outputs = openerMatch ? storedOutputs : storedOutputs.filter(attachedReviewOutput);
+        const result = !openerMatch && row.result && typeof row.result === 'object' && Array.isArray(row.result.outputs)
+          ? { ...row.result, outputs: row.result.outputs.filter(attachedReviewOutput) }
+          : row.result;
         return {
           turn_id: row.turn_id,
           commander_id: packet.commander_id ?? 'lab-defender',
@@ -2795,9 +2905,9 @@ export async function createHostedApp(options: HostedAppOptions) {
           status: document?.status ?? null,
           connection: row.connection,
           checked_at: row.checked_at ? row.checked_at.toISOString() : null,
-          outputs: Array.isArray(document?.outputs) ? document.outputs : [],
+          outputs,
           error: document?.error ?? null,
-          result: row.result,
+          result,
         };
       }),
     });
@@ -3186,6 +3296,29 @@ export async function createHostedApp(options: HostedAppOptions) {
     }
   });
 
+  // ---------- Hosted effective authority ----------
+  // Same lab grants, order and legacy fields as the manual read, plus
+  // server-clock eligibility recomputed on every request (including while a
+  // tab stays open) and active global/case pauses. effective_state follows the
+  // dispatch order (pause, revocation, clock window, grant scope) and
+  // effective_until is the window end only while eligible, null otherwise.
+  // Eligibility never promises execution: approval, target revision, predicate,
+  // credential and readback checks still happen at dispatch. The manual
+  // /api/v1/authority contract is unchanged.
+  app.get('/api/v1/authority', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    if (!boundedActions) return reply.code(503).send({ error: 'bounded_actions_unavailable' });
+    try {
+      return await boundedActions.effectiveAuthority(
+        { labId: actor.labId, principalId: actor.principalId });
+    } catch (error) {
+      if (error instanceof Rejection) return rejectionReply(reply, error);
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
+  });
+
   // ---------- Existing manual API routes (real actor, server-side role checks) ----------
   app.all('/api/v1/*', async (req, reply) => {
     const actor = await requireActor(req, reply);
@@ -3255,6 +3388,10 @@ export async function createHostedApp(options: HostedAppOptions) {
   const consoleCss = staticAsset(WEB_HOSTED_DIR, 'console.css', 'text/css; charset=utf-8', HOSTED_CSP, 'console-css');
   staticRoute('/console.js', consoleJs);
   staticRoute('/console.css', consoleCss);
+  // Only these exact font files are served, so no path from a request reaches the disk.
+  for (const font of ['hanken-grotesk', 'inter', 'jetbrains-mono']) {
+    staticRoute(`/fonts/${font}.woff2`, staticAsset(WEB_HOSTED_DIR, `fonts/${font}.woff2`, 'font/woff2', HOSTED_CSP, `font-${font}`));
+  }
 
   // The explorer is the exact frozen static bundle and nothing live.
   const explorerPage = staticAsset(EXPLORER_DIR, 'index.html', 'text/html; charset=utf-8', EXPLORER_CSP, 'explorer-page');
@@ -3292,8 +3429,10 @@ export async function createHostedApp(options: HostedAppOptions) {
   app.setErrorHandler((error, _req, reply) => {
     const status = typeof (error as { statusCode?: unknown }).statusCode === 'number'
       ? (error as { statusCode: number }).statusCode : 500;
-    if (status >= 400 && status < 500) return reply.code(status).send({ error: 'invalid_request' });
-    return reply.code(500).send({ error: 'hosted_operation_failed' });
+    if (status >= 400 && status < 500) {
+      return reply.header('Cache-Control', 'no-store').code(status).send({ error: 'invalid_request' });
+    }
+    return reply.header('Cache-Control', 'no-store').code(500).send({ error: 'hosted_operation_failed' });
   });
 
   return {

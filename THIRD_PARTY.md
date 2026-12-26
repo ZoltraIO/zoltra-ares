@@ -4,7 +4,7 @@ This file tracks outside material included in ARES and the terms that come with 
 
 ## Current status
 
-This repository bundles a small derived index of two MITRE reference catalogs (see [Reference catalogs](#reference-catalogs)) and does not bundle a third-party software package. Its CI configuration refers to two outside tools, listed below. Dependencies and redistributed data must be reviewed and recorded here when they are added.
+This repository bundles a small derived index of two MITRE reference catalogs (see [Reference catalogs](#reference-catalogs)) and three web fonts for the hosted console (see [Console fonts](#console-fonts)). It does not bundle a third-party software package. Its CI configuration refers to two outside tools, listed below. Dependencies and redistributed data must be reviewed and recorded here when they are added.
 
 The [MIT License](LICENSE) covers original ARES code. Third-party material retains its own terms.
 
@@ -16,6 +16,16 @@ These are pinned for repository checks. Neither is redistributed here, and neith
 | --- | --- | --- | --- |
 | Gitleaks | [gitleaks/gitleaks](https://github.com/gitleaks/gitleaks) | 8.30.1 | MIT |
 | `actions/checkout` | [actions/checkout](https://github.com/actions/checkout) | v6.0.2 | MIT |
+
+## Console fonts
+
+`apps/web-hosted/fonts/` holds the Latin variable font files the hosted console serves from its own origin. They are unmodified copies from the Fontsource npm packages, version 6.0.0. Each is under the SIL Open Font License 1.1. The copyright lines and full license are in [`apps/web-hosted/fonts/OFL.txt`](apps/web-hosted/fonts/OFL.txt), which ships with them.
+
+| File | Font | Upstream | Package |
+| --- | --- | --- | --- |
+| `hanken-grotesk.woff2` | Hanken Grotesk | [marcologous/hanken-grotesk](https://github.com/marcologous/hanken-grotesk) | `@fontsource-variable/hanken-grotesk` |
+| `inter.woff2` | Inter | [rsms/inter](https://github.com/rsms/inter) | `@fontsource-variable/inter` |
+| `jetbrains-mono.woff2` | JetBrains Mono | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) | `@fontsource-variable/jetbrains-mono` |
 
 ## Local manual case
 

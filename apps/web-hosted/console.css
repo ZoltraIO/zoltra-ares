@@ -224,6 +224,14 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .form textarea { min-height: 84px; resize: vertical; }
 .form .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
 .hint { color: var(--muted); font-size: 12px; }
+.form .fieldset:has([type="radio"]) { min-width: 0; margin: 0; }
+.form .check:has([type="radio"]) { align-items: flex-start; padding: 4px 0; color: var(--text); font-size: 13px; line-height: 18px; text-transform: none; letter-spacing: 0; }
+.form .check [type="radio"] { flex: none; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--accent); }
+.form .check .hint { display: block; font-weight: 400; }
+.still-to-do { padding: 12px 16px; border-bottom: 1px solid var(--rule); color: var(--second); font-size: 13px; line-height: 18px; }
+.still-to-do ul { margin: 6px 0 0; padding-left: 18px; }
+.still-to-do li { overflow-wrap: anywhere; }
+.still-to-do li + li { margin-top: 6px; }
 .inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 16px; }
 .inline-form input[type="search"] {
   flex: 1;

@@ -41,9 +41,10 @@ function createManualClient() {
 
   const isOpening = (value) => closed(value, 'v', 'request_id', 'evidence_ref')
     && value.v === '1.0' && isId(value.request_id) && isId(value.evidence_ref);
+  const DISPOSITIONS = ['routine_dispute', 'benign', 'confirmed_incident', 'inconclusive'];
   const isDecision = (value) => closed(value, 'v', 'request_id', 'expected_revision', 'kind', 'disposition', 'reason')
     && value.v === '1.0' && isId(value.request_id) && isCount(value.expected_revision) && value.kind === 'resolve'
-    && value.disposition === 'routine_dispute' && isReason(value.reason);
+    && DISPOSITIONS.includes(value.disposition) && isReason(value.reason);
   const isTakeover = (value) => closed(value, 'v', 'request_id', 'expected_revision', 'kind', 'reason')
     && value.v === '1.0' && isId(value.request_id) && isCount(value.expected_revision) && value.kind === 'takeover'
     && isReason(value.reason);
@@ -663,14 +664,15 @@ function createManualClient() {
         && new Set(data.cases.map((item) => item.case.case_id)).size === data.cases.length);
     },
 
-    // One frozen input per decision. A retry sends this same object again.
-    newDecision(expectedRevision, reason) {
+    // One frozen input per decision. A retry sends this same object again. The disposition has no default.
+    newDecision(expectedRevision, disposition, reason) {
+      if (!DISPOSITIONS.includes(disposition)) throw new TypeError('A decision needs one of the four dispositions.');
       // randomUUID needs a secure context, and the virtual origin is plain http.
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const id = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
       return Object.freeze({
         v: '1.0', request_id: `decision-${id}`, expected_revision: expectedRevision,
-        kind: 'resolve', disposition: 'routine_dispute', reason,
+        kind: 'resolve', disposition, reason,
       });
     },
 

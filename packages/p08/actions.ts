@@ -64,6 +64,61 @@ const REQUIRED_EXCLUSIONS = [
   'autonomous_grant_change',
 ] as const;
 
+export type GrantEffectiveState =
+  | 'eligible'
+  | 'paused'
+  | 'revoked'
+  | 'not_yet_valid'
+  | 'expired'
+  | 'scope_restricted'
+  | 'invalid';
+
+export type EffectiveGrant = Grant & {
+  effective_state: GrantEffectiveState;
+  effective_until: string | null;
+};
+
+export type EffectiveAuthorityView = {
+  v: '1.0';
+  lab_id: string;
+  checked_at: string;
+  grants: EffectiveGrant[];
+  pauses: PauseStateView;
+};
+
+// Server-clock eligibility for one standing grant, in the same order
+// dispatchGrant and checkGrantDispatch refuse an action: active pause before
+// grant authority, then revocation, unreadable clock, valid_from, valid_until
+// and the grant-wide scope rule (bill.hold, one target, at least one allowed
+// target; a P10 restriction may remove the last allowed target). A paused
+// grant reports paused even when its window has ended because dispatch checks
+// the pause first. effective_until is valid_until only while eligible.
+export function effectiveGrantState(input: {
+  status: GrantStatus;
+  grant: Grant;
+  at: string;
+  globalPaused: boolean;
+}): { effective_state: GrantEffectiveState; effective_until: string | null } {
+  if (input.globalPaused) return { effective_state: 'paused', effective_until: null };
+  const { grant } = input;
+  if (input.status === 'revoked' || grant.status === 'revoked') {
+    return { effective_state: 'revoked', effective_until: null };
+  }
+  const atMs = Date.parse(input.at);
+  const fromMs = Date.parse(grant.valid_from);
+  const untilMs = Date.parse(grant.valid_until);
+  if (!Number.isFinite(atMs) || !Number.isFinite(fromMs) || !Number.isFinite(untilMs)) {
+    return { effective_state: 'invalid', effective_until: null };
+  }
+  if (atMs < fromMs) return { effective_state: 'not_yet_valid', effective_until: null };
+  if (atMs >= untilMs) return { effective_state: 'expired', effective_until: null };
+  if (grant.action !== 'bill.hold' || grant.limit.max_targets !== 1 ||
+      grant.allowed_targets.length === 0) {
+    return { effective_state: 'scope_restricted', effective_until: null };
+  }
+  return { effective_state: 'eligible', effective_until: grant.valid_until };
+}
+
 type GrantRow = {
   grant_id: string; revision: number; status: GrantStatus; grant_body: Grant;
 };
@@ -469,6 +524,36 @@ export class BoundedActions {
         WHERE lab_id=$1 ORDER BY grant_id`, [actor.labId]);
       const grants = rows.map((row) => this.assertGrant(row.grant_body));
       return { v: '1.0', lab_id: actor.labId, grants };
+    });
+  }
+
+  // Read-only authority readback with server-clock eligibility. Grants, order
+  // and legacy fields match authority(); effective_state follows the same
+  // precedence dispatch applies before any action can execute (active global
+  // pause, revocation, invalid clock, clock window, grant-wide scope) and
+  // active pauses show the global/case records dispatch checks first.
+  // effective_until is the server-clock end of the current window only while
+  // the grant is eligible, null otherwise. Eligibility never means execution:
+  // approval, target revision, predicate, credential and readback checks still
+  // happen at dispatch. No grant, approval or action is created or changed.
+  async effectiveAuthority(actor: Member): Promise<EffectiveAuthorityView> {
+    return this.tx(async (db) => {
+      await this.role(db, actor);
+      const { rows } = await db.query<GrantRow>(`
+        SELECT grant_id,revision,status,grant_body FROM p08_authority_grants
+        WHERE lab_id=$1 ORDER BY grant_id`, [actor.labId]);
+      const pauses = await this.pauseStateView(db, actor.labId);
+      const at = this.now();
+      const grants = rows.map((row) => {
+        const grant = this.assertGrant(row.grant_body);
+        return {
+          ...grant,
+          ...effectiveGrantState({
+            status: row.status, grant, at, globalPaused: pauses.global !== null,
+          }),
+        };
+      });
+      return { v: '1.0', lab_id: actor.labId, checked_at: at, grants, pauses };
     });
   }
 

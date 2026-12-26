@@ -120,6 +120,16 @@ test('P11 hosted console and API: real accounts, roles, labels and anonymous iso
         assert.equal(html.includes('manual-client.js'), false);
         assert.equal(html.includes('PI-HOSTED'), false);
         assert.equal(html.includes('analyst'), false);
+        // The page may load fonts only from this origin, and only these files exist.
+        for (const font of ['hanken-grotesk', 'inter', 'jetbrains-mono']) {
+          const file = await hosted.inject({ method: 'GET', url: `/fonts/${font}.woff2` });
+          assert.equal(file.statusCode, 200, font);
+          assert.equal(file.headers['content-type'], 'font/woff2');
+          assert.equal(file.rawPayload.subarray(0, 4).toString('latin1'), 'wOF2');
+        }
+        for (const url of ['/fonts/OFL.txt', '/fonts/', '/fonts/..%2fconsole.js', '/fonts/other.woff2']) {
+          assert.notEqual((await hosted.inject({ method: 'GET', url })).statusCode, 200, url);
+        }
         const script = await hosted.inject({ method: 'GET', url: '/console.js' });
         assert.equal(script.statusCode, 200);
         assert.equal(String(script.headers['content-security-policy']), HOSTED_CSP);

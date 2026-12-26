@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'none'">
   <title>ARES console</title>
   <link rel="stylesheet" href="console.css">
   <script src="console.js" defer></script>
@@ -14,33 +14,52 @@
   <a class="skip" href="#main">Skip to content</a>
   <div id="signed-out" class="signed-out" hidden></div>
   <div id="app" class="app" hidden>
-    <header class="top">
-      <a class="brand" href="#/shift" aria-label="ARES console">
-        <span class="brand-mark" aria-hidden="true">A</span><span class="brand-rest">RES</span>
-        <span class="brand-sub">Console</span>
-      </a>
-      <div class="top-right">
-        <button id="conversation-toggle" class="ghost" type="button" title="Open conversation (Space + /)">Conversation</button>
-        <a class="ghost" href="/explore">Demo case</a>
-        <a class="ghost" href="/showcase">Demo data (JSON)</a>
-        <span id="who" class="who"></span>
-        <a id="sign-out" class="ghost" href="/auth/logout">Sign out</a>
-      </div>
-    </header>
-    <div class="shell">
-      <nav class="rail" aria-label="Main">
-        <a href="#/shift" data-nav="shift">Shift</a>
-        <a href="#/queue" data-nav="queue">Queue</a>
-        <a href="#/search" data-nav="search">Search</a>
-        <a href="#/coverage" data-nav="coverage">Coverage</a>
-        <a href="#/authority" data-nav="authority">Authority</a>
-        <a href="#/handoffs" data-nav="handoffs">Handoffs</a>
-        <a href="#/members" data-nav="members">Members</a>
-        <a href="#/profile" data-nav="profile">Profile</a>
-        <p id="rail-note" class="rail-note"></p>
+    <div id="rail" class="rail">
+      <a class="brand" href="#/shift" aria-label="Zoltra ARES console"><span class="brand-full">ZOLTRA <i>/</i> ARES</span><span class="brand-short" aria-hidden="true">Z/A</span></a>
+      <nav class="rail-nav" aria-label="Main">
+        <p class="rail-group">Work</p>
+        <a href="#/shift" data-nav="shift" title="Shift"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v3M8 11v3M2 8h3M11 8h3M4 4l2 2M10 10l2 2M12 4l-2 2M6 10l-2 2"/></svg><span>Shift</span></a>
+        <a href="#/queue" data-nav="queue" title="Queue"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v10H2zM2 6.5h12M2 10h12"/></svg><span>Queue</span></a>
+        <p class="rail-group">Investigate</p>
+        <a href="#/search" data-nav="search" title="Hunt"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span>Hunt</span></a>
+        <a href="#/coverage" data-nav="coverage" title="Coverage"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v12H2zM6 2v12M10 2v12M2 6h12M2 10h12"/></svg><span>Coverage</span></a>
+        <p class="rail-group">Coordinate</p>
+        <a href="#/actions" data-nav="actions" title="Actions"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8.5L6 12l7.5-8"/></svg><span>Actions</span></a>
+        <a href="#/handoffs" data-nav="handoffs" title="Handoffs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h10M9 2l3 3-3 3M14 11H4M7 8l-3 3 3 3"/></svg><span>Handoffs</span></a>
       </nav>
-      <div class="work">
+      <div class="rail-end">
+        <a href="#/authority" data-nav="authority" title="Authority"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l5.5 2v4c0 3.5-2.3 5.8-5.5 7-3.2-1.2-5.5-3.5-5.5-7v-4z"/></svg><span>Authority</span></a>
+        <p id="rail-contact" class="rail-contact"></p>
+        <details id="account" class="account">
+          <summary title="Your account"><span id="who-mark" class="who-mark" aria-hidden="true"></span><span class="account-text"><span id="who" class="who"></span><span id="rail-note" class="rail-note"></span></span></summary>
+          <div class="account-menu">
+            <a href="#/profile" data-nav="profile">Profile</a>
+            <a href="#/members" data-nav="members">Members</a>
+            <a href="/explore">Demo case</a>
+            <a href="/showcase">Demo data (JSON)</a>
+            <a id="sign-out" href="/auth/logout">Sign out</a>
+          </div>
+        </details>
+      </div>
+    </div>
+    <div class="work">
+      <header class="top">
+        <button id="menu" class="strip-button menu" type="button" aria-expanded="false" aria-controls="rail">Menu</button>
+        <p id="crumb" class="crumb"></p>
+        <form id="top-search" class="top-search" role="search">
+          <input id="top-search-text" type="search" maxlength="200" placeholder="Search records and entities" aria-label="Search records and entities" autocomplete="off">
+          <button class="strip-button" type="submit">Search</button>
+        </form>
+        <div class="top-right">
+          <span id="lab" class="lab"></span>
+          <time id="clock" class="clock"></time>
+          <button id="conversation-toggle" class="button secondary" type="button" title="Open conversation (Space + /)">Conversation</button>
+          <button id="pause-toggle" class="button secondary" type="button" aria-expanded="false" aria-controls="pause-panel">Pause</button>
+        </div>
+        <section id="pause-panel" class="pop" aria-label="Pause automated work" hidden></section>
+      </header>
       <div id="strip" class="strip" aria-label="Page status">
+        <div id="strip-facts" class="strip-facts"></div>
         <span id="loaded" class="strip-state" role="status">Loading</span>
         <button id="arrivals" class="strip-button arrivals" type="button" aria-expanded="false" aria-controls="arrivals-panel" aria-keyshortcuts="F8">Checking for new items</button>
         <span id="arrivals-live" class="sr-only" role="status"></span>
@@ -51,7 +70,6 @@
         <p id="notice" class="notice" role="status" hidden></p>
         <div id="view" class="view"></div>
       </main>
-      </div>
     </div>
   </div>
   <noscript><p class="page">Enable JavaScript to use the ARES console.</p></noscript>

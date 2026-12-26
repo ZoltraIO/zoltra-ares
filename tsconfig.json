@@ -8,5 +8,5 @@
     "noEmitOnError": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["apps/api/**/*.ts", "apps/connector/**/*.ts", "apps/explorer/**/*.ts", "apps/key-service/**/*.ts", "apps/p02/**/*.ts", "apps/p04/**/*.ts", "apps/p12/**/*.ts", "packages/**/*.ts", "tests/p01/**/*.ts", "tests/p02/**/*.ts", "tests/p03/**/*.ts", "tests/p04/**/*.ts", "tests/p06/**/*.ts", "tests/p07/**/*.ts", "tests/p07b/**/*.ts", "tests/p08/**/*.ts", "tests/p08b/**/*.ts", "tests/p10b/**/*.ts", "tests/p09/**/*.ts", "tests/p10/**/*.ts", "tests/p11/**/*.ts", "tests/p12/**/*.ts"]
+  "include": ["apps/api/**/*.ts", "apps/connector/**/*.ts", "apps/explorer/**/*.ts", "apps/key-service/**/*.ts", "apps/p02/**/*.ts", "apps/p04/**/*.ts", "apps/p12/**/*.ts", "packages/**/*.ts", "tests/p01/**/*.ts", "tests/p02/**/*.ts", "tests/p03/**/*.ts", "tests/p04/**/*.ts", "tests/p06/**/*.ts", "tests/p07/**/*.ts", "tests/p07b/**/*.ts", "tests/p08/**/*.ts", "tests/p08b/**/*.ts", "tests/p10b/**/*.ts", "tests/p09/**/*.ts", "tests/p10/**/*.ts", "tests/p11/**/*.ts", "tests/p12/**/*.ts", "tests/p16/**/*.ts"]
 }

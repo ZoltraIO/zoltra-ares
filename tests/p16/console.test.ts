@@ -865,3 +865,27 @@ test('a hold stopped before it began says so, and only that refusal does', () =>
   assert.equal(found([holdAction('act-1', 'refused', { reason: 'native_denied', refused: { code: 'native_denied' } })]), null);
   assert.equal(found([stopped, holdAction('act-2', 'awaiting_decision', { requested: { at: '2026-12-24T02:30:00.000Z', by: 'b' } })]), null, 'a newer request took its place');
 });
+
+test('a case tab says Draft only while unsent text is kept for that case', () => {
+  const kept = new Map<string, Array<{ kind: string }>>([['case-1', []], ['case-2', [{ kind: 'finding' }]]]);
+  const tab = (id: string) => {
+    const marks: Array<{ remove: () => void }> = [];
+    return { dataset: { tab: id }, marks, querySelector: () => marks[0] ?? null,
+      append: () => { marks.push({ remove: () => { marks.length = 0; } }); } };
+  };
+  const tabs = ['summary', 'actions', 'finding'].map(tab);
+  const bar = { dataset: { case: 'case-1' }, querySelectorAll: () => tabs };
+  const { markTabs } = take(['draftTabs', 'markTabs', 'tabMark'], {
+    FINDING_KIND: 'finding', state: { me: {} }, document: { querySelector: () => bar }, el: () => ({}), draftsFor: (id: string) => kept.get(id),
+  });
+  const shown = () => { markTabs!(); return tabs.filter((each) => each.marks.length).map((each) => each.dataset.tab); };
+  // Another case's draft never marks this one.
+  assert.deepEqual(shown(), []);
+  kept.set('case-1', [{ kind: 'finding' }, { kind: 'resolution reason' }, { kind: 'message' }]);
+  assert.deepEqual(shown(), ['actions', 'finding']);
+  assert.deepEqual([shown(), tabs[2]!.marks.length], [['actions', 'finding'], 1]);
+  kept.set('case-1', [{ kind: 'resolution reason' }]);
+  assert.deepEqual(shown(), ['actions']);
+  kept.set('case-1', []);
+  assert.deepEqual(shown(), []);
+});

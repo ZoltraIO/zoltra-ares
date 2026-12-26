@@ -351,6 +351,7 @@ function storeKey(key, value) {
   try {
     if (value) sessionStorage.setItem(key, JSON.stringify(value)); else sessionStorage.removeItem(key);
   } catch { /* See draftKeys. */ }
+  markTabs();
 }
 
 function readDraft(draft) {
@@ -5966,8 +5967,31 @@ function revealPart(node) {
   if (panel && panel.hidden) showCaseTab(panel.dataset.tab);
 }
 
-function caseTabs(active, marks) {
-  return el('div', { class: 'case-tabs', role: 'tablist', 'aria-label': 'Parts of this case',
+// The tabs of a case that hold this person's unsent text.
+function draftTabs(caseId) {
+  return new Set(draftsFor(caseId).map((entry) => (entry.kind === FINDING_KIND ? 'finding'
+    : ['takeover reason', 'message', 'pause reason', 'resume reason'].includes(entry.kind) ? '' : 'actions')).filter(Boolean));
+}
+
+function tabMark() {
+  return el('span', { class: 'tab-mark', text: ' Draft' });
+}
+
+// Runs whenever unsent text is kept or cleared, so a tab never says Draft after
+// the text was sent or discarded, or stays silent while it is being written.
+function markTabs() {
+  const bar = state.me ? document.querySelector('#view .case-tabs') : null;
+  if (!bar) return;
+  const marks = draftTabs(bar.dataset.case);
+  for (const tab of bar.querySelectorAll('.case-tab')) {
+    const mark = tab.querySelector('.tab-mark');
+    if (Boolean(mark) === marks.has(tab.dataset.tab)) continue;
+    if (mark) mark.remove(); else tab.append(tabMark());
+  }
+}
+
+function caseTabs(caseId, active, marks) {
+  return el('div', { class: 'case-tabs', dataset: { case: caseId }, role: 'tablist', 'aria-label': 'Parts of this case',
     onkeydown: (event) => {
       const names = CASE_TABS.map(([id]) => id);
       const at = names.indexOf(shownTab());
@@ -5977,7 +6001,7 @@ function caseTabs(active, marks) {
       showCaseTab(names[next], { focus: true });
     } },
   CASE_TABS.map(([id, label]) => el('button', { id: `tab-${id}`, class: `case-tab${id === active ? ' active' : ''}`, type: 'button', role: 'tab', 'aria-selected': String(id === active), 'aria-controls': `panel-${id}`,
-    tabindex: id === active ? '0' : '-1', dataset: { tab: id }, onclick: () => { showCaseTab(id); } }, label, marks[id] ? el('span', { class: 'tab-mark', text: marks[id] }) : null)));
+    tabindex: id === active ? '0' : '-1', dataset: { tab: id }, onclick: () => { showCaseTab(id); } }, label, marks.has(id) ? tabMark() : null)));
 }
 
 function casePanel(id, active, ...body) {
@@ -6359,15 +6383,13 @@ function renderCase(data, ctx) {
         onclick: (event) => { if (!brief.next.at) { event.preventDefault(); showCaseTab(brief.next.tab, { focus: true }); } } }),
       state.me.can_write && item.status === 'open' ? el('a', { id: 'case-handoff', class: 'button secondary', href: `#/handoffs?case=${encodeURIComponent(item.case_id)}`, text: 'Prepare handoff' }) : null,
       takeover] }));
-  const unsent = new Set(draftsFor(item.case_id).map((entry) => (entry.kind === FINDING_KIND ? 'finding' : ['takeover reason', 'message', 'pause reason', 'resume reason'].includes(entry.kind) ? '' : 'actions')));
-  const marks = Object.fromEntries([...unsent].filter(Boolean).map((name) => [name, 'Draft']));
   const actionsPanel = casePanel('actions', tab, actionSection || section('Response', 'Unknown', el('p', { class: 'empty', text: "Holds and requests couldn't be loaded. Refresh to try again." })),
     section('Resolution', canResolve ? 'Owner decision' : item.status === 'resolved' ? 'Recorded' : 'Read only', resolutionParts), casePrecedentSection(item));
   const kept = keptDraftsSection(item.case_id, ctx.formsLoaded);
   const node = el('div', { class: 'case', onclick: caseClicks },
     el('div', { class: 'case-main' },
       head, kept,
-      caseTabs(tab, marks),
+      caseTabs(item.case_id, tab, draftTabs(item.case_id)),
       casePanel('summary', tab,
         section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState, { owner })),
         section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),

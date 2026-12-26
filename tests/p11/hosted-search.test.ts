@@ -61,8 +61,10 @@ type SearchObservation = {
 };
 
 type SearchCase = {
-  case_id: string; evidence_refs: string[]; owner: string; owner_display_name: string;
+  case_id: string; revision: number; evidence_refs: string[]; owner: string; owner_display_name: string;
   status: string; scope: { org_id: string; source: string; native_invoice_id: string };
+  opened_at: string; outstanding_action_ids: string[];
+  simulated: boolean | null;
 };
 
 type SearchBucket = { from: string; to: string; count: number };
@@ -186,6 +188,15 @@ async function insertObservation(
   pool: Pool, lab: string, ref: string, spec: FilterRowSpec, receivedAt: string,
 ) {
   const record = makeRecord(spec);
+  await pool.query(`
+    INSERT INTO observations (lab_id, ref, org_id, source, native_id, native_invoice_id, record, received_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)`,
+  [lab, ref, spec.org, spec.source, spec.nativeId, spec.invoiceId, JSON.stringify(record), receivedAt]);
+}
+
+async function insertObservationWithRecord(
+  pool: Pool, lab: string, ref: string, spec: FilterRowSpec, record: unknown, receivedAt: string,
+) {
   await pool.query(`
     INSERT INTO observations (lab_id, ref, org_id, source, native_id, native_invoice_id, record, received_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)`,
@@ -1445,6 +1456,18 @@ function evidenceSpec(spec: EvidenceSpec): FilterRowSpec {
   };
 }
 
+function provenanceSpec(
+  source: string, org: string, n: number, invoiceId: string,
+  occurredAt: string, receivedAt: string, recordKind?: string,
+): FilterRowSpec {
+  const spec: FilterRowSpec = {
+    n, org, source, nativeId: `${source}-${n}`, invoiceId,
+    actor: 'prov-actor', actorKind: 'human', operation: 'prov.event', result: 'recorded',
+    occurredAt, receivedAt, facts: { invoice_number: invoiceId, currency: 'USD' },
+  };
+  return recordKind === undefined ? spec : { ...spec, extra: { record_kind: recordKind } };
+}
+
 test('P16B hosted search: attached evidence finds the case, counts once and keeps totals, bars and windows consistent', async (t) => {
   await disposableLab(async (_store, pool) => {
     const provider = new FixtureAuthKitProvider();
@@ -1889,6 +1912,248 @@ test('P16B hosted search: attached evidence finds the case, counts once and keep
         assert.equal(
           fresh.buckets?.cases.find((bucket) => bucket.count > 0)?.from,
           '2026-12-10T12:00:00.000Z');
+      });
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P16B hosted search: case results classify original-evidence provenance (simulated, live, unknown), mixed pages and lab isolation', async (t) => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET,
+      redirectUri: REDIRECT_URI, labId: HOSTED_LAB, seed: false,
+    });
+    try {
+      const cookie = await signIn(hosted, provider, {
+        subject: 'zoltra-search-prov-1', email: 'rina.prov.search@zoltra.test', email_verified: true,
+        givenName: 'Rina', familyName: 'K',
+      });
+
+      const liveCase = refFor('d1000000', 1);
+      const liveRef = refFor('e1000000', 1);
+      const simCase = refFor('d1000000', 2);
+      const simRef = refFor('e1000000', 2);
+      const unknownCase = refFor('d1000000', 3);
+      const unknownRef = refFor('e1000000', 3);
+      const nativeCase = refFor('d1000000', 4);
+      const nativeRef = refFor('e1000000', 4);
+      const attSimCase = refFor('d1000000', 5);
+      const attSimOrigRef = refFor('e1000000', 5);
+      const attSimAttachedRef = refFor('e1000000', 6);
+      const attLiveCase = refFor('d1000000', 6);
+      const attLiveOrigRef = refFor('e1000000', 7);
+      const attLiveAttachedRef = refFor('e1000000', 8);
+      const foreignCase = refFor('d2000000', 1);
+      const foreignRef = refFor('e2000000', 1);
+
+      const liveSpec = provenanceSpec('prov', 'org-prov', 1, 'PROV-LIVE-1',
+        '2026-12-12T08:00:00.000Z', '2026-12-12T09:00:00.000Z');
+      const simSpec = provenanceSpec('prov', 'org-prov', 2, 'PROV-SIM-1',
+        '2026-12-12T08:05:00.000Z', '2026-12-12T09:05:00.000Z', 'simulated_episode_source');
+      const unknownSpec = provenanceSpec('prov', 'org-prov', 3, 'PROV-UNKNOWN-1',
+        '2026-12-12T08:10:00.000Z', '2026-12-12T09:10:00.000Z');
+      const nativeSpec = provenanceSpec('prov', 'org-prov', 4, 'PROV-NATIVE-1',
+        '2026-12-12T08:15:00.000Z', '2026-12-12T09:15:00.000Z', 'native_observation');
+      const attSimOrigSpec = provenanceSpec('prov', 'org-prov', 5, 'PROV-LIVE-ATT-SIM-1',
+        '2026-12-12T08:20:00.000Z', '2026-12-12T08:30:00.000Z');
+      const attSimAttachedSpec = provenanceSpec('prov', 'org-prov', 6, 'PROV-ATTACHED-SIM-1',
+        '2026-12-12T08:25:00.000Z', '2026-12-12T10:00:00.000Z', 'simulated_episode_source');
+      const attLiveOrigSpec = provenanceSpec('prov', 'org-prov', 7, 'PROV-SIM-ATT-LIVE-1',
+        '2026-12-12T08:30:00.000Z', '2026-12-12T08:40:00.000Z', 'simulated_episode_source');
+      const attLiveAttachedSpec = provenanceSpec('prov', 'org-prov', 8, 'PROV-ATTACHED-LIVE-1',
+        '2026-12-12T08:35:00.000Z', '2026-12-12T10:30:00.000Z');
+      const foreignSpec = provenanceSpec('prov', 'org-foreign', 101, 'PROV-FOREIGN-SIM-1',
+        '2026-12-12T08:00:00.000Z', '2026-12-12T09:00:00.000Z', 'simulated_episode_source');
+
+      await insertObservation(pool, HOSTED_LAB, liveRef, liveSpec, liveSpec.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, simRef, simSpec, simSpec.receivedAt);
+      await insertObservationWithRecord(pool, HOSTED_LAB, unknownRef, unknownSpec, null, unknownSpec.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, nativeRef, nativeSpec, nativeSpec.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, attSimOrigRef, attSimOrigSpec, attSimOrigSpec.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, attSimAttachedRef, attSimAttachedSpec, attSimAttachedSpec.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, attLiveOrigRef, attLiveOrigSpec, attLiveOrigSpec.receivedAt);
+      await insertObservation(pool, HOSTED_LAB, attLiveAttachedRef, attLiveAttachedSpec, attLiveAttachedSpec.receivedAt);
+      await insertCase(pool, HOSTED_LAB, liveCase, liveSpec, liveRef, 'prov-case-live', '2026-12-25T00:00:01.000Z');
+      await insertCase(pool, HOSTED_LAB, simCase, simSpec, simRef, 'prov-case-sim', '2026-12-25T00:00:02.000Z');
+      await insertCase(pool, HOSTED_LAB, unknownCase, unknownSpec, unknownRef, 'prov-case-unknown', '2026-12-25T00:00:03.000Z');
+      await insertCase(pool, HOSTED_LAB, nativeCase, nativeSpec, nativeRef, 'prov-case-native', '2026-12-25T00:00:04.000Z');
+      await insertCase(pool, HOSTED_LAB, attSimCase, attSimOrigSpec, attSimOrigRef, 'prov-case-att-sim', '2026-12-25T00:00:05.000Z');
+      await insertAttachChange(pool, HOSTED_LAB, attSimCase, attSimAttachedRef, 1, 'prov-attach-sim-1');
+      await insertCase(pool, HOSTED_LAB, attLiveCase, attLiveOrigSpec, attLiveOrigRef, 'prov-case-att-live', '2026-12-25T00:00:06.000Z');
+      await insertAttachChange(pool, HOSTED_LAB, attLiveCase, attLiveAttachedRef, 1, 'prov-attach-live-1');
+
+      await insertObservation(pool, 'other-lab', foreignRef, foreignSpec, foreignSpec.receivedAt);
+      await pool.query(`
+        INSERT INTO cases (lab_id, case_id, org_id, source, native_invoice_id, evidence_ref, owner, revision, status)
+        VALUES ('other-lab',$1,$2,$3,$4,$5,'outsider',0,'open')`,
+      [foreignCase, foreignSpec.org, foreignSpec.source, foreignSpec.invoiceId, foreignRef]);
+      await pool.query(`
+        INSERT INTO case_changes (lab_id, principal_id, request_id, case_id, revision, change, snapshot, recorded_at)
+        VALUES ('other-lab','outsider','foreign-prov-case-open',$1,0,'{}'::jsonb,'{}'::jsonb,clock_timestamp())`,
+      [foreignCase]);
+
+      await t.test('case results classify simulated, live and unknown from the immutable original evidence record only', async () => {
+        const body = await expectSearch(hosted, cookie, { source: 'prov', bucket: '60' });
+        assert.equal(body.lab_id, HOSTED_LAB);
+        assert.deepEqual(body.totals.observations, { count: 8, exact: true });
+        assert.deepEqual(body.totals.cases, { count: 6, exact: true });
+        assert.deepEqual(body.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(body.totals.newer_cases, { count: 0, exact: true });
+        assert.ok(body.buckets);
+        assert.equal(body.buckets.observations.reduce((sum, bucket) => sum + bucket.count, 0), 8);
+        assert.equal(body.buckets.cases.reduce((sum, bucket) => sum + bucket.count, 0), 6);
+
+        const expected = new Map<string, boolean | null>([
+          [liveCase, false], [simCase, true], [unknownCase, null], [nativeCase, false],
+          [attSimCase, false], [attLiveCase, true],
+        ]);
+        assert.equal(body.cases.length, 6);
+        assert.deepEqual(sorted(body.cases.map((item) => item.case_id)), sorted([...expected.keys()]));
+        for (const item of body.cases) {
+          assert.equal(Object.hasOwn(item, 'simulated'), true, `${item.case_id}: simulated field present`);
+          assert.equal(item.simulated, expected.get(item.case_id), `${item.case_id}: provenance`);
+          assert.equal(item.owner, 'analyst');
+          assert.equal(typeof item.owner_display_name, 'string');
+          assert.equal(item.owner_display_name.length > 0, true);
+          assert.equal(item.revision, 0);
+          assert.equal(item.status, 'open');
+          assert.equal(typeof item.opened_at, 'string');
+          assert.deepEqual(item.outstanding_action_ids, []);
+          assert.equal(item.scope.org_id, 'org-prov');
+          assert.equal(item.scope.source, 'prov');
+          assert.equal(typeof body.labels[item.owner], 'string');
+        }
+        const byId = new Map(body.cases.map((item) => [item.case_id, item]));
+        assert.equal(byId.get(liveCase)?.scope.native_invoice_id, 'PROV-LIVE-1');
+        assert.deepEqual(byId.get(liveCase)?.evidence_refs, [liveRef]);
+        assert.deepEqual(byId.get(attSimCase)?.evidence_refs, [attSimOrigRef, attSimAttachedRef]);
+        assert.deepEqual(byId.get(attLiveCase)?.evidence_refs, [attLiveOrigRef, attLiveAttachedRef]);
+
+        // The representative matching record for the live-origin case is its
+        // newer simulated attachment, while the simulated-origin case's is its
+        // newer live attachment; provenance still follows the original only.
+        const listed = body.observations as Array<SearchObservation & { record_kind?: string }>;
+        assert.equal(listed.find((item) => item.ref === attSimAttachedRef)?.record_kind, 'simulated_episode_source');
+        assert.equal(listed.find((item) => item.ref === attLiveAttachedRef)?.record_kind, undefined);
+        assert.equal(body.cases.some((item) => item.case_id === foreignCase), false, 'foreign lab case absent');
+
+        const simulatedOnly = await expectSearch(hosted, cookie, {
+          source: 'prov', only: ['record_kind:simulated_episode_source'],
+        });
+        assert.deepEqual(simulatedOnly.totals.observations, { count: 3, exact: true });
+        assert.deepEqual(simulatedOnly.totals.cases, { count: 3, exact: true });
+        assert.deepEqual(sorted(simulatedOnly.cases.map((item) => item.case_id)),
+          sorted([simCase, attSimCase, attLiveCase]));
+        const filteredStates = new Map(simulatedOnly.cases.map((item) => [item.case_id, item.simulated]));
+        assert.equal(filteredStates.get(simCase), true);
+        assert.equal(filteredStates.get(attSimCase), false, 'live origin stays live when matched by a simulated attachment');
+        assert.equal(filteredStates.get(attLiveCase), true, 'simulated origin stays simulated when matched by its original');
+
+        const otherProvider = new FixtureAuthKitProvider();
+        const otherHosted = await createHostedApp({
+          pool, provider: otherProvider, sessionSecret: SESSION_SECRET,
+          redirectUri: REDIRECT_URI, labId: 'other-lab', seed: false, migrations: false,
+        });
+        try {
+          const otherCookie = await signIn(otherHosted, otherProvider, {
+            subject: 'zoltra-search-prov-other', email: 'other.prov.search@zoltra.test', email_verified: true,
+            givenName: 'Other', familyName: 'K',
+          });
+          const otherBody = await expectSearch(otherHosted, otherCookie, { source: 'prov' });
+          assert.equal(otherBody.lab_id, 'other-lab');
+          assert.deepEqual(otherBody.cases.map((item) => item.case_id), [foreignCase]);
+          assert.equal(otherBody.cases[0]?.simulated, true);
+          assert.deepEqual(otherBody.cases[0]?.scope, {
+            org_id: 'org-foreign', source: 'prov', native_invoice_id: 'PROV-FOREIGN-SIM-1',
+          });
+          assert.deepEqual(otherBody.totals.cases, { count: 1, exact: true });
+          assert.deepEqual(otherBody.totals.observations, { count: 1, exact: true });
+          assert.deepEqual(refs(otherBody), [foreignRef]);
+        } finally {
+          await otherHosted.close();
+        }
+        const foreignLookup = await expectSearch(hosted, cookie, { q: 'PROV-FOREIGN-SIM-1' });
+        assert.deepEqual(foreignLookup.cases, []);
+        assert.deepEqual(refs(foreignLookup), []);
+      });
+
+      await t.test('mixed simulated, live and unknown case results keep provenance across cursor pages with totals and buckets unchanged', async () => {
+        const pageSource = 'provpage';
+        const pageBase = Date.UTC(2026, 10, 1, 0, 0, 0);
+        const expectedStates = new Map<string, boolean | null>();
+        const caseNumbers = new Map<string, number>();
+        for (let n = 1; n <= 55; n += 1) {
+          const receivedAt = new Date(pageBase + n * 60_000).toISOString();
+          const spec = provenanceSpec(pageSource, 'org-provpage', n, `PROVPAGE-${n}`, receivedAt, receivedAt);
+          const ref = refFor('e3000000', n);
+          const caseId = refFor('d3000000', n);
+          const state = n % 3 === 1 ? 'sim' : n % 3 === 2 ? 'unknown' : 'live';
+          if (state === 'sim') {
+            await insertObservation(pool, HOSTED_LAB, ref,
+              { ...spec, extra: { record_kind: 'simulated_episode_source' } }, receivedAt);
+          } else if (state === 'unknown') {
+            await insertObservationWithRecord(pool, HOSTED_LAB, ref, spec, null, receivedAt);
+          } else {
+            await insertObservation(pool, HOSTED_LAB, ref, spec, receivedAt);
+          }
+          await insertCase(pool, HOSTED_LAB, caseId, spec, ref, `provpage-case-${n}`, '2026-12-25T00:00:00.000Z');
+          expectedStates.set(caseId, state === 'sim' ? true : state === 'live' ? false : null);
+          caseNumbers.set(caseId, n);
+        }
+
+        const page1 = await expectSearch(hosted, cookie, { source: pageSource });
+        assert.equal(page1.page_size, 50);
+        assert.deepEqual(page1.totals.observations, { count: 55, exact: true });
+        assert.deepEqual(page1.totals.cases, { count: 55, exact: true });
+        assert.deepEqual(page1.totals.newer, { count: 0, exact: true });
+        assert.deepEqual(page1.totals.newer_cases, { count: 0, exact: true });
+        assert.ok(page1.next_cursor);
+        assert.equal(page1.observations.length, 50);
+        assert.equal(page1.cases.length, 50);
+        assert.deepEqual(page1.cases.map((item) => item.case_id),
+          Array.from({ length: 50 }, (_, index) => refFor('d3000000', 55 - index)));
+        for (const item of page1.cases) {
+          assert.equal(item.simulated, expectedStates.get(item.case_id), `${item.case_id}: page 1 provenance`);
+          assert.equal(item.scope.native_invoice_id, `PROVPAGE-${caseNumbers.get(item.case_id)}`);
+        }
+        assert.deepEqual(sorted([...new Set(page1.cases.map((item) => String(item.simulated)))]),
+          ['false', 'null', 'true']);
+        assert.ok(page1.buckets);
+        assert.equal(page1.buckets.observations.reduce((sum, bucket) => sum + bucket.count, 0), 55);
+        assert.equal(page1.buckets.cases.reduce((sum, bucket) => sum + bucket.count, 0), 55);
+
+        const page2 = await expectSearch(hosted, cookie, { source: pageSource, cursor: page1.next_cursor! });
+        assert.equal(page2.next_cursor, null);
+        assert.equal(page2.pinned_at, page1.pinned_at);
+        assert.deepEqual(page2.totals, page1.totals);
+        assert.deepEqual(page2.buckets, page1.buckets);
+        assert.deepEqual(page2.window, page1.window);
+        assert.equal(page2.observations.length, 5);
+        assert.deepEqual(refs(page2), Array.from({ length: 5 }, (_, index) => refFor('e3000000', 5 - index)));
+        // Existing contract: the cursor pages observations; the pinned case list
+        // stays the same top 50 cases and their provenance stays unchanged.
+        assert.equal(page2.cases.length, 50);
+        assert.deepEqual(page2.cases, page1.cases);
+        assert.deepEqual(sorted([...new Set(page2.cases.map((item) => String(item.simulated)))]),
+          ['false', 'null', 'true']);
+
+        const collectedObs = [...refs(page1), ...refs(page2)];
+        assert.equal(new Set(collectedObs).size, 55, 'no repeated observations across pages');
+        assert.deepEqual(collectedObs, Array.from({ length: 55 }, (_, index) => refFor('e3000000', 55 - index)),
+          'no observation gaps or reordering');
+        assert.deepEqual(page1.cases.map((item) => item.simulated),
+          page1.cases.map((item) => expectedStates.get(item.case_id)), 'mixed provenance stays attached to each case');
+        const page2Raw = page2.observations as Array<SearchObservation & { record_kind?: string }>;
+        assert.equal(page2Raw.some((item) => item.record_kind === 'simulated_episode_source'), true);
+        assert.equal(page2Raw.some((item) => item.record_kind !== 'simulated_episode_source'), true);
+
+        const rePinned = await expectSearch(hosted, cookie, { source: pageSource, pin: page1.pinned_at });
+        assert.deepEqual(rePinned.cases, page1.cases);
+        assert.equal(rePinned.next_cursor, page1.next_cursor);
+        assert.deepEqual(rePinned.totals, page1.totals);
       });
     } finally {
       await hosted.close();

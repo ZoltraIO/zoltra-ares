@@ -573,6 +573,14 @@ function observeRow(row: ObserveJoinRow) {
   };
 }
 
+// The recorded console rule (apps/web-hosted/console.js:833-841): a missing or
+// unreadable source record is unknown (null), never live. Any readable record
+// with record_kind simulated_episode_source is simulated; any other readable
+// record is live.
+function simulatedSourceRecord(record: unknown): boolean | null {
+  return record ? (record as { record_kind?: unknown }).record_kind === 'simulated_episode_source' : null;
+}
+
 function validViewFilters(value: unknown): value is Record<string, string | number | boolean | null | string[]> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const entries = Object.entries(value as Record<string, unknown>);
@@ -1998,6 +2006,7 @@ export async function createHostedApp(options: HostedAppOptions) {
     case_id: string; revision: number; owner: string; status: 'open' | 'resolved';
     org_id: string; source: string; native_invoice_id: string; evidence_ref: string; opened_at: Date;
     attached_refs?: string[] | null;
+    source_record?: unknown;
   };
 
   async function caseRows(lab: string, where = '', params: unknown[] = []): Promise<CaseRow[]> {
@@ -3053,6 +3062,7 @@ export async function createHostedApp(options: HostedAppOptions) {
       const { rows: caseListRows } = await options.pool.query<CaseRow>(`
         SELECT c.case_id::text AS case_id, c.revision, c.owner, c.status, c.org_id, c.source,
                c.native_invoice_id, c.evidence_ref::text AS evidence_ref,
+               src.record AS source_record,
                COALESCE((SELECT array_agg(h.change->'input'->>'evidence_ref' ORDER BY h.revision)
                          FROM case_changes h
                          WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id
@@ -3060,6 +3070,7 @@ export async function createHostedApp(options: HostedAppOptions) {
                COALESCE((SELECT min(h.recorded_at) FROM case_changes h
                          WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id), clock_timestamp()) AS opened_at
         ${caseListFrom}
+        LEFT JOIN observations src ON src.lab_id=c.lab_id AND src.ref=c.evidence_ref
         ORDER BY ${timeSql} DESC NULLS LAST, o.ref::text DESC, c.case_id::text DESC
         LIMIT ${SEARCH_PAGE_SIZE}`, caseListParams.values);
 
@@ -3169,6 +3180,7 @@ export async function createHostedApp(options: HostedAppOptions) {
         observations: pageRows.map((row) => observeRow(row)),
         cases: caseListRows.map((row) => ({
           ...caseView(row), owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner),
+          simulated: simulatedSourceRecord(row.source_record),
         })),
         highlights: pageRows.slice(0, 5).map((row) => ({ kind: 'observation', id: row.ref, label: row.native_invoice_id })),
         labels,

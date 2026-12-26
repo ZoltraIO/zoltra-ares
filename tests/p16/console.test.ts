@@ -93,22 +93,30 @@ test('a prepared handoff keeps every required fact at every size, and marks what
   const long = (word: string) => `${word} `.repeat(80);
   const finding = (id: string, severity: string) => ({ finding_id: id, severity, subject: `Subject ${id}`, observed_behavior: long('seen'), why: long('why'), uncertainty: `Unsure ${id}`, contrary_evidence: ['Against.'], authored_by_label: 'Ann', recorded_at: 'T1', evidence_refs: [`ref-${id}`] });
   const check = (n: number, summary: string) => ({ next_check_owner_label: `Owner${n}`, created_at: `S${n}`, next_check: { summary, due_at: `D${n}` } });
-  const build = (findings: object[], checks: object[]) => take(['clip', 'findingsLine', 'recordedLine', 'preparedFacts'], {
+  const build = (findings: object[], checks: object[]) => take(['clip', 'findingsLine', 'recordedLine', 'isSimulated', 'preparedFacts'], {
     ...words, FACT_SIZES, CUT_LINE, currentFindings: () => findings, recordedChecks: () => checks, recordedOwner: (entry: { next_check_owner_label: string }) => entry.next_check_owner_label,
     waitingRequests: () => [], actionLabel: () => '', readWords: () => 'Not on hold',
-    briefOf: () => ({ question: 'Was it intended?', stake: 'Stake.', wait: 'Waiting cost.', checked: ['ARES: two checks.', `Zoltra, T0: ${long('said')}`], unknown: ['Why it changed.', 'Any payment.'], recommend: 'Ask Finance.', amounts: { textContent: 'Amounts warning.' }, latest: { read: {}, by: 'ARES', at: 'T2', caseId: 'case-other-1' }, protection: { kind: 'lapsed' } }),
+    briefOf: () => ({ recorded: long('fact'), never: 'Never.', question: 'Was it intended?', stake: 'Stake.', wait: 'Waiting cost.', checked: ['ARES: two checks.', `Zoltra, T0: ${long('said')}`], unknown: ['Why it changed.', 'Any payment.'], recommend: 'Ask Finance.', amounts: { textContent: 'Amounts warning.' }, latest: { read: {}, by: 'ARES', at: 'T2', caseId: 'case-other-1' }, protection: { kind: 'lapsed' } }),
   }).preparedFacts as unknown as (item: object, all: object[], size?: object) => { text: string };
   const item = { case_id: 'case-main-1', finding_id: 'top', owner_display_name: 'Case Owner', scope: { native_invoice_id: 'PI-1', org_id: 'org' }, evidence_refs: ['e1', 'e2', 'e3', 'e4'] };
-  const all = [{ case_id: 'case-main-1', observation: { ref: 'obs' } }];
+  const from = (record?: object) => [{ case_id: 'case-main-1', observation: { ref: 'obs', record } }];
+  const all = from({});
   const busy = build([finding('new', 'low'), finding('mid', 'low'), finding('top', 'critical')], [check(1, long('bank')), check(2, long('letter'))]);
   let last = Infinity;
   for (const size of FACT_SIZES) {
     const { text } = busy(item, all, size);
-    for (const need of ['Question: Was it intended?', 'At risk: Stake. Waiting cost.', 'Not known: Why it changed. Any payment.', 'Case owner: Case Owner.', 'Next step: Ask Finance.', 'critical: Subject top.', 'Not sure: Unsure top.', '1 more is in the case timeline',
+    for (const need of ['Question: Was it intended?', 'Recorded: fact', 'At risk: Stake. Waiting cost.', 'Not known: Why it changed. Any payment.', 'Case owner: Case Owner.', 'Next step: Ask Finance.', 'critical: Subject top.', 'Not sure: Unsure top.', '1 more is in the case timeline',
       'ARES: two checks.', 'Amounts warning.', 'Owner Owner1, due D1', 'Owner Owner2, due D2', 'case case-mai', 'case case-oth', 'record obs', 'on the case.', CUT_LINE]) assert.ok(text.includes(need), `${JSON.stringify(size)} lost ${need}\n${text}`);
     assert.ok(text.length <= last); last = text.length;
   }
   assert.ok(!build([], [])(item, all, FACT_SIZES[0]).text.includes('more is in'));
+  // The receiver is told when a case is only a test, or when ARES can't tell.
+  for (const size of FACT_SIZES) {
+    const first = (record?: object) => busy(item, from(record), size).text.split('\n')[0]!;
+    assert.equal(first({}), 'PI-1, org');
+    assert.match(first({ record_kind: 'simulated_episode_source' }), /^PI-1, org\. Simulated case .* not real work\.$/);
+    assert.match(first(), /couldn't tell if this case is simulated/);
+  }
   const quiet = build([], [])(item, all, FACT_SIZES[FACT_SIZES.length - 1]).text;
   assert.ok(quiet.includes('None recorded: findings by people, decision waiting, next ARES check, checks already handed over.') && quiet.includes('Case owner: Case Owner.') && quiet.includes('Sources: '), quiet);
 });
@@ -162,4 +170,78 @@ test('a case the obligations answer left out stays, marked unread, and is never 
   assert.equal(all[1]!.assessed_severity, 'high');
   assert.equal(isSimulated!(all[1]), null);
   assert.deepEqual([...(casesNeedingYou!(all) as Array<{ id: string }>)].map((each) => each.id), ['a']);
+});
+
+test('the spoken count is said once and never left behind when the count changes', () => {
+  const nodes: Record<string, { textContent: string }> = {};
+  const node = () => ({ textContent: '', title: '', hidden: true, classList: { toggle() {} }, setAttribute() {}, replaceChildren() {} });
+  const items = (count: number) => Array.from({ length: count }, (_, index) => ({ need: null, keys: [`case|${index}`] }));
+  const arrivals = { items: items(51), said: new Set<string>(), failed: null as string | null, gap: null, open: false };
+  const { paintArrivals } = take(['paintArrivals'], {
+    state: { arrivals }, document: { getElementById: (id: string) => (nodes[id] ||= node()) }, paintInterval() {}, paintStatus() {},
+    carriedOver: () => arrivals.items, unseenKeys: (entry: { keys: string[] }) => entry.keys,
+    arrivalsLabel: () => (arrivals.failed ? "Can't check new items" : arrivals.items.length ? `${arrivals.items.length} older unseen` : 'No new items'),
+  });
+  const paint = (change: object = {}) => { Object.assign(arrivals, change); paintArrivals!(); return [nodes.arrivals!.textContent, nodes['arrivals-live']!.textContent]; };
+  assert.deepEqual(paint(), ['51 older unseen', '51 older unseen.']);
+  assert.deepEqual(paint(), ['51 older unseen', '51 older unseen.']);
+  assert.deepEqual(paint({ items: items(50) }), ['50 older unseen', '']);
+  // Something new is still spoken, and so is a failure. Recovery leaves neither behind.
+  assert.deepEqual(paint({ items: items(51) }), ['51 older unseen', '51 older unseen.']);
+  assert.equal(paint({ failed: 'check' })[1], "Can't check new items.");
+  assert.deepEqual(paint({ failed: null }), ['51 older unseen', '']);
+  assert.deepEqual(paint({ items: [] }), ['No new items', '']);
+});
+
+test('only an invoice event, or stored invoice work, brings invoice facts into a brief', () => {
+  const opened = source.slice(source.indexOf('const OPENED_BY = {'), source.indexOf('// Whether invoice and ERP facts apply'));
+  const { OPENED_BY } = vm.runInNewContext(`${opened}({ OPENED_BY })`) as { OPENED_BY: object };
+  const brief = take(['aboutInvoice', 'recordedWords', 'atStake', 'ifYouWait', 'stillUnknown'], {
+    ...words, OPENED_BY, RECORDED_FACTS: 8, formatAmount: () => '', outstanding: () => '', repliesOf: () => [], replySummary: () => '', NOT_LOADED: 'Not loaded.',
+  });
+  const of = (operation: string | null, change: object = {}) => ({ org_id: 'o', native_invoice_id: 'X-1', actions: [], payment: { state: 'unlinked' }, observation: operation === null ? null : { record: { operation, result: 'completed', actor: 'svc', occurred_at: 'T0', facts: { client_id: 'c-1' } } }, ...change });
+  const about = (entry: object, latest: object | null = null) => brief.aboutInvoice!(entry, latest);
+  const all = (entry: object) => [brief.atStake!({}, entry, null), brief.ifYouWait!(entry, { kind: 'none' }, null), ...(brief.stillUnknown!(entry, { kind: 'none' }, null, []) as string[])].join(' ');
+  for (const operation of ['invoice.dispute.recorded', 'erp.purchase_invoice.revision_recorded', 'erp.invoice.amount_modified']) {
+    assert.equal(about(of(operation)), true, operation);
+    assert.match(all(of(operation)), /ERP.*payment/);
+  }
+  for (const operation of ['model.inference.requested', 'settlement.settlement_completed', 'vendor.widget.flipped']) {
+    assert.equal(about(of(operation)), false, operation);
+    assert.doesNotMatch(all(of(operation)), /ERP|invoice|payment/i, operation);
+    assert.equal(brief.recordedWords!(of(operation)), `${operation}, completed, by svc, T0. client_id: c-1.`);
+  }
+  assert.equal(about(of(null)), null);
+  assert.match(all(of(null)), /can't tell if it concerns an invoice/);
+  assert.doesNotMatch(all(of(null)), /ERP|payment/);
+  // Stored invoice work counts whatever opened the case.
+  assert.deepEqual([about(of('model.inference.requested', { actions: [{}] })), about(of(null), {})], [true, true]);
+  // A linked payment names no invoice.
+  assert.deepEqual([about(of('settlement.settlement_completed', { payment: { state: 'linked' } })), about(of(null, { payment: { state: 'linked' } }))], [false, null]);
+  assert.equal(brief.recordedWords!(of('invoice.dispute.recorded')), '');
+});
+
+test('Standing authority shows an invoice target only for invoice work or a grant that names it', () => {
+  const text = (node: unknown): string => (Array.isArray(node) ? node.map(text).join(' ') : typeof node === 'string' ? node : '');
+  const page = take(['caseAuthority', 'businessEffect'], {
+    el: (_tag: string, props: { text?: string } | null, ...children: unknown[]) => [props?.text ?? '', ...children], section: (...parts: unknown[]) => parts,
+    targetRef: () => 'o:ap:X-1', state: {}, formatTime: () => 'T1', grantState: (grant: { live: boolean }) => ({ live: grant.live, label: 'Eligible', note: '' }),
+    CANT_TELL: "ARES can't tell.",
+  });
+  const grant = (target: string, live = true) => ({ grant_id: 'g-1', live, allowed_targets: [target], limit: { max_amount: 5 } });
+  const read = (grants: object[], pauses: object = {}) => ({ grants, pauses, checked_at: 'T0' });
+  const show = (about: boolean | null, answer: object | null) => text(page.caseAuthority!({ case_id: 'c-1' }, answer, about));
+  assert.match(show(true, read([])), /No grant names this invoice.*o:ap:X-1/);
+  for (const about of [false, null]) {
+    for (const answer of [null, read([]), read([grant('o:ap:X-10')]), read([], { cases: [{ case_id: 'c-1', reason: 'Drill', paused_at: 'T0' }] })]) {
+      assert.doesNotMatch(show(about, answer), /:ap:|this invoice/);
+    }
+    // A pause and a grant that really names this ID are facts, so they stay.
+    assert.match(show(about, read([], { cases: [{ case_id: 'c-1', reason: 'Drill', paused_at: 'T0' }] })), /Paused.*This case is paused\..*nothing on this case by itself.*Drill/);
+    assert.match(show(about, read([grant('o:ap:X-1')])), /Eligible.*may try a hold on the invoice this grant names.*g-1.*o:ap:X-1/);
+  }
+  assert.match(show(null, read([])), /can't tell.*Don't assume/);
+  const effect = (about: boolean | null) => page.businessEffect!({}, {}, { kind: 'none' }, about);
+  assert.equal(effect(true), 'No hold from this case is stopping payment.');
+  assert.doesNotMatch(`${effect(false)} ${effect(null)}`, /hold|payment|invoice/);
 });

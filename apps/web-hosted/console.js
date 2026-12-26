@@ -838,6 +838,8 @@ function isSimulated(obligation) {
   return record ? record.record_kind === 'simulated_episode_source' : null;
 }
 
+const simulatedRecord = (record) => isSimulated({ observation: { record } });
+
 // Adds each case the obligations answer left out, marked unread, so a short
 // answer can't make a case, or the doubt about it, disappear.
 function withUnread(obligations, items) {
@@ -1056,13 +1058,17 @@ function joinedFacts(item, obligation, all, labels = {}) {
     || (id === state.me.principal_id ? state.me.display_name : null) || 'another lab member';
   const line = (label, text, ...more) => [el('dt', { text: label }), el('dd', {}, el('p', { text }), more)];
   const quiet = (text) => (text ? el('p', { class: 'row-sub', text }) : null);
+  const about = aboutInvoice(obligation, latestInvoiceRead(obligation, all));
   const facts = [];
   facts.push(...(observation
     ? line('Source record', `${observation.native_id}${formatAmount(record) ? `, ${formatAmount(record)}` : ''}`,
       quiet(`${obligation.org_id} / ${obligation.source}. Received ${formatTime(observation.received_at)}.`),
       el('a', { id: 'facts-record', class: 'state-link', href: searchHash({ q: invoice, record: observation.ref }), text: 'Open this record' }))
     : line('Source record', "Unknown. The record this case was opened from couldn't be loaded.")));
-  if (!action) {
+  if (!action && !about) {
+    if (about === null) facts.push(...line('About', CANT_TELL));
+    facts.push(...line('Actions', 'None requested.'));
+  } else if (!action) {
     facts.push(...line('ERP invoice', 'Not linked. No hold request on this case names an ERP invoice.'),
       ...line('Hold', 'None requested.'));
   } else {
@@ -1116,16 +1122,18 @@ function joinedFacts(item, obligation, all, labels = {}) {
     : !replies.length ? line('Customer reply', 'None recorded')
       : [el('dt', { text: replies.length === 1 ? 'Customer reply' : 'Customer replies' }), el('dd', {}, replies.map((reply) => replyBlock(reply, action)),
         action && !replies.some((reply) => reply.action_id === action.action_id) ? quiet('No reply is recorded for this hold.') : null)]));
-  facts.push(el('dt', { text: 'Payment' }), el('dd', {}, paymentFact(obligation.payment)));
+  // A linked payment or a failed read is always said. "Not linked" only means something for an invoice.
+  if (about || (obligation.payment || {}).state !== 'unlinked') facts.push(el('dt', { text: 'Payment' }), el('dd', {}, paymentFact(obligation.payment)));
   return el('dl', { class: 'facts joined' }, facts);
 }
 
 // What the current protection means for the money, from the last ERP read.
-function businessEffect(item, obligation, protection) {
+function businessEffect(item, obligation, protection, about) {
   if (!obligation) return "Unknown. Don't assume payment is stopped.";
   const { kind, action } = protection;
   const conflict = protection.conflict || (action && action.recheck ? action.recheck.conflict : null);
   const read = conflict && conflict.current_readback;
+  if (kind === 'none' && !about) return about === null ? "Unknown. The record that opened this case couldn't be read." : "The source record doesn't assess the impact.";
   if (kind === 'none') return 'No hold from this case is stopping payment.';
   if (kind === 'released') return 'The hold no longer stops payment.';
   if (kind === 'superseded') {
@@ -1165,20 +1173,25 @@ function outstanding(read) {
 
 function currentStateBlock(item, obligation, all, caseState, { owner = null } = {}) {
   const protection = protectionOf(obligation, all);
-  const amount = obligation && obligation.observation ? formatAmount(obligation.observation.record) : '';
+  const about = aboutInvoice(obligation, latestInvoiceRead(obligation, all));
+  const { record } = (obligation && obligation.observation) || {};
+  const amount = record ? formatAmount(record) : '';
+  // Without invoice work there is no hold to report on, only that nothing was asked for.
+  const quiet = protection.kind === 'none' && !about;
   return el('div', { class: `state-block ${protection.tone}` },
     el('div', { class: 'state-head' },
-      el('span', { class: `pill ${protection.tone}`, text: protection.kind === 'lapsed' ? 'Protection lapsed' : protection.label }),
+      el('span', { class: `pill ${protection.tone}`, text: quiet ? 'No action requested' : protection.kind === 'lapsed' ? 'Protection lapsed' : protection.label }),
       protection.at ? el('span', { class: 'state-time', text: `${protection.kind === 'lapsed' ? 'Found' : 'As of'} ${formatTime(protection.at)}` }) : null,
     ),
-    el('p', { class: 'state-text', text: protection.text }),
+    el('p', { class: 'state-text', text: quiet ? 'No action is recorded on this case.' : protection.text }),
     protection.changedAt ? el('p', { class: 'row-sub', text: `${protection.kind === 'peer' ? 'The peer' : 'The'} invoice changed ${formatTime(protection.changedAt)}.` }) : null,
     protection.newer ? el('a', { class: 'state-link', href: `#/cases/${encodeURIComponent(protection.newer.caseId)}`, text: 'Open the case with the newer hold' }) : null,
     el('dl', { class: 'facts' },
-      owner ? [el('dt', { text: 'Business effect' }), el('dd', { id: 'business-effect', text: businessEffect(item, obligation, protection) })] : null,
+      owner ? [el('dt', { text: 'Business effect' }), el('dd', { id: 'business-effect', text: businessEffect(item, obligation, protection, about) })] : null,
       el('dt', { text: 'Next step' }), el('dd', { text: nextStep(item, obligation, protection) }),
       owner ? [el('dt', { text: 'Owner' }), el('dd', { text: item.status === 'open' ? owner : `${owner}. The case is resolved.` })] : null,
-      el('dt', { text: 'Disputed amount' }), el('dd', { class: amount ? 'mono' : '', text: amount || (obligation ? 'Not recorded' : 'Unknown') }),
+      about === false && !amount ? null : [el('dt', { text: record && record.operation === 'invoice.dispute.recorded' ? 'Disputed amount' : 'Recorded amount' }),
+        el('dd', { class: amount ? 'mono' : '', text: amount || (record ? 'Not recorded' : 'Unknown') })],
       el('dt', { text: 'Source data' }), sourceFact(item, caseState),
       protection.others.length ? el('dt', { text: protection.action ? 'Requests since this hold' : 'Requests' }) : null,
       protection.others.length ? el('dd', {}, protection.others.map((action) => el('p', { text: attemptText(action) }))) : null,
@@ -1248,6 +1261,31 @@ const OPENED_BY = {
   'erp.purchase_invoice.revision_recorded': ['This invoice was changed in the ERP. Was that authorized?', 'Invoice changed in the ERP'],
 };
 
+// Whether invoice and ERP facts apply to a case. True when the recorded event is an
+// invoice event, or ARES stored a hold request or an ERP read for it. A linked payment
+// is shown as its own fact, but it names no invoice. Null means the source record
+// couldn't be read, so nobody can tell.
+function aboutInvoice(obligation, latest) {
+  if (!obligation) return null;
+  if (latest || (obligation.actions || []).length) return true;
+  const { operation } = (obligation.observation && obligation.observation.record) || {};
+  return operation ? operation.split(/[._]/).includes('invoice') : null;
+}
+
+const CANT_TELL = "The source record couldn't be read, so ARES can't tell if this case is about an invoice.";
+
+// What the source recorded, for events without a question of their own.
+const RECORDED_FACTS = 8;
+function recordedWords(obligation) {
+  const { record } = (obligation && obligation.observation) || {};
+  if (!record || !record.operation || OPENED_BY[record.operation]) return '';
+  const facts = Object.entries(record.facts || {}).filter(([key]) => !['amount_minor', 'currency'].includes(key));
+  const rest = facts.length - RECORDED_FACTS;
+  return [`${record.operation}, ${plainText(record.result) || 'result not recorded'}, by ${record.actor || 'an actor not recorded'}, ${formatTime(record.occurred_at) || 'time not recorded'}.`,
+    facts.length ? `${facts.slice(0, RECORDED_FACTS).map(([key, value]) => `${capitalize(plainText(key))}: ${value}`).join('; ')}.` : '',
+    rest > 0 ? `${rest} more ${rest === 1 ? 'detail is' : 'details are'} in the source record.` : ''].filter(Boolean).join(' ');
+}
+
 // The question a person has to answer, and a short name for a list row.
 function questionOf(item, obligation, protection) {
   if (!obligation) return ["This case's protection and decisions couldn't be loaded.", 'State not loaded'];
@@ -1281,6 +1319,9 @@ function atStake(item, obligation, latest) {
   const amount = obligation.observation ? formatAmount(obligation.observation.record) : '';
   const { operation } = (obligation.observation && obligation.observation.record) || {};
   const words = operation === 'invoice.dispute.recorded' ? 'disputed' : 'in the record that opened this case';
+  const about = aboutInvoice(obligation, latest);
+  if (about === null) return "Unknown. The record that opened this case couldn't be read.";
+  if (!about) return `${amount ? `${amount} ${words}. ` : ''}The source record doesn't assess the impact.`;
   const left = latest && !latest.read.is_paid ? outstanding(latest.read) : '';
   return [amount ? `${amount} ${words}.` : 'No amount is recorded in the record that opened this case.',
     latest && latest.read.is_paid ? 'The ERP showed the invoice as paid at the last check.' : left ? `${left} was left to pay at the last ERP check.` : ''].filter(Boolean).join(' ');
@@ -1290,6 +1331,7 @@ function atStake(item, obligation, latest) {
 function ifYouWait(obligation, protection, latest) {
   const deadline = 'No payment deadline is recorded.';
   if (!obligation) return "Unknown. Don't assume payment is stopped.";
+  if (!aboutInvoice(obligation, latest)) return 'Unknown. ARES has no deadline or cost of waiting for this case.';
   if (!latest) return `Unknown. ARES has no ERP check of this invoice. ${deadline}`;
   if (latest.read.is_paid) return "The invoice was already paid at that check, so a hold can't stop it.";
   if (!latest.read.on_hold) return `If nothing changed since that check, this invoice can be paid at any time. ${deadline}`;
@@ -1297,7 +1339,7 @@ function ifYouWait(obligation, protection, latest) {
   return "The invoice showed a hold at that check. Don't assume payment is still stopped.";
 }
 
-function checkedSoFar(item, obligation, protection) {
+function checkedSoFar(item, obligation, protection, latest) {
   if (!obligation) return [];
   const { action, kind } = protection;
   const lines = [];
@@ -1312,7 +1354,7 @@ function checkedSoFar(item, obligation, protection) {
   if (said && (said.observed_behavior || said.why)) {
     const early = kind === 'lapsed' && Date.parse(found.recorded_at) < Date.parse(protection.at);
     lines.push(`Zoltra, ${formatTime(found.recorded_at) || 'time not recorded'}: ${said.observed_behavior || said.why}${/[.!?]$/.test(said.observed_behavior || said.why) ? '' : '.'}${early ? ' That was before this change was found.' : ''}`);
-  } else lines.push('Zoltra: no statement about this invoice in the latest results.');
+  } else lines.push(`Zoltra: no statement about this ${aboutInvoice(obligation, latest) ? 'invoice' : 'case'} in the latest results.`);
   const replies = repliesOf(obligation) || [];
   if (replies.length && replies.every((reply) => replyState(reply).label === 'Verified')) lines.push(`Customer: ${replies.length === 1 ? '1 reply' : `${replies.length} replies`} found on the ticket.`);
   return lines;
@@ -1321,18 +1363,22 @@ function checkedSoFar(item, obligation, protection) {
 function stillUnknown(obligation, protection, latest, all) {
   if (!obligation) return ['Everything about holds, checks and decisions on this case. Refresh to try again.'];
   const { kind, conflict } = protection;
+  const about = aboutInvoice(obligation, latest);
   const open = [];
+  if (about === null) open.push("What this case is about. ARES can't tell if it concerns an invoice.");
+  if (about === false) open.push('Whether this was expected, and what it affected. ARES has no check of that.');
   if (kind === 'lapsed') {
     const by = (conflict.current_readback || {}).modified_by;
     open.push(`Why the invoice changed. The ERP names ${by || 'no one'} and gives no reason.`);
   }
   const unread = (all || []).filter((entry) => entry.unread && entry.org_id === obligation.org_id && entry.native_invoice_id === obligation.native_invoice_id);
-  if (unread.length) open.push(`Whether another case holds or checked this invoice since. Case ${unread.map((entry) => entry.case_id.slice(0, 8)).join(', ')} couldn't be read.`);
+  if (unread.length) open.push(`${about ? 'Whether another case holds or checked this invoice since' : 'What other cases with this ID show'}. Case ${unread.map((entry) => entry.case_id.slice(0, 8)).join(', ')} couldn't be read.`);
   if (latest) open.push(`Anything after ${formatTime(latest.at)}. No newer check ${unread.length ? 'was found in the cases that could be read' : 'is recorded'}.`);
-  else open.push(`The invoice's state in the ERP. No check ${unread.length ? 'was found in the cases that could be read' : 'is recorded'}.`);
+  else if (about) open.push(`The invoice's state in the ERP. No check ${unread.length ? 'was found in the cases that could be read' : 'is recorded'}.`);
   const replies = repliesOf(obligation);
   if (!replies) open.push("What the customer was told. The replies couldn't be read.");
   else if (replies.some((reply) => replyState(reply).label !== 'Verified')) open.push(`What the customer was told. Replies: ${replySummary(obligation)}.`);
+  if (!about) return open;
   const payment = obligation.payment || {};
   if (payment.state === 'unlinked') open.push('Whether a payment is in progress. None is linked to this case.');
   else if (payment.state !== 'linked') open.push("Payments. Those records couldn't be read.");
@@ -1342,6 +1388,7 @@ function stillUnknown(obligation, protection, latest, all) {
 function briefOf(item, obligation, all) {
   const protection = protectionOf(obligation, all);
   const latest = latestInvoiceRead(obligation, all);
+  const about = aboutInvoice(obligation, latest);
   const [question, short] = questionOf(item, obligation, protection);
   const { forMe } = waitingDecision(obligation);
   const { conflict, foundBy } = protection;
@@ -1352,10 +1399,11 @@ function briefOf(item, obligation, all) {
     : event ? { text: 'See what changed', tab: 'timeline', at: event }
       : protection.action ? { text: 'See the hold history', tab: 'timeline', at: `event-done-${protection.action.action_id}` }
         : { text: 'Review the evidence', tab: 'evidence', at: null };
-  return { item, obligation, protection, latest, question, short, next,
-    tone: protection.tone || (forMe ? 'warn' : ''), label: protection.kind === 'lapsed' ? 'Protection lapsed' : forMe ? 'Decision needed' : protection.label,
+  return { item, obligation, protection, latest, question, short, next, recorded: recordedWords(obligation),
+    never: about ? 'No ERP check of this invoice is recorded.' : 'No check of this case is recorded.',
+    tone: protection.tone || (forMe ? 'warn' : ''), label: protection.kind === 'lapsed' ? 'Protection lapsed' : forMe ? 'Decision needed' : about || !obligation ? protection.label : about === null ? 'Source not read' : 'Recorded event',
     stake: atStake(item, obligation, latest), wait: ifYouWait(obligation, protection, latest),
-    checked: checkedSoFar(item, obligation, protection), unknown: stillUnknown(obligation, protection, latest, all),
+    checked: checkedSoFar(item, obligation, protection, latest), unknown: stillUnknown(obligation, protection, latest, all),
     amounts: said ? amountNote(`${said.observed_behavior || ''} ${said.why || ''}`, obligation.observation && obligation.observation.record) : null,
     recommend: `${nextStep(item, obligation, protection)}${protection.kind !== 'lapsed' && forMe ? ' Compare the request with the evidence, then approve it or decline it with a reason.' : ''}` };
 }
@@ -1385,11 +1433,12 @@ function decisionBlock(brief, { spot, heading = 'h2', actions = [], line = null 
       protection.changedAt ? el('span', { class: 'decide-age', title: formatTime(protection.changedAt), text: `Changed ${agoText(protection.changedAt)}` }) : null),
     el(heading, { id: `${spot}-question`, class: 'decide-question', text: brief.question }),
     el('dl', { class: 'facts decide-facts' },
+      brief.recorded ? [el('dt', { text: 'What was recorded' }), el('dd', {}, el('p', { class: 'clamp', title: brief.recorded, text: brief.recorded }))] : null,
       el('dt', { text: 'At stake' }), el('dd', { text: brief.stake }),
       el('dt', { text: 'If you wait' }), el('dd', { text: brief.wait }),
       el('dt', { text: 'Last checked' }), el('dd', {}, latest
         ? [`${readWords(latest.read)}. ${latest.by}, ${whenAgo(latest.at)}. `, latest.anchor ? el('a', { id: `${spot}-check`, class: 'state-link', href: caseHash(latest.caseId, { tab: 'timeline', at: latest.anchor }), text: elsewhere ? `See it on case ${latest.caseId.slice(0, 8)}` : 'See this check' }) : elsewhere ? `From case ${latest.caseId.slice(0, 8)}.` : '']
-        : brief.obligation ? 'Never. No ERP check of this invoice is recorded.' : NOT_LOADED),
+        : brief.obligation ? `Never. ${brief.never}` : NOT_LOADED),
       el('dt', { text: 'Already checked' }), el('dd', {}, brief.checked.length ? [...brief.checked.map((text) => el('p', { class: 'clamp', title: text, text })), brief.amounts] : NOT_LOADED),
       el('dt', { text: 'Not known' }), el('dd', {}, brief.unknown.map((text) => el('p', { text })))),
     el('p', { class: 'decide-next' }, el('strong', { text: 'Recommended' }), ` ${brief.recommend}`),
@@ -1853,19 +1902,21 @@ function obligationDetail(obligation, all) {
     && !(independent && Date.parse(independent.finished_at) >= Date.parse(loss.observed_at)) ? loss.current_readback : null;
   const currentInvoice = lostRead || (independent && independent.invoice)
     || (conflict && conflict.current_readback) || null;
+  const about = aboutInvoice(obligation, latestInvoiceRead(obligation, all));
   const detail = el('dl', { class: 'kv' },
     el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
     el('dt', { text: 'Zoltra\'s finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
       amountNote(`${finding.observed_behavior || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record)),
     el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)} by ${decision.principal_id || 'requester'}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
     el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effectReason(obligation) ? `, ${effectReason(obligation)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
-    el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
+    about ? [el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
     el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}` : 'Not confirmed yet' }),
     currentInvoice ? el('dt', { text: 'Invoice now' }) : null,
     currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(currentInvoice, 'outstanding_amount')}` }) : null,
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
     el('dt', { text: 'Recheck' }), el('dd', { text: `${explainedRecheck(obligation, recorded) || plainText(recorded.last_result) || 'not run'}${conflict && !explainedRecheck(obligation, recorded) ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${recorded.next_at ? ` - next due ${formatTime(recorded.next_at)}` : ''}` }),
     el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}.` : 'None recorded yet' }),
+    ] : null,
     el('dt', { text: 'Customer replies' }), el('dd', { text: `${capitalize(replySummary(obligation))}. What the records show, above, lists each one.` }),
   );
   return el('div', { class: 'obligation-detail' }, lapseNotice(obligation, all), detail);
@@ -2404,8 +2455,8 @@ function queuePreview(entry, all, caseState) {
       lead ? null : el('a', { id: 'preview-next', class: 'button secondary', href: caseHash(item.case_id, brief.next), text: brief.next.text }),
       state.me.can_write && item.status === 'open' ? el('a', { id: 'preview-handoff', class: 'button secondary', href: `#/handoffs?case=${encodeURIComponent(item.case_id)}`, text: 'Prepare handoff' }) : null] }),
     entry.note ? el('section', { class: 'p-part' }, el('h3', { text: state.queue && state.queue.view === 'zoltra' ? 'What Zoltra is doing' : 'Review' }), el('p', { text: entry.note.detail })) : null,
-    el('section', { class: 'p-part', 'aria-label': 'Current state' }, el('h3', { text: 'This case\'s hold' }), currentStateBlock(item, obligation, all, caseState)),
-    siblings.length ? el('section', { class: 'p-part' }, el('h3', { text: 'Other open cases on this invoice' }),
+    el('section', { class: 'p-part', 'aria-label': 'Current state' }, el('h3', { text: protection.kind === 'none' && !aboutInvoice(obligation, brief.latest) ? 'Current state' : 'This case\'s hold' }), currentStateBlock(item, obligation, all, caseState)),
+    siblings.length ? el('section', { class: 'p-part' }, el('h3', { text: aboutInvoice(obligation, brief.latest) ? 'Other open cases on this invoice' : 'Other open cases with this ID' }),
       siblings.map((other) => el('p', {}, el('button', {
         class: 'link mono', type: 'button', text: other.case_id.slice(0, 8), 'aria-label': `Preview case ${other.case_id.slice(0, 8)}`,
         onclick: () => { void selectCase(other.case_id, { focus: 'preview' }); },
@@ -3318,8 +3369,11 @@ function paintArrivals() {
   const unseen = new Set(arrivals.items.flatMap((entry) => unseenKeys(entry)));
   if (arrivals.failed) unseen.add(`failed|${arrivals.failed}`);
   else if (arrivals.gap) unseen.add(`gap|${arrivals.gap.to}`);
-  if ([...unseen].some((key) => !arrivals.said.has(key))) document.getElementById('arrivals-live').textContent = `${label}.`;
-  else if (!unseen.size) document.getElementById('arrivals-live').textContent = '';
+  // Otherwise words that are no longer true are cleared. That says nothing aloud,
+  // and the button beside them has the current count.
+  const live = document.getElementById('arrivals-live');
+  if ([...unseen].some((key) => !arrivals.said.has(key))) live.textContent = `${label}.`;
+  else if (!unseen.size || live.textContent !== `${label}.`) live.textContent = '';
   // A failed check has not shown that anything went away.
   arrivals.said = arrivals.failed ? new Set([...arrivals.said, ...unseen]) : unseen;
   if (!arrivals.open) { panel.replaceChildren(); return; }
@@ -3647,7 +3701,9 @@ function caseActionSection(item, obligation, approvals, drafts) {
   if (!hold && canWrite) {
     const approval = latestInvoiceApproval(approvals, item);
     if (!approval) {
-      parts.push(el('p', { class: 'empty', text: 'This invoice needs independent approval evidence before you can request a hold.' }));
+      const about = aboutInvoice(obligation, latestInvoiceRead(obligation, state.allObligations));
+      parts.push(el('p', { class: 'empty', text: about ? 'This invoice needs independent approval evidence before you can request a hold.'
+        : about === null ? `${CANT_TELL} No hold can be requested from here.` : "ARES can only request holds on invoices. The recorded event isn't an invoice event, so there is nothing to request here." }));
     } else {
       parts.push(el('form', {
         class: 'form',
@@ -4884,7 +4940,7 @@ function missingBlock(input, records, failed) {
     if (blank) missing.push(`${blank === 1 ? '1 scheduled check is' : `${blank} scheduled checks are`} missing a time or a result.`);
     if (!repliesOf(obligation)) missing.push("Customer replies couldn't be read.");
     const payment = obligation.payment || {};
-    if (payment.state === 'unlinked') missing.push('No payment is linked to this case.');
+    if (payment.state === 'unlinked') { if (aboutInvoice(obligation, latestInvoiceRead(obligation, all))) missing.push('No payment is linked to this case.'); }
     else if (payment.state !== 'linked') missing.push("Payment records couldn't be read.");
   }
   if (handoffs && !handoffs.length) missing.push('No handoff names a next check for this case.');
@@ -5164,9 +5220,9 @@ function entitiesSection(item, obligation, all) {
     rows.push(row([el('p', { class: 'row-title', text: name }), el('p', { class: 'row-sub', text: `${kind}. ${from}` })],
       el('a', { id: `entity-${rows.length}`, class: 'state-link', href: href || searchHash({ q: name }), text: 'Find records', 'aria-label': `Find records for ${name}` })));
   };
-  add('Invoice', invoice, `The item this case is about, in ${org} / ${source}.`, searchHash({ org, source, item: invoice }));
-  add('Organization', org, 'Named by the case.', searchHash({ org }));
   const latest = latestInvoiceRead(obligation, all);
+  add(aboutInvoice(obligation, latest) ? 'Invoice' : 'Subject', invoice, `The item this case is about, in ${org} / ${source}.`, searchHash({ org, source, item: invoice }));
+  add('Organization', org, 'Named by the case.', searchHash({ org }));
   if (latest) {
     add('Supplier', latest.read.supplier, `From the ERP read ${formatTime(latest.at)}.`);
     add('Supplier bill', latest.read.bill_no, `From the ERP read ${formatTime(latest.at)}.`);
@@ -5303,7 +5359,9 @@ function caseClicks(event) {
 // ---------- Beside the case ----------
 // Whether ARES could act on this exact invoice without asking. A pause comes
 // first, because the server checks it before any grant.
-function caseAuthority(item, read) {
+// Without invoice work, the case ID is not taken for an invoice. A target is shown
+// only if a grant itself names it.
+function caseAuthority(item, read, about) {
   const target = targetRef(item);
   const pauses = (read && read.pauses) || {};
   const local = (pauses.cases || []).find((entry) => entry.case_id === item.case_id) || null;
@@ -5313,14 +5371,20 @@ function caseAuthority(item, read) {
   const why = pauses.global || local;
   const shown = state.caseGrants && state.caseGrants.pauses;
   const paused = (from) => Boolean(from && (from.global || (from.cases || []).some((entry) => entry.case_id === item.case_id)));
-  const word = !read ? 'Unknown' : read.failed ? 'Not confirmed' : stopped ? 'Paused' : live.length ? 'Eligible' : 'None now';
+  const known = about || naming.length > 0;
+  const what = about ? 'this invoice' : naming.length ? 'the invoice this grant names' : 'this case';
+  const word = !read ? 'Unknown' : read.failed ? 'Not confirmed' : stopped ? 'Paused' : live.length ? 'Eligible' : known ? 'None now' : about === null ? 'Unknown' : 'None apply';
   return el('div', { id: 'case-authority' }, section('Standing authority', word, el('div', { class: 'side-item' },
     !read ? el('p', { text: "Grants and pauses couldn't be loaded. Don't assume any action can run without approval." })
-      : stopped ? el('p', { text: `${stopped} ARES starts nothing on this invoice by itself${live.length ? ', even though a grant covers it' : ''}. Paused ${formatTime(why.paused_at)}: ${why.reason}` })
-        : live.length ? el('p', { text: `ARES may try a hold on this invoice without asking, up to ${live[0].grant.limit.max_amount} USD. It checks the invoice, its approval record and the amount first, so the hold can still be refused.` })
-          : el('p', { text: naming.length ? "No grant can act on this invoice now. A person has to approve a hold." : 'No grant names this invoice. A person has to approve a hold.' }),
+      : stopped ? el('p', { text: `${stopped} ARES starts nothing on ${about ? 'this invoice' : 'this case'} by itself${live.length ? ', even though a grant covers it' : ''}. Paused ${formatTime(why.paused_at)}: ${why.reason}` })
+        : live.length ? el('p', { text: `ARES may try a hold on ${what} without asking, up to ${live[0].grant.limit.max_amount} USD. It checks the invoice, its approval record and the amount first, so the hold can still be refused.` })
+          : el('p', { text: naming.length ? `No grant can act on ${what} now. A person has to approve a hold.`
+            : about ? 'No grant names this invoice. A person has to approve a hold.'
+              : about === null ? `${CANT_TELL} Don't assume any action can run without approval.`
+                : "Grants name exact invoices. The recorded event isn't an invoice event, so none is matched to this case." }),
+    !about && naming.length ? el('p', { class: 'fact-note', text: `${about === null ? CANT_TELL : "The recorded event isn't an invoice event."} A grant names this case's ID as an invoice. Check that before relying on it.` }) : null,
     naming.map(({ grant, now }) => el('p', { class: 'row-sub', text: `${grant.grant_id}: ${now.label.toLowerCase()}. ${now.note}` })),
-    el('p', { class: 'row-sub' }, 'Exact target ', el('span', { class: 'mono', text: target })),
+    known ? el('p', { class: 'row-sub' }, 'Exact target ', el('span', { class: 'mono', text: target })) : null,
     read && shown && paused(read.pauses) !== paused(shown) ? el('p', { class: 'fact-note', text: 'A pause changed after this page loaded. Refresh to update the rest of it.' }) : null,
     read ? el('p', { class: 'row-sub', id: 'case-authority-at', text: read.failed ? `Couldn't check again. This was read ${formatTime(read.checked_at)}.` : `Read ${formatTime(read.checked_at)}.` }) : null,
     el('a', { id: 'case-to-authority', class: 'state-link', href: '#/authority', text: 'Open Authority' }))));
@@ -5340,17 +5404,18 @@ function caseContext(item, obligation, all, { caseState, pauses, authority }) {
     if (resultUnknown(action, invoice)) return 'Result unknown.';
     return `${capitalize(plainText(action.status))}${action.reason && action.reason !== 'operator_declined' ? `, ${plainText(action.reason)}` : ''}.`;
   };
-  state.caseGrants = { item, read: authority, pauses };
+  const about = aboutInvoice(obligation, latest);
+  state.caseGrants = { item, read: authority, pauses, about };
   return el('div', { id: 'case-context', class: 'stack' },
-    section('The invoice now', null, el('div', { class: 'side-item' }, latest ? [
+    about === false ? null : about === null ? section('What this case is about', null, el('div', { class: 'side-item' }, el('p', { text: obligation ? CANT_TELL : NOT_LOADED }))) : section('The invoice now', null, el('div', { class: 'side-item' }, latest ? [
       el('p', { class: 'row-title', text: `${readWords(latest.read)}.` }),
       el('p', { text: `${latest.by}, ${whenAgo(latest.at)}.` }),
       el('p', { class: 'row-sub', text: latest.caseId === item.case_id ? 'Newest read across every case on this invoice.' : `Newest read across every case. It came from case ${latest.caseId.slice(0, 8)}.` }),
-    ] : el('p', { text: obligation ? 'No ERP read is recorded, so its state is unknown.' : NOT_LOADED }))),
+    ] : el('p', { text: 'No ERP read is recorded, so its state is unknown.' }))),
     section('This case\'s actions', obligation ? String(actions.length) : 'Unknown', !obligation ? el('p', { class: 'empty', text: NOT_LOADED }) : actions.length ? actions.slice(0, 5).map((action) => el('div', { class: 'side-item' },
       el('p', { class: 'row-title', text: `${actionLabel(action)}, ${formatTime((action.requested || {}).at || action.created_at)}` }),
       el('p', { text: did(action) }), jumpTo(`event-asked-${action.action_id}`, 'Go to it in the timeline', 'side'))) : el('p', { class: 'empty', text: 'None requested.' })),
-    caseAuthority(item, authority),
+    caseAuthority(item, authority, about),
     caseStateSection(item, caseState, pauses));
 }
 
@@ -5460,7 +5525,7 @@ function renderCase(data, ctx) {
         onchange: () => { writeDraft(resolveDraft, document.getElementById('resolve-reason').value, value); } }),
       el('span', {}, name, el('span', { class: 'hint', text: hint }))))),
     el('label', { for: 'resolve-reason', text: 'Resolution reason' }),
-    draftField(el('textarea', { id: 'resolve-reason', name: 'reason', maxlength: '400', required: 'required', placeholder: 'For example: Payee change confirmed with the supplier.' }), resolveDraft),
+    draftField(el('textarea', { id: 'resolve-reason', name: 'reason', maxlength: '400', required: 'required', placeholder: aboutInvoice(obligation, latestInvoiceRead(obligation, ctx.allObligations)) ? 'For example: Payee change confirmed with the supplier.' : 'For example: Expected activity, confirmed with its owner.' }), resolveDraft),
     draftNote(resolveDraft, 'case'),
     el('div', { class: 'actions' },
       el('button', { class: 'button', type: 'submit', text: resolving ? 'Resolving...' : 'Resolve case', disabled: resolving ? 'disabled' : undefined }),
@@ -6444,7 +6509,7 @@ function recordRow(record, cases, selected) {
   const happened = shortTime(record.occurred_at) || 'Not recorded';
   const received = shortTime(record.received_at);
   const name = record.subject.native_invoice_id;
-  const from = `${record.subject.org_id} / ${record.subject.source}`;
+  const from = `${simulatedRecord(record) ? 'Simulated · ' : ''}${record.subject.org_id} / ${record.subject.source}`;
   const amount = formatAmount(record);
   return el('div', {
     class: `q-row${selected ? ' selected' : ''}`, role: 'option', id: `hit-${record.ref}`,
@@ -6525,7 +6590,7 @@ function recordPreview(detail) {
     el('div', { class: 'p-head' }, back,
       el('div', { class: 'p-title' },
         el('h2', { id: 'record-title', tabindex: '-1', text: name }),
-        el('p', { class: 'row-sub', text: `Record ${record.native_id} · ${org} / ${source}` })),
+        el('p', { class: 'row-sub' }, simulatedRecord(record) ? el('span', { class: 'sim-mark', text: 'Simulated' }) : null, simulatedRecord(record) ? ' ' : null, `Record ${record.native_id} · ${org} / ${source}`)),
       own.length === 1 ? el('a', { class: 'button', href: `#/cases/${encodeURIComponent(own[0].case_id)}`, text: 'Open case' }) : null),
     el('section', { class: `state-block${entity ? '' : ' warn'}`, 'aria-label': 'Case' },
       el('p', { class: 'state-text', text: !entity ? "Unknown. ARES couldn't check for cases."
@@ -7570,10 +7635,13 @@ function preparedFacts(item, all, size = FACT_SIZES[0]) {
   const sources = [`case ${item.case_id.slice(0, 8)}`, ...(latest && latest.caseId !== item.case_id ? [`case ${latest.caseId.slice(0, 8)}`] : []), ...refs.slice(0, size.refs).map((ref) => `record ${ref}`)];
   const unnamed = refs.length - size.refs;
   const checked = brief.checked.map((line) => (line.startsWith('Zoltra,') ? `${trim(line, size.said)}${brief.amounts ? ` ${brief.amounts.textContent}` : ''}` : line));
+  const simulated = isSimulated(obligation);
+  const kind = simulated ? '. Simulated case from a test record, not real work.' : simulated === null ? ". ARES couldn't tell if this case is simulated." : '';
   const lines = [
-    [`${item.scope.native_invoice_id}, ${item.scope.org_id}`],
+    [`${item.scope.native_invoice_id}, ${item.scope.org_id}${kind}`],
     ['Question', brief.question],
-    ['Last checked', latest ? `${readWords(latest.read)}. ${latest.by}, ${formatTime(latest.at)}.` : 'No ERP check of this invoice is recorded.'],
+    ...(brief.recorded ? [['Recorded', trim(brief.recorded, Math.max(size.said, 160))]] : []),
+    ['Last checked', latest ? `${readWords(latest.read)}. ${latest.by}, ${formatTime(latest.at)}.` : brief.never],
     ['At risk', `${brief.stake} ${brief.wait}`],
     ['Findings by people', findingsLine(item, size.finding, trim)],
     ['Already checked', checked.join(' ')],
@@ -8292,7 +8360,7 @@ function repaintAuthority() {
   else if (paused && paused.textContent !== line.textContent) line.replaceWith(paused);
   const panel = document.getElementById('case-authority');
   if (!panel || !state.caseGrants) return;
-  const fresh = caseAuthority(state.caseGrants.item, state.caseGrants.read);
+  const fresh = caseAuthority(state.caseGrants.item, state.caseGrants.read, state.caseGrants.about);
   if (fresh.textContent === panel.textContent) return;
   const inside = panel.contains(document.activeElement);
   panel.replaceWith(fresh);

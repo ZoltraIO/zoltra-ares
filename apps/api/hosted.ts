@@ -10,9 +10,12 @@ import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import type { Pool, PoolClient } from 'pg';
 import {
-  ConnectorPoll, ConnectorSourceRead, ConnectorUpload, Id, InvoiceDisputeRecord, isUtc,
+  ConnectorPoll, ConnectorSourceRead, ConnectorUpload, DefenderPacket, Id,
+  InvoiceDisputeRecord, isUtc, TurnDocument,
 } from '../../packages/contracts/v1.js';
-import { InquiriesRead, type InquiryTask } from '../../packages/contracts/p06.js';
+import {
+  InquiriesRead, InquiryRejectionReason, type InquiryTask,
+} from '../../packages/contracts/p06.js';
 import { Inquiries, type InquiryChildAdapter } from '../../packages/p06/inquiries.js';
 import { LabFrameworkCoverage, LabFrameworkMappings } from '../../packages/p07/lab-coverage.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
@@ -2813,17 +2816,22 @@ export async function createHostedApp(options: HostedAppOptions) {
   });
 
   // Defender observe turns for this case: turns whose packets cover the opening
-  // evidence record or its subject (the original read), plus completed finding
-  // reviews that cite an evidence record attached to this case. Attachment is
-  // read from the case's own lab-scoped change history, and a newly eligible
-  // turn must be a completed observe document whose finding output cites that
-  // exact stored ref; a packet that merely observed the ref, a same-invoice
-  // lookalike or a message output does not qualify. For turns eligible only by
-  // attachment, only finding outputs citing an attached ref are returned (and
-  // the result object is copied with those outputs) so unrelated outputs from
-  // a mixed turn are never imported. Opening-record turns keep their stored
-  // outputs, result, status and ordering unchanged. Includes attributed results
-  // and connection/status, derived only from persisted turns in this lab.
+  // evidence record or its subject (the original read), completed finding
+  // reviews that cite an evidence record attached to this case, and running,
+  // cancelling or failed observe turns whose packet observed an attached
+  // evidence record (the same stored status, error, connection and checked_at
+  // as the lab-wide active list). Attachment is read from the case's own
+  // lab-scoped change history, and a newly eligible turn must either be a
+  // completed observe document whose finding output cites that exact stored
+  // ref or a stored running, cancelling or failed observe document whose packet
+  // observed that exact ref; a same-invoice lookalike, an accepted or cancelled
+  // attached turn, a pending turn or a message output does not qualify. For
+  // completed turns eligible only by attachment, only finding outputs citing
+  // an attached ref are returned (and the result object is copied with those
+  // outputs) so unrelated outputs from a mixed turn are never imported.
+  // Opening-record turns keep their stored outputs, result, status and ordering
+  // unchanged. Includes attributed results, state, error and connection,
+  // derived only from persisted turns in this lab.
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/observe-turns', async (req, reply) => {
     const actor = await requireActor(req, reply);
     if (!actor) return;
@@ -2886,6 +2894,13 @@ export async function createHostedApp(options: HostedAppOptions) {
               )
           )
         )
+        OR (
+          t.document->>'status' IN ('running', 'cancelling', 'failed')
+          AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements(t.packet->'observations') AS o
+            WHERE o->>'ref' = ANY($6::text[])
+          )
+        )
       )
       ORDER BY t.packet->>'created_at' DESC, t.turn_id DESC
       LIMIT 50`,
@@ -2920,6 +2935,229 @@ export async function createHostedApp(options: HostedAppOptions) {
         };
       }),
     });
+  });
+
+  // Read-only lab-wide list of recorded active shared defender work: observe
+  // turns that are not terminal (no stored document yet, or a stored accepted,
+  // running, cancelling or failed document) and open inquiries (an inquiry
+  // with no stored synthesis). The shared turn list is observe turns only:
+  // message turns come from private analyst chat threads and their case,
+  // evidence, timing, state and error stay out of this list for every member
+  // (docs/local-p10.md: other analysts' threads stay private). Every field is
+  // read from this lab's persisted rows; the route makes no defender call and
+  // writes nothing. Turn case links come only from exact evidence refs: the
+  // packet's own case snapshots that exist in this lab, cases opened on a
+  // cited ref, and lab-scoped attach changes recording a cited ref. A batch
+  // turn linking several cases has case_id null with the exact case_ids; an
+  // unlinked turn has null and []. Turn state "pending" means no defender
+  // document is stored yet (it is not a TurnDocument.status value).
+  // last_update is the latest stored timestamp for the turn (packet
+  // created_at, document updated_at, row checked_at) or the inquiry (inquiry,
+  // question or result recorded_at). Open inquiries are listed separately with
+  // their stored case_id, case_refs, pending and total question counts and the
+  // rejection_reason of the most recently recorded rejected question as
+  // error_code (or null). Newest started first. Any failed query or unreadable
+  // stored packet, document, inquiry refs or rejected-question reason fails
+  // the entire read with 500 hosted_operation_failed instead of an empty
+  // list. Viewer members may read; anonymous requests are 401 no_session;
+  // every reply is Cache-Control: no-store.
+  app.get('/api/v1/defender/active', async (req, reply) => {
+    const actor = await requireActor(req, reply);
+    if (!actor) return;
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const { rows: turnRows } = await options.pool.query<{
+        turn_id: string; packet: unknown; document: unknown; document_missing: boolean;
+        connection: string; checked_at: Date | null; cancel_requested: boolean;
+      }>(`
+        SELECT turn_id, packet, document, (document IS NULL) AS document_missing,
+               connection, checked_at, cancel_requested
+        FROM p06_defender_turns
+        WHERE lab_id=$1 AND packet->>'kind'='observe'
+          AND (document IS NULL OR document->>'status' IS NULL
+               OR document->>'status' NOT IN ('completed', 'cancelled'))
+        ORDER BY packet->>'created_at' DESC, turn_id DESC`, [actor.labId]);
+      const { rows: caseRows } = await options.pool.query<{
+        case_id: string; evidence_ref: string;
+      }>(`
+        SELECT case_id::text AS case_id, evidence_ref::text AS evidence_ref
+        FROM cases WHERE lab_id=$1`, [actor.labId]);
+      const { rows: attachRows } = await options.pool.query<{
+        case_id: string; evidence_ref: string | null;
+      }>(`
+        SELECT h.case_id::text AS case_id, h.change->'input'->>'evidence_ref' AS evidence_ref
+        FROM case_changes h
+        WHERE h.lab_id=$1 AND h.change->'input'->>'kind'='attach'`, [actor.labId]);
+      const { rows: inquiryRows } = await options.pool.query<{
+        inquiry_id: string; case_id: string; case_refs: unknown; started_at: Date;
+      }>(`
+        SELECT i.inquiry_id, i.case_id::text AS case_id, i.case_refs, i.recorded_at AS started_at
+        FROM p06_inquiries i
+        LEFT JOIN p06_inquiry_syntheses s
+          ON s.lab_id=i.lab_id AND s.inquiry_id=i.inquiry_id
+        WHERE i.lab_id=$1 AND s.inquiry_id IS NULL`, [actor.labId]);
+      const { rows: questionRows } = await options.pool.query<{
+        inquiry_id: string; ordinal: number; question_recorded_at: Date;
+        result_status: string | null; rejection_reason: string | null;
+        result_recorded_at: Date | null;
+      }>(`
+        SELECT q.inquiry_id, q.ordinal, q.recorded_at AS question_recorded_at,
+               r.status AS result_status, r.rejection_reason,
+               r.recorded_at AS result_recorded_at
+        FROM p06_inquiry_questions q
+        LEFT JOIN p06_inquiry_question_results r
+          ON r.lab_id=q.lab_id AND r.inquiry_id=q.inquiry_id AND r.question_id=q.question_id
+        WHERE q.lab_id=$1
+        ORDER BY q.inquiry_id, q.ordinal`, [actor.labId]);
+
+      const unreadable = (): never => { throw new Error('active_source_unreadable'); };
+      const isoOf = (value: unknown): string => {
+        if (!(value instanceof Date) || !Number.isFinite(value.valueOf())) return unreadable();
+        return value.toISOString();
+      };
+      const latestIso = (candidates: string[]): string => {
+        let best = candidates[0] ?? unreadable();
+        let bestMs = Date.parse(best);
+        for (const candidate of candidates.slice(1)) {
+          const ms = Date.parse(candidate);
+          if (ms > bestMs) { best = candidate; bestMs = ms; }
+        }
+        return best;
+      };
+
+      const labCaseIds = new Set<string>();
+      const casesByRef = new Map<string, Set<string>>();
+      const addRefCase = (ref: string | null, caseId: string) => {
+        if (typeof ref !== 'string' || ref.length === 0) return;
+        const current = casesByRef.get(ref) ?? new Set<string>();
+        current.add(caseId);
+        casesByRef.set(ref, current);
+      };
+      for (const row of caseRows) {
+        if (typeof row.case_id !== 'string' || typeof row.evidence_ref !== 'string') unreadable();
+        labCaseIds.add(row.case_id);
+        addRefCase(row.evidence_ref, row.case_id);
+      }
+      for (const row of attachRows) {
+        if (!labCaseIds.has(row.case_id)) continue;
+        addRefCase(row.evidence_ref, row.case_id);
+      }
+
+      const connections = new Set(['connected', 'disconnected', 'unknown']);
+      const turns = turnRows.map((row) => {
+        if (!Value.Check(DefenderPacket, row.packet)) return unreadable();
+        const packet = row.packet as DefenderPacket;
+        if (packet.kind !== 'observe' || !isUtc(packet.created_at) ||
+            packet.lab_id !== actor.labId ||
+            packet.turn_id !== row.turn_id) return unreadable();
+        let state: 'pending' | 'accepted' | 'running' | 'cancelling' | 'failed' = 'pending';
+        let documentUpdatedAt: string | null = null;
+        let errorCode: string | null = null;
+        if (!row.document_missing) {
+          if (!Value.Check(TurnDocument, row.document)) return unreadable();
+          const document = row.document as TurnDocument;
+          if (!isUtc(document.updated_at) || document.lab_id !== actor.labId ||
+              document.turn_id !== row.turn_id) return unreadable();
+          if (document.status !== 'accepted' && document.status !== 'running' &&
+              document.status !== 'cancelling' && document.status !== 'failed') return unreadable();
+          state = document.status;
+          documentUpdatedAt = document.updated_at;
+          if (document.status === 'failed') errorCode = document.error.code;
+        }
+        if (typeof row.connection !== 'string' || !connections.has(row.connection)) return unreadable();
+        if (typeof row.cancel_requested !== 'boolean') return unreadable();
+        const checkedAt = row.checked_at === null ? null : isoOf(row.checked_at);
+        const evidenceRefs = [...new Set(packet.observations.map((observation) => observation.ref))];
+        const linked = new Set<string>();
+        for (const snapshot of packet.cases) {
+          if (labCaseIds.has(snapshot.case_id)) linked.add(snapshot.case_id);
+        }
+        for (const ref of evidenceRefs) {
+          for (const caseId of casesByRef.get(ref) ?? []) linked.add(caseId);
+        }
+        const caseIds = [...linked].sort();
+        const candidates = [packet.created_at];
+        if (documentUpdatedAt) candidates.push(documentUpdatedAt);
+        if (checkedAt) candidates.push(checkedAt);
+        return {
+          turn_id: row.turn_id,
+          kind: packet.kind,
+          case_id: caseIds.length === 1 ? caseIds[0]! : null,
+          case_ids: caseIds,
+          evidence_refs: evidenceRefs,
+          state,
+          started_at: packet.created_at,
+          last_update: latestIso(candidates),
+          checked_at: checkedAt,
+          connection: row.connection,
+          cancel_requested: row.cancel_requested,
+          error_code: errorCode,
+        };
+      });
+      turns.sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at)
+        || (a.turn_id < b.turn_id ? 1 : a.turn_id > b.turn_id ? -1 : 0));
+
+      const openInquiryIds = new Set(inquiryRows.map((row) => row.inquiry_id));
+      const questionsByInquiry = new Map<string, typeof questionRows>();
+      for (const row of questionRows) {
+        if (!openInquiryIds.has(row.inquiry_id)) continue;
+        const current = questionsByInquiry.get(row.inquiry_id) ?? [];
+        current.push(row);
+        questionsByInquiry.set(row.inquiry_id, current);
+      }
+      const inquiries = inquiryRows.map((row) => {
+        if (typeof row.inquiry_id !== 'string' || typeof row.case_id !== 'string' ||
+            !labCaseIds.has(row.case_id)) return unreadable();
+        if (!Array.isArray(row.case_refs) || row.case_refs.length === 0 ||
+            row.case_refs.some((ref) => !Value.Check(Id, ref)) ||
+            new Set(row.case_refs).size !== row.case_refs.length) return unreadable();
+        const startedAt = isoOf(row.started_at);
+        const questions = questionsByInquiry.get(row.inquiry_id) ?? [];
+        const candidates = [startedAt];
+        let pending = 0;
+        let latestRejection: { at: number; ordinal: number; reason: string } | null = null;
+        for (const question of questions) {
+          if (typeof question.ordinal !== 'number' || !Number.isFinite(question.ordinal)) {
+            return unreadable();
+          }
+          candidates.push(isoOf(question.question_recorded_at));
+          if (question.result_status === null) {
+            pending += 1;
+            continue;
+          }
+          const resultAt = isoOf(question.result_recorded_at);
+          candidates.push(resultAt);
+          if (question.result_status === 'completed') {
+            if (question.rejection_reason !== null) return unreadable();
+            continue;
+          }
+          if (question.result_status !== 'rejected' ||
+              !Value.Check(InquiryRejectionReason, question.rejection_reason)) return unreadable();
+          const at = Date.parse(resultAt);
+          if (!latestRejection || at > latestRejection.at ||
+              (at === latestRejection.at && question.ordinal > latestRejection.ordinal)) {
+            latestRejection = { at, ordinal: question.ordinal, reason: question.rejection_reason };
+          }
+        }
+        return {
+          inquiry_id: row.inquiry_id,
+          case_id: row.case_id,
+          evidence_refs: row.case_refs as string[],
+          state: 'pending' as const,
+          started_at: startedAt,
+          last_update: latestIso(candidates),
+          error_code: latestRejection?.reason ?? null,
+          questions_pending: pending,
+          questions_total: questions.length,
+        };
+      });
+      inquiries.sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at)
+        || (a.inquiry_id < b.inquiry_id ? 1 : a.inquiry_id > b.inquiry_id ? -1 : 0));
+
+      return reply.send({ v: '1.0', lab_id: actor.labId, turns, inquiries });
+    } catch {
+      return reply.code(500).send({ error: 'hosted_operation_failed' });
+    }
   });
 
   app.get<{ Params: { id: string } }>('/api/v1/observations/:id', async (req, reply) => {

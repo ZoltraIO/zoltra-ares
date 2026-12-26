@@ -92,7 +92,7 @@ test('P06 scoped staff question: delivery receipt separate from attributed answe
     assert.deepEqual(
       (await pool.query<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version'))
         .rows.map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23, 24],
     );
     await pool.query(`
       INSERT INTO labs VALUES ('copperline'), ('other-lab');

@@ -19,6 +19,7 @@ import { disposableP04Db, p04Counts } from '../p04/fixture.js';
 
 type Client = ReturnType<typeof manualApi>;
 type EvidencePage = Static<typeof EvidencePageSchema>;
+const CLOSED_QUESTION_KEYS = ['question', 'question_id', 'rejection', 'result', 'status', 'task'].sort();
 
 const READ_ONLY_OPERATIONS = [
   'evidence.read', 'entity.history', 'bill.read', 'bill.eligibility', 'business.status',
@@ -57,6 +58,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 }
 
 class TestChild implements InquiryChildAdapter {
+  answerSource?: InquiryChildAdapter['answerSource'];
   calls: InquiryTask[] = [];
   handler: (task: InquiryTask) => Promise<unknown> = async () => {
     throw new Error('test child handler is not configured');
@@ -74,7 +76,7 @@ test('P06 read-only inquiry seam: parallel read-only children, write refusal, vi
     assert.deepEqual(
       (await pool.query<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version'))
         .rows.map((row) => row.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23, 24],
     );
     await pool.query(`
       INSERT INTO labs VALUES ('copperline'), ('other-lab');
@@ -181,6 +183,10 @@ test('P06 read-only inquiry seam: parallel read-only children, write refusal, vi
         }), { message: 'invalid_inquiry_config' });
         assert.throws(() => new Inquiries({
           pool, aresLabId: 'copperline', child: {} as InquiryChildAdapter,
+        }), { message: 'invalid_inquiry_config' });
+        assert.throws(() => new Inquiries({
+          pool, aresLabId: 'copperline',
+          child: { async run() { return null; }, answerSource: 'other' as never },
         }), { message: 'invalid_inquiry_config' });
 
         const invalidInputs: unknown[] = [
@@ -535,12 +541,15 @@ test('P06 read-only inquiry seam: parallel read-only children, write refusal, vi
 
         const storedRows = (await pool.query<{
           question_id: string; status: string; result: unknown; rejection_reason: string | null;
-        }>(`SELECT question_id, status, result, rejection_reason
+          answer_source: string | null;
+        }>(`SELECT question_id, status, result, rejection_reason, answer_source
           FROM p06_inquiry_question_results
           WHERE lab_id=$1 AND inquiry_id=$2 ORDER BY question_id`,
         ['copperline', adversarial.inquiry_id])).rows;
         assert.equal(storedRows.length, questions.length);
         for (const row of storedRows) {
+          // This undeclared child proves no producer, so every row stays unknown.
+          assert.equal(row.answer_source, null);
           if (row.status === 'completed') {
             assert.ok(Value.Check(InquiryChildResult, row.result));
             assert.equal(row.rejection_reason, null);
@@ -606,6 +615,81 @@ test('P06 read-only inquiry seam: parallel read-only children, write refusal, vi
           question_ids: ['q-only-auth-1', 'q-only-auth-2'],
           synthesis: 'No completed results should be synthesizable.',
         }), { status: 409, code: 'insufficient_inquiry_results' });
+      });
+
+      await t.test('declared answer source is stored with completed results only and the schema rejects other values', async () => {
+        const declaredChild = new TestChild();
+        declaredChild.answerSource = 'ares';
+        declaredChild.handler = async (task) => ({
+          v: '1.0', lab_id: 'copperline', inquiry_id: task.inquiry_id,
+          question_id: task.question_id, evidence_refs: [obsOther.ref],
+          finding: `Declared-child read-only finding for ${task.question_id}.`,
+          uncertainty: 'Only the case evidence ref was read.',
+        });
+        const declaredInquiries = new Inquiries({
+          pool, aresLabId: 'copperline', child: declaredChild,
+          now: clock('2026-12-22T16:45:00.000Z'),
+        });
+        const declaredInput = {
+          v: '1.0' as const, request_id: 'inquiry-declared-source-1',
+          case_id: secondCase.case_id,
+          questions: [
+            { question_id: 'q-source-a', question: 'Does the first declared child answer carry its source?' },
+            { question_id: 'q-source-b', question: 'Does the second declared child answer carry its source?' },
+          ],
+        };
+        const declared = await declaredInquiries.start(operator, declaredInput);
+        assert.ok(Value.Check(InquiryView, declared));
+        assert.equal(declared.status, 'pending');
+        assert.equal(declared.synthesis, null);
+        assert.deepEqual(declared.questions.map((entry) => entry.status), ['completed', 'completed']);
+        for (const question of declared.questions) {
+          assert.deepEqual(Object.keys(question).sort(), CLOSED_QUESTION_KEYS);
+        }
+        const { rows: declaredRows } = await pool.query<{
+          question_id: string; answer_source: string | null;
+        }>(`SELECT question_id, answer_source FROM p06_inquiry_question_results
+            WHERE lab_id=$1 AND inquiry_id=$2 ORDER BY question_id`,
+        ['copperline', declared.inquiry_id]);
+        assert.deepEqual(declaredRows, [
+          { question_id: 'q-source-a', answer_source: 'ares' },
+          { question_id: 'q-source-b', answer_source: 'ares' },
+        ]);
+        assert.deepEqual(await declaredInquiries.start(operator, declaredInput), declared);
+        assert.equal(declaredChild.calls.length, 2);
+
+        const deferredInquiries = new Inquiries({
+          pool, aresLabId: 'copperline',
+          child: {
+            async run(): Promise<never> { throw new Error('deferred_fixture'); },
+            async submit(): Promise<void> {},
+          },
+          now: clock('2026-12-22T16:50:00.000Z'),
+        });
+        const pending = await deferredInquiries.start(operator, {
+          v: '1.0', request_id: 'inquiry-schema-source-1', case_id: secondCase.case_id,
+          questions: [
+            { question_id: 'q-schema-a', question: 'Does the schema reject an unknown answer source?' },
+            { question_id: 'q-schema-b', question: 'Does the schema reject a source on a rejected result?' },
+          ],
+        });
+        assert.deepEqual(pending.questions.map((entry) => entry.status), ['pending', 'pending']);
+        const isCheckViolation = (error: unknown): boolean =>
+          error instanceof Error && (error as { code?: string }).code === '23514';
+        await assert.rejects(pool.query(`
+          INSERT INTO p06_inquiry_question_results(
+            lab_id,inquiry_id,question_id,status,result,rejection_reason,answer_source)
+          VALUES ($1,$2,$3,'completed','{}'::jsonb,NULL,$4)`,
+        ['copperline', pending.inquiry_id, 'q-schema-a', 'unknown']), isCheckViolation);
+        await assert.rejects(pool.query(`
+          INSERT INTO p06_inquiry_question_results(
+            lab_id,inquiry_id,question_id,status,result,rejection_reason,answer_source)
+          VALUES ($1,$2,$3,'rejected',NULL,'child_error',$4)`,
+        ['copperline', pending.inquiry_id, 'q-schema-b', 'ares']), isCheckViolation);
+        assert.equal((await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM p06_inquiry_question_results
+           WHERE lab_id=$1 AND inquiry_id=$2`,
+          ['copperline', pending.inquiry_id])).rows[0]?.n, 0);
       });
 
       await t.test('records are immutable and cases, observations, P03/P04 and staff questions are unchanged', async () => {

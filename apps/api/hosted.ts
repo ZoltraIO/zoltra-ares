@@ -82,11 +82,15 @@ const ControlledObservationInput = Type.Object({
 // Read-only child adapter for hosted inquiries. With a configured defender the
 // child is deferred: each question becomes a durable defender message turn over
 // the case evidence packet (thread = inquiry id, message = question id), and
-// the worker records the validated read-only answer. Without a defender (and
-// for deterministic local tests) it reads the persisted observation bound to
-// the inquiry's case and summarizes only that record. It never writes, never
-// grants authority and never answers from any other case or source. Ambiguity
-// fails closed as a child error.
+// the worker records the validated read-only answer. That deferred path cannot
+// prove which producer wrote the exact answer (the turn contract records only
+// the configured commander_id, and alternate defenders use the same boundary),
+// so it declares no answer source. Without a defender (and for deterministic
+// local tests) ARES itself reads the persisted observation bound to the
+// inquiry's case and composes the answer, so this built-in child declares
+// answerSource "ares". It never writes, never grants authority and never
+// answers from any other case or source. Ambiguity fails closed as a child
+// error.
 function hostedInquiryChild(pool: Pool, labId: string, defenderTurns?: DefenderTurns): InquiryChildAdapter {
   if (defenderTurns) {
     return {
@@ -103,6 +107,7 @@ function hostedInquiryChild(pool: Pool, labId: string, defenderTurns?: DefenderT
     };
   }
   return {
+    answerSource: 'ares',
     async run(task: InquiryTask): Promise<unknown> {
       const { rows: [row] } = await pool.query<{
         case_id: string; evidence_ref: string; org_id: string; source: string;
@@ -1169,25 +1174,38 @@ function inquiryAnswerKey(inquiryId: string, questionId: string): string {
   return JSON.stringify([inquiryId, questionId]);
 }
 
-// Accepted inquiry answers keep the stored result row's own recorded time. The
-// row is scoped to the exact lab and case; no question, inquiry or synthesis
-// time is substituted. Result rows carry no producer/source and no exact linked
-// turn receipt, so whether Zoltra or ARES wrote accepted answers stays unknown
-// instead of being inferred from text, turn matches or lab defaults. Each
-// missing fact stays unknown independently.
-async function acceptedInquiryAnswerTimes(
+type AcceptedInquiryAnswer = {
+  recordedAt: string;
+  answerSource: 'zoltra' | 'ares' | null;
+};
+
+// Accepted inquiry answers keep the stored result row's own recorded time and
+// stored answer source. The row is scoped to the exact lab and case; no
+// question, inquiry or synthesis time is substituted. answer_source is only
+// what the writer stored with that accepted result row: the built-in ARES
+// child declares "ares"; deferred defender turns store null because the turn
+// contract records only the configured commander_id and no proven producer
+// for the exact answer. Legacy rows stay null with no backfill, and neither
+// value is inferred from text, turn matches or lab defaults. Each missing
+// fact stays unknown independently.
+async function acceptedInquiryAnswers(
   pool: Pool, labId: string, caseId: string,
-): Promise<Map<string, string>> {
+): Promise<Map<string, AcceptedInquiryAnswer>> {
   const { rows } = await pool.query<{
-    inquiry_id: string; question_id: string; recorded_at: Date;
+    inquiry_id: string; question_id: string; recorded_at: Date; answer_source: string | null;
   }>(`
-    SELECT r.inquiry_id, r.question_id, r.recorded_at
+    SELECT r.inquiry_id, r.question_id, r.recorded_at, r.answer_source
     FROM p06_inquiry_question_results r
     JOIN p06_inquiries i ON i.lab_id=r.lab_id AND i.inquiry_id=r.inquiry_id
     WHERE r.lab_id=$1 AND i.case_id::text=$2 AND r.status='completed'`,
   [labId, caseId]);
   return new Map(rows.map((row) => [
-    inquiryAnswerKey(row.inquiry_id, row.question_id), row.recorded_at.toISOString(),
+    inquiryAnswerKey(row.inquiry_id, row.question_id),
+    {
+      recordedAt: row.recorded_at.toISOString(),
+      answerSource: row.answer_source === 'zoltra' || row.answer_source === 'ares'
+        ? row.answer_source : null,
+    },
   ]));
 }
 
@@ -2600,10 +2618,11 @@ export async function createHostedApp(options: HostedAppOptions) {
   // saved profile data and "fallback" when it is the generic stand-in, derived
   // from that same lookup rather than by comparing label text.
   // Each hosted question also exposes answer_recorded_at from its own accepted
-  // result row and answer_source, which stays null because the stored result
-  // row or an exact linked receipt never proves whether Zoltra or ARES wrote it.
-  // Pending and rejected questions keep both answer fields null; rejection keeps
-  // its own existing recorded_at.
+  // result row and answer_source from that row's stored provenance: "ares" for
+  // the built-in deterministic ARES child, "zoltra" only if a writer ever
+  // stores that proven producer, otherwise null (unknown; deferred defender
+  // turns and legacy rows stay null). Pending and rejected questions keep both
+  // answer fields null; rejection keeps its own existing recorded_at.
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/inquiries', async (req, reply) => {
     const actor = await requireActor(req, reply);
     if (!actor) return;
@@ -2631,7 +2650,7 @@ export async function createHostedApp(options: HostedAppOptions) {
     for (const [id, entry] of Object.entries(resolved)) labels[id] = entry.label;
     const authorLabel = (principalId: string): ResolvedMemberLabel =>
       resolved[principalId] ?? { label: fallbackMemberLabel(principalId), source: 'fallback' };
-    const answerTimes = await acceptedInquiryAnswerTimes(options.pool, actor.labId, req.params.id);
+    const answers = await acceptedInquiryAnswers(options.pool, actor.labId, req.params.id);
     return reply.send({
       ...body,
       labels,
@@ -2650,13 +2669,16 @@ export async function createHostedApp(options: HostedAppOptions) {
           : null;
         return {
           ...inquiry,
-          questions: inquiry.questions.map((question) => ({
-            ...question,
-            answer_recorded_at: question.status === 'completed' && question.result
-              ? answerTimes.get(inquiryAnswerKey(inquiry.inquiry_id, question.question_id)) ?? null
-              : null,
-            answer_source: null,
-          })),
+          questions: inquiry.questions.map((question) => {
+            const answer = question.status === 'completed' && question.result
+              ? answers.get(inquiryAnswerKey(inquiry.inquiry_id, question.question_id)) ?? null
+              : null;
+            return {
+              ...question,
+              answer_recorded_at: answer?.recordedAt ?? null,
+              answer_source: answer?.answerSource ?? null,
+            };
+          }),
           recorded_by_label: recordedBy.label,
           recorded_by_label_source: recordedBy.source,
           ...(synthesis ? { synthesis } : {}),

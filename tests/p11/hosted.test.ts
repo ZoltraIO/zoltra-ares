@@ -83,10 +83,10 @@ test('P11 hosted console and API: real accounts, roles, labels and anonymous iso
       redirectUri: REDIRECT_URI, labId: HOSTED_LAB,
     });
     try {
-      await t.test('migrations 1 through 23 and core tables are present', async () => {
+      await t.test('migrations 1 through 24 and core tables are present', async () => {
         const versions = (await pool.query<{ version: number }>(
           'SELECT version FROM schema_migrations ORDER BY version')).rows.map((row) => row.version);
-        assert.deepEqual(versions, Array.from({ length: 23 }, (_, index) => index + 1));
+        assert.deepEqual(versions, Array.from({ length: 24 }, (_, index) => index + 1));
         const tables = (await pool.query<{ table_name: string }>(
           `SELECT table_name FROM information_schema.tables WHERE table_schema='public'`)).rows
           .map((row) => row.table_name);
@@ -659,7 +659,7 @@ test('hosted sign-out returns to the hosted explorer after the WorkOS session en
 
 test('applyHostedMigrations is idempotent and reports the full migration list', async () => {
   await disposableLab(async (_store, pool) => {
-    assert.deepEqual(await applyHostedMigrations(pool), Array.from({ length: 23 }, (_, index) => index + 1));
-    assert.deepEqual(await applyHostedMigrations(pool), Array.from({ length: 23 }, (_, index) => index + 1));
+    assert.deepEqual(await applyHostedMigrations(pool), Array.from({ length: 24 }, (_, index) => index + 1));
+    assert.deepEqual(await applyHostedMigrations(pool), Array.from({ length: 24 }, (_, index) => index + 1));
   });
 });

@@ -1,5 +1,5 @@
 // Hosted ARES entrypoint. Reads deployment configuration from the environment,
-// connects to PostgreSQL, applies migrations 1 through 23, seeds the isolated
+// connects to PostgreSQL, applies migrations 1 through 24, seeds the isolated
 // Copperline lab when asked, and serves the authenticated console and API plus
 // the frozen anonymous explorer on one HTTPS origin behind the platform proxy.
 // With ARES_PROCESS=worker the same image runs the durable defender worker:

@@ -94,7 +94,7 @@ test('P06 batched observe turns: committed arrival positions, per-source cursor,
     await migrateP06(pool);
     assert.deepEqual((await pool.query<{ version: number }>(
       'SELECT version FROM schema_migrations ORDER BY version')).rows.map((row) => row.version),
-    [1, 2, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23]);
+    [1, 2, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23, 24]);
     await pool.query(`INSERT INTO connector_scopes VALUES
       ('copperline','stub','org-a','support'), ('copperline','stub','org-a','erp')`);
 

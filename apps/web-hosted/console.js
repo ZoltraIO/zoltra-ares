@@ -66,6 +66,7 @@ const ERRORS = {
   defender_unavailable: 'No defender is connected to this lab.',
   batches_unavailable: 'Defender status is unavailable.',
   invalid_takeover: 'Enter a reason before taking over the case.',
+  hold_already_exists: "Another hold request already covers this invoice, so this one wasn't recorded. That doesn't mean the invoice is on hold. What you typed is kept. See Response for the other request and where it stands.",
   action_not_awaiting_decision: 'That request is no longer waiting for a decision.',
   invalid_action_decision: 'Enter a reason before recording the decision.',
   invalid_pause_change: 'Enter a reason before changing the pause.',
@@ -716,7 +717,7 @@ function lossFoundElsewhere(obligation, action) {
 // newest one is followed, so this never leads back to the case that asked.
 function newerHold(newer, invoice, all) {
   const theirs = protectionOf((all || []).find((entry) => entry.case_id === newer.caseId) || null, all);
-  const read = (theirs.conflict || {}).current_readback;
+  const read = editedRead(theirs.finder, invoice) || (theirs.conflict || {}).current_readback;
   if (theirs.kind === 'held') return { state: 'held', label: 'Newer hold', also: '' };
   if (theirs.kind === 'released') return { state: 'released', label: 'Not on hold', also: ', and that hold was released' };
   if (theirs.kind === 'lapsed' && read && read.name === invoice && read.on_hold === false) return { state: 'lapsed', label: 'Not on hold', also: ', and a check found that hold gone too' };
@@ -729,6 +730,67 @@ const NEWER_ASKS = {
   released: ['A newer hold on this invoice was released. Does this case still need work?', 'Newer hold released'],
   unsure: ["A newer hold on this invoice isn't confirmed. Does this case still need work?", 'Newer hold not confirmed'],
 };
+
+// ARES reads an invoice again after a check found it edited under a hold. The first
+// finding stays stored. Only the newest of these later checks comes with it.
+function editedCheck(action, invoice) {
+  const { conflict, edited_recheck: check } = (action && action.recheck) || {};
+  return action && action.status === 'needs_investigation' && action.reason === 'edited' && conflict && conflict.kind === 'edited'
+    && (conflict.current_readback || {}).name === invoice && check && check.invoice_name === invoice ? check : null;
+}
+
+// Off hold, by the same proof the server asks for. Anything missing or different keeps
+// the invoice blocked. It never says who took the hold off.
+function editedCleared(action, invoice) {
+  const check = editedCheck(action, invoice);
+  const read = check && check.readback;
+  return Boolean(read && check.outcome === 'not_held' && check.observed_at && check.lab_id === action.lab_id
+    && String((action.request || {}).target_ref).split(':ap:')[0] === check.org_id && holdNames(action).includes(invoice)
+    && read.name === invoice && read.on_hold === false && read.site_id === action.recheck.conflict.current_readback.site_id);
+}
+
+// ARES keeps reading an edited invoice until a read shows it off hold. It never does
+// this for a peer invoice.
+function editedOpen(action) {
+  const { conflict } = (action && action.recheck) || {};
+  const name = conflict && (conflict.current_readback || {}).name;
+  return Boolean(name) && isHold(action) && action.status === 'needs_investigation' && action.reason === 'edited' && conflict.kind === 'edited'
+    && holdNames(action).includes(name) && !editedCleared(action, name);
+}
+
+// A later check's read, when it says something about the invoice as it is now.
+function editedRead(action, invoice) {
+  const check = editedCheck(action, invoice);
+  const read = check && check.readback;
+  return read && check.outcome !== 'stale' && read.name === invoice && read.site_id === action.recheck.conflict.current_readback.site_id ? read : null;
+}
+
+function editedFound(check) {
+  return { not_held: 'found the invoice off hold', still_held: 'found the invoice still on hold', paid: 'found the invoice paid',
+    stale: "got a read no newer than the change, so it doesn't show whether the invoice is on hold",
+    mismatched: "got a read that doesn't match an invoice ARES can hold", missing: "couldn't read the invoice" }[check.outcome] || 'has a result this page doesn\'t know';
+}
+
+function editedSaid(check) {
+  return `The newest check, ${formatTime(check.checked_at) || 'at a time not recorded'}, ${editedFound(check)}.`;
+}
+
+// The newest hold request, when ARES stopped it after approval and before it began.
+function stoppedHold(obligation) {
+  const last = ((obligation && obligation.actions) || []).filter(isHold).sort((a, b) => requestedAt(a) - requestedAt(b)).at(-1);
+  return last && neverBegan(last) ? last : null;
+}
+
+// The server records this code on a hold only when no work on it had begun.
+function neverBegan(action) {
+  return action.status === 'refused' && ((action.refused && action.refused.code) || action.reason) === 'authority_changed';
+}
+
+const NEVER_BEGAN = 'The approval evidence changed after this hold was approved, so ARES stopped it before it began. Nothing was sent to the ERP.';
+
+function reasonWords(reason) {
+  return reason === 'authority_changed' ? 'approval evidence changed before it began' : plainText(reason);
+}
 
 function protectionOf(obligation, all) {
   if (!obligation) return { kind: 'unknown', label: 'Unknown', tone: 'warn', action: null, others: [], text: "Protection couldn't be loaded." };
@@ -787,7 +849,8 @@ function protectionOf(obligation, all) {
       return { ...base, newer, newerNow: now.state, kind: 'superseded', label: now.label, tone: 'warn', at: conflict.observed_at,
         text: `A check found this hold gone. Another case has held the invoice since${now.also}. Use that case for its current state.` };
     }
-    return { ...base, conflict, foundBy: moved ? moved.actionId : action.action_id, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
+    const finder = moved ? actions.find((entry) => entry.action_id === moved.actionId) : action;
+    return { ...base, conflict, finder, check: editedCheck(finder, invoice), foundBy: finder ? finder.action_id : moved.actionId, kind: 'lapsed', label: 'Lapsed', tone: 'danger', at: conflict.observed_at, changedAt: conflict.appeared_at,
       text: CONFLICT_TEXT[conflict.kind] || `The hold no longer matches the invoice (${plainText(conflict.kind) || 'reason not recorded'}).` };
   }
   if (newer) {
@@ -832,14 +895,21 @@ function waitingRequests(obligation) {
   return ((obligation && obligation.actions) || []).filter((action) => action.status === 'awaiting_decision');
 }
 
-// Requests this person may decide. Nobody decides their own.
+// Requests this person can act on. Nobody approves their own. A batch hold can
+// only be declined, and the person who asked for it may do that too.
 function waitingForMe(obligation) {
   return state.me.can_write
-    ? waitingRequests(obligation).filter((action) => !(action.requested && action.requested.by === state.me.principal_id)) : [];
+    ? waitingRequests(obligation).filter((action) => isBatch(action) || !(action.requested && action.requested.by === state.me.principal_id)) : [];
 }
 
 function waitingDecision(obligation) {
   return { forMe: waitingForMe(obligation)[0] || null, any: waitingRequests(obligation)[0] || null };
+}
+
+// Who has to act on the waiting request, and what they can do with it.
+function waitingWords({ forMe, any }, also = '') {
+  if (isBatch(forMe || any)) return `Batch hold can't run. ${forMe ? 'Decline it with a reason.' : 'An operator or owner can decline it.'}`;
+  return `${actionLabel(forMe || any)} is${also} waiting for ${forMe ? 'your decision' : 'another lab member'}.`;
 }
 
 // Why a case needs a person, or null. Lapses come first because loss is live.
@@ -848,7 +918,7 @@ function waitingDecision(obligation) {
 function needOf(obligation, protection) {
   if (protection.kind === 'lapsed') return { rank: 0, label: 'Lapsed', text: protection.text };
   const { forMe } = waitingDecision(obligation);
-  if (forMe) return { rank: 1, label: 'Decision', text: `${actionLabel(forMe)} is waiting for your decision.` };
+  if (forMe) return { rank: 1, label: 'Decision', text: waitingWords({ forMe }) };
   // Scheduled checks stop here until someone looks, so it needs a person.
   if (protection.stuck || protection.kind === 'peer') return { rank: 2, label: protection.label, text: protection.text };
   return null;
@@ -899,6 +969,16 @@ function casesNeedingYou(obligations) {
   return byUrgency(obligations.filter((entry) => !entry.unread && !isSimulated(entry)).map((entry) => queueEntry(caseFromObligation(entry), entry, obligations)).filter((entry) => entry.need));
 }
 
+// What to do once ARES has read an edited invoice again.
+function editedStep(protection, any) {
+  const { check, finder } = protection;
+  const again = finder && editedOpen(finder) && finder.recheck.next_at ? ` ARES is due to read it again ${formatTime(finder.recheck.next_at)}.` : '';
+  if (check.outcome === 'not_held' && !editedOpen(finder)) return `${editedSaid(check)} Closing the case won't restore the hold.${any ? '' : ' If the invoice still needs one, see Response for whether a new hold can be requested. The usual evidence and approval rules apply.'}`;
+  if (check.outcome === 'still_held') return `Ask Finance whether the change was intended. ${editedSaid(check)} ARES refuses another hold until a check finds it off hold.${again}`;
+  if (check.outcome === 'paid') return "Ask Finance whether the payment was right. A new hold can't stop it.";
+  return `Ask Finance to check the invoice in the ERP. ${editedSaid(check)} ARES refuses another hold until a check finds it off hold.${again}`;
+}
+
 function lapseStep(isOpen) {
   return isOpen ? "Ask Finance whether this change was intended, then check the invoice again in the ERP. Closing the case won't restore the hold."
     : "Closing this case didn't restore the hold. Ask Finance what should happen to this invoice next.";
@@ -910,14 +990,13 @@ function nextStep(item, obligation, protection) {
   const { forMe, any } = waitingDecision(obligation);
   const { kind, stuck } = protection;
   if (kind === 'lapsed') {
-    return `${lapseStep(isOpen)}${forMe ? ` ${actionLabel(forMe)} is also waiting for your decision.`
-      : any ? ` ${actionLabel(any)} is also waiting for another lab member.` : ''}`;
+    return `${isOpen && protection.check ? editedStep(protection, any) : lapseStep(isOpen)}${any ? ` ${waitingWords({ forMe, any }, ' also')}` : ''}`;
   }
-  const alsoWaiting = any ? ` ${actionLabel(any)} is also waiting for another lab member.` : '';
+  const alsoWaiting = any ? ` ${waitingWords({ any }, ' also')}` : '';
   if (kind === 'peer' && !forMe) return `Check why the peer invoice changed. The hold isn't confirmed after this check.${alsoWaiting}`;
   if (stuck && !forMe) return `Don't rely on the hold. Ask Finance to check the invoice.${alsoWaiting}`;
   if (any) {
-    return `${actionLabel(forMe || any)} is waiting for ${forMe ? 'your decision' : 'another lab member'}.${
+    return `${waitingWords({ forMe, any })}${
       kind === 'superseded' ? ` Another case has held this invoice since.${protection.newerNow === 'held' ? '' : " Don't rely on that hold."}`
         : stuck || ['peer', 'overdue', 'unknown', 'unchecked'].includes(kind) ? " Don't rely on the current hold until someone checks it." : ''}`;
   }
@@ -928,13 +1007,14 @@ function nextStep(item, obligation, protection) {
       unsure: "Don't rely on the newer hold until a check confirms it. Follow it up on that case." }[protection.newerNow];
   }
   if (['overdue', 'unknown', 'unchecked'].includes(kind)) return "Don't rely on the hold until a new check confirms it.";
+  if (isOpen && stoppedHold(obligation)) return `${NEVER_BEGAN} See Response for whether a new hold can be requested.`;
   return isOpen ? 'Review the evidence and choose the next step.' : 'This case is resolved.';
 }
 
 function attemptText(action) {
   const result = action.status === 'awaiting_decision' ? 'waiting for a decision' : plainText(action.status) || 'result not recorded';
   const detail = ['refused', 'declined'].includes(action.status) && action.reason && action.reason !== 'operator_declined'
-    ? ` (${plainText(action.reason)})` : '';
+    ? ` (${reasonWords(action.reason)})` : '';
   return `${actionLabel(action)} requested ${formatTime(action.requested && action.requested.at)}: ${result}${detail}`;
 }
 
@@ -1033,26 +1113,44 @@ function replyState(reply) {
   if (reply.verified && reply.reply_article) return { label: 'Verified', tone: 'ok', text: 'Found on the ticket, posted by the support account with this text.' };
   if (reply.reply_article) return { label: 'Not verified', tone: 'warn', text: `${reply.reply_article.internal ? "An internal note is on the ticket, which the customer can't see." : 'A reply is on the ticket.'} ARES couldn't confirm it as the queued customer reply.` };
   if (reply.outcome === 'refused') return { label: 'Not sent', tone: 'danger', text: `Refused${reply.detail ? ` (${plainText(reply.detail)})` : ''}.` };
+  if (!reply.outcome && reply.status === 'refused') return { label: 'Not sent', tone: 'danger', text: 'Refused before it began; nothing was sent.' };
   if (!reply.outcome && reply.status === 'queued') return { label: 'Queued', tone: 'warn', text: 'Waiting to be sent.' };
   if (!reply.outcome && ['claimed', 'begun'].includes(reply.status)) return { label: 'In progress', tone: 'warn', text: `No result yet. It may already be on the ticket, ${check}` };
   return { label: 'Result unknown', tone: 'warn', text: `It may have been sent, ${check}` };
 }
 
-function replyBlock(reply, action) {
+// Whether a refused try was followed by one for the same request that was found
+// on the ticket. The refusal stays in the history, but leaves nothing open.
+// Nothing settles a try whose result is unknown.
+function laterFound(replies, reply) {
+  return Boolean(reply.action_id) && replyState(reply).label === 'Not sent'
+    && replies.slice(replies.indexOf(reply) + 1).some((later) => later.action_id === reply.action_id && replyState(later).label === 'Verified');
+}
+
+const LATER_FOUND = ' A later try was found on the ticket.';
+
+// What was found on the ticket, and the replies that still leave a question.
+function customerTold(replies) {
+  const found = replies.filter((reply) => replyState(reply).label === 'Verified').length;
+  const before = replies.filter((reply) => laterFound(replies, reply)).length;
+  return { open: replies.filter((reply) => replyState(reply).label !== 'Verified' && !laterFound(replies, reply)),
+    said: !found ? '' : `${found === 1 ? '1 reply' : `${found} replies`} found on the ticket.${!before ? '' : before === 1 ? " 1 earlier try wasn't sent." : ` ${before} earlier tries weren't sent.`}` };
+}
+
+function replyBlock(reply, action, replies) {
   const { label, tone, text } = replyState(reply);
   const sent = reply.reply_article;
   const where = [reply.ticket_id ? `Ticket ${reply.ticket_id}` : 'Ticket not recorded', sent ? `${sent.internal ? 'note' : 'reply'} ${sent.id}` : null, sent && sent.created_at ? formatTime(sent.created_at) : null].filter(Boolean).join(', ');
   const said = (title, words) => [el('p', { class: 'row-sub', text: title }), el('blockquote', { text: words })];
   return el('div', { class: 'reply' },
     el('p', {}, el('span', { class: `pill ${tone}`, text: label }), ` ${where}`),
-    el('p', { class: 'row-sub', text }),
+    el('p', { class: 'row-sub', text: `${text}${laterFound(replies, reply) ? LATER_FOUND : ''}` }),
     action && reply.action_id !== action.action_id ? el('p', { class: 'row-sub', text: 'For a different request on this case.' }) : null,
-    reply.body ? said(reply.verified ? 'Text posted' : 'Text queued', reply.body) : null,
+    reply.body ? said(reply.verified ? 'Text posted' : label === 'Not sent' ? 'Text not sent' : 'Text queued', reply.body) : null,
     sent && sent.body && sent.body !== reply.body ? said('Text on the ticket', sent.body) : null);
 }
 
-function replySummary(obligation) {
-  const replies = repliesOf(obligation);
+function replySummary(replies) {
   if (!replies) return 'unknown';
   const counts = new Map();
   for (const reply of replies) { const { label } = replyState(reply); counts.set(label, (counts.get(label) || 0) + 1); }
@@ -1153,7 +1251,7 @@ function joinedFacts(item, obligation, all, labels = {}) {
     facts.push(...line('Hold carried out', took ? `Yes, ${formatTime(target && target.completed_at) || 'time not recorded'}`
       : resultUnknown(action, invoice) ? "Unknown. The result isn't recorded."
         : action.status === 'awaiting_decision' ? 'No. It is waiting for a decision.'
-          : `No. ${capitalize(plainText(action.status))}${action.reason && action.reason !== 'operator_declined' ? ` (${plainText(action.reason)})` : ''}.`,
+          : `No. ${capitalize(plainText(action.status))}${action.reason && action.reason !== 'operator_declined' ? ` (${reasonWords(action.reason)})` : ''}.`,
     quiet(took && by ? `ERP account ${by}.` : null)));
     if (took) {
       const { recheck, checks, confirmed, aboutPeer, gone } = holdChecks(obligation, action);
@@ -1165,13 +1263,14 @@ function joinedFacts(item, obligation, all, labels = {}) {
       if (batchRun) {
         const change = batchRun.outcome === 'conflict' ? namedChange(conflict, aboutPeer) : null;
         facts.push(...line('Latest check', `Scheduled batch check result: ${plainText(batchRun.outcome)}, ${formatTime(batchRun.checked_at)}`, quiet(batchScope(false)), quiet(change)));
-      } else facts.push(...line('Latest check', !checks.length ? 'None recorded'
+      } else facts.push(...line(protection.check && protection.finder === action ? 'Change found' : 'Latest check', !checks.length ? 'None recorded'
         : checkedInstead(action, invoice) && !conflict ? `It read ${checkedInstead(action, invoice)}, not this invoice, ${formatTime(recheck.last_checked_at)}`
         : recheck.last_result === 'held' ? `Hold in place, ${formatTime(recheck.last_checked_at)}`
           : conflict ? `${aboutPeer ? 'Hold in place, but the peer invoice changed' : gone ? 'Hold not in place' : 'The invoice changed, so the hold is no longer confirmed'}, ${formatTime(conflict.observed_at)}`
             : `${recheck.last_result === 'not_held' ? 'Hold not found' : "Couldn't tell"}, ${formatTime(recheck.last_checked_at) || 'time not recorded'}`,
       quiet(explainedBy(obligation, conflict, action.action_id) === 'release' ? 'The release through ARES had already taken it off hold.' : conflict && !aboutPeer ? `${capitalize(plainText(conflict.kind))}${conflict.appeared_at ? `, ${formatTime(conflict.appeared_at)}` : ''}.` : null)));
     }
+    if (took && protection.check) facts.push(...line('Newest check', `${capitalize(editedFound(protection.check))}, ${formatTime(protection.check.checked_at)}`, quiet(editedReadWords(protection))));
     if (took && protection.kind === 'lapsed' && protection.foundBy && protection.foundBy !== action.action_id) {
       const { conflict } = protection;
       facts.push(...line("Earlier hold's check", `${holdGone(conflict, invoice) ? 'Hold not in place' : 'The invoice changed, so the hold is no longer confirmed'}, ${formatTime(conflict.observed_at)}`,
@@ -1186,7 +1285,7 @@ function joinedFacts(item, obligation, all, labels = {}) {
   const replies = repliesOf(obligation);
   facts.push(...(!replies ? line('Customer reply', "Unknown. The replies couldn't be read.")
     : !replies.length ? line('Customer reply', 'None recorded')
-      : [el('dt', { text: replies.length === 1 ? 'Customer reply' : 'Customer replies' }), el('dd', {}, replies.map((reply) => replyBlock(reply, action)),
+      : [el('dt', { text: replies.length === 1 ? 'Customer reply' : 'Customer replies' }), el('dd', {}, replies.map((reply) => replyBlock(reply, action, replies)),
         action && !replies.some((reply) => reply.action_id === action.action_id) ? quiet('No reply is recorded for this hold.') : null)]));
   // A linked payment or a failed read is always said. "Not linked" only means something for an invoice.
   if (about || (obligation.payment || {}).state !== 'unlinked') facts.push(el('dt', { text: 'Payment' }), el('dd', {}, paymentFact(obligation.payment)));
@@ -1198,7 +1297,9 @@ function businessEffect(item, obligation, protection, about) {
   if (!obligation) return "Unknown. Don't assume payment is stopped.";
   const { kind, action } = protection;
   const conflict = protection.conflict || (action && action.recheck ? action.recheck.conflict : null);
-  const read = conflict && conflict.current_readback;
+  const later = protection.check ? editedRead(protection.finder, item.scope.native_invoice_id) : null;
+  const read = later || (conflict && conflict.current_readback);
+  const found = later ? 'at the newest check' : 'when that was found';
   if (kind === 'none' && !about) return about === null ? "Unknown. The record that opened this case couldn't be read." : "The source record doesn't assess the impact.";
   if (kind === 'none') return 'No hold from this case is stopping payment.';
   if (kind === 'released') return 'The hold no longer stops payment.';
@@ -1210,11 +1311,12 @@ function businessEffect(item, obligation, protection, about) {
   if (kind === 'peer') return `This invoice was still on hold at that check. The peer invoice was meant to stay payable${read && read.status ? `, and its status was ${read.status}` : ''}.`;
   if (kind !== 'lapsed') return "Unknown. Don't assume payment is stopped.";
   if (!read) return "Don't assume payment is stopped.";
+  if (protection.check && !later) return `Unknown. The newest check ${editedFound(protection.check)}. Don't assume payment is stopped.`;
   if (read.name !== item.scope.native_invoice_id) return `Don't assume payment of ${read.name} is stopped. That check was about ${read.name}, not this invoice.`;
   if (read.is_paid || conflict.kind === 'paid') return "The ERP shows this invoice as paid. A hold can't stop that payment now.";
   const left = outstanding(read);
-  if (read.on_hold === false) return `Nothing was holding this invoice when that was found. ${left ? `It had ${left} left to pay, so it could still be paid.` : 'It could still be paid.'}`;
-  return "The invoice still showed a hold when that was found, but its details had changed. Don't assume payment is stopped.";
+  if (read.on_hold === false) return `Nothing was holding this invoice ${found}. ${left ? `It had ${left} left to pay, so it could still be paid.` : 'It could still be paid.'}`;
+  return `The invoice still showed a hold ${found}, but its details had changed. Don't assume payment is stopped.`;
 }
 
 // An ERP read records two currencies: one for the invoice total and one for the
@@ -1237,6 +1339,26 @@ function outstanding(read) {
   return read && read.outstanding_amount > 0 ? readAmount(read, 'outstanding_amount') : '';
 }
 
+// What the newest check read, or that it read nothing.
+function editedReadWords({ check, finder }) {
+  const read = editedRead(finder, check.invoice_name) || null;
+  return read ? `Read ${whenAgo(check.observed_at)}: ${readWords(read).toLowerCase()}, last changed ${formatTime(read.modified_at)}${read.modified_by ? ` by ${read.modified_by}` : ''}.`
+    : check.readback && check.outcome === 'stale' ? `That read is from ${formatTime(check.observed_at)}. It isn't used for the invoice's current state.` : 'It has no read of this invoice to show.';
+}
+
+// The change that ended the hold's proof, beside what the invoice looked like last.
+// The newest check never replaces the first finding.
+function changeAndCheck(protection) {
+  const { conflict, check, finder } = protection;
+  const before = conflict.previous_readback;
+  const read = conflict.current_readback || {};
+  return el('dl', { class: 'facts change-check' },
+    el('dt', { text: 'Change found' }), el('dd', {}, el('p', { text: `${formatTime(conflict.observed_at)}: ${readWords(read).toLowerCase()}, changed ${formatTime(conflict.appeared_at)}${read.modified_by ? ` by ${read.modified_by}` : ''}.` }),
+      before ? readChanges(before, read).map((text) => el('p', { class: 'row-sub', text })) : null),
+    el('dt', { text: 'Newest check' }), el('dd', {}, el('p', { text: `${formatTime(check.checked_at)}: ${editedFound(check)}.` }), el('p', { class: 'row-sub', text: editedReadWords(protection) }),
+      el('p', { class: 'row-sub', text: `${recheckTiming(finder, (finder.recheck || {}).next_at)}.` })));
+}
+
 function currentStateBlock(item, obligation, all, caseState, { owner = null } = {}) {
   const protection = protectionOf(obligation, all);
   const about = aboutInvoice(obligation, latestInvoiceRead(obligation, all));
@@ -1251,6 +1373,7 @@ function currentStateBlock(item, obligation, all, caseState, { owner = null } = 
     ),
     el('p', { class: 'state-text', text: quiet ? 'No action is recorded on this case.' : protection.text }),
     protection.changedAt ? el('p', { class: 'row-sub', text: `${protection.kind === 'peer' ? 'The peer' : 'The'} invoice changed ${formatTime(protection.changedAt)}.` }) : null,
+    protection.check ? changeAndCheck(protection) : null,
     protection.newer ? el('a', { class: 'state-link', href: `#/cases/${encodeURIComponent(protection.newer.caseId)}`, text: 'Open the case with the newer hold' }) : null,
     el('dl', { class: 'facts' },
       owner ? [el('dt', { text: 'Business effect' }), el('dd', { id: 'business-effect', text: businessEffect(item, obligation, protection, about) })] : null,
@@ -1285,6 +1408,10 @@ function erpReads(obligation) {
     }
   }
   for (const { actionId, conflict } of foundChanges(obligation)) add(conflict.current_readback, conflict.observed_at, actionId, `event-found-${actionId}-${conflict.appeared_at}`, 'Read by an ARES check');
+  for (const action of obligation.actions || []) {
+    const read = editedRead(action, invoice);
+    if (read) add(read, action.recheck.edited_recheck.observed_at, action.action_id, `event-edited-${action.action_id}`, 'Read by an ARES check');
+  }
   const last = obligation.recheck && obligation.recheck.independent;
   if (last) add(last.invoice, last.finished_at, null, null, 'Read by an ARES check');
   return reads;
@@ -1319,7 +1446,7 @@ function whenAgo(iso) {
 }
 
 const REQUEST_ASKS = {
-  'bill.hold': 'Should this invoice go on hold?', 'bill.batch_hold': 'Should these invoices go on hold together?', 'bill.release': 'Should this hold be released?',
+  'bill.hold': 'Should this invoice go on hold?', 'bill.batch_hold': "This batch hold can't run. Should it be declined?", 'bill.release': 'Should this hold be released?',
 };
 
 const OPENED_BY = {
@@ -1362,6 +1489,13 @@ function questionOf(item, obligation, protection) {
     if (changed && changed !== item.scope.native_invoice_id) return [`The batch hold no longer covers ${changed}. Was that intended?`, `Hold lost on ${changed}`];
     if (conflict.kind === 'released_by_finance') return ['Finance released the hold. Was that intended?', 'Finance released the hold'];
     if (conflict.kind === 'paid') return ['This invoice was paid after the hold. Was that payment right?', 'Paid after the hold'];
+    const { check } = protection;
+    if (check) {
+      return { not_held: ['This invoice changed after the hold. The newest check found it off hold. Does it need a new hold?', 'Changed, now off hold'],
+        still_held: ['This invoice changed after the hold. The newest check found it still on hold. Does the hold still apply?', 'Changed, still on hold'],
+        paid: ['This invoice changed after the hold, then was paid. Was that payment right?', 'Changed, then paid'],
+      }[check.outcome] || [`This invoice changed after the hold. The newest check ${editedFound(check)}. Does the hold still apply?`, 'Changed, hold not known'];
+    }
     if (conflict.kind === 'edited') return ['This invoice changed after the hold. Does the hold still apply?', 'Invoice changed after the hold'];
     return ['The hold no longer matches the invoice. Was that intended?', 'Hold no longer matches'];
   }
@@ -1369,11 +1503,13 @@ function questionOf(item, obligation, protection) {
   if (kind === 'peer') return ['The peer invoice changed. Should it still be payable?', 'Peer invoice changed'];
   if (kind === 'unknown') return ['Is the hold in place? The last result is unknown.', 'Hold result unknown'];
   if (stuck) return ["The hold was placed, but a check of it didn't pass. Is it safe to rely on?", 'Hold needs a check'];
+  if (any && isBatch(any)) return ["This batch hold can't run. An operator or owner can decline it.", "Batch hold can't run"];
   if (any) return [`${actionLabel(any)} is waiting for another lab member. Who can decide it?`, `${actionLabel(any)} waiting`];
   if (kind === 'superseded') return NEWER_ASKS[protection.newerNow];
   if (kind === 'overdue') return ['The next check of this hold is late. Is it still in place?', 'Hold check is late'];
   if (kind === 'unchecked') return ['No independent check has confirmed this hold. Is it in place?', 'Hold not checked'];
   if (item.status !== 'open') return ['This case is resolved.', 'Resolved'];
+  if (['none', 'released'].includes(kind) && stoppedHold(obligation)) return ['An approved hold was stopped before it began. Is a hold still needed?', 'Hold stopped before it began'];
   if (kind === 'held') return ['The hold is in place. Is the question behind it settled?', 'Hold in place'];
   if (kind === 'released') return ['The hold was released through ARES. Is anything left to do?', 'Hold released'];
   const { operation } = (obligation.observation && obligation.observation.record) || {};
@@ -1413,7 +1549,7 @@ function checkedSoFar(item, obligation, protection, latest) {
     const { recheck, checks, confirmed } = holdChecks(obligation, action);
     const good = confirmed && !checkedInstead(action, item.scope.native_invoice_id) ? `last found the hold in place ${formatTime(recheck.last_confirmed_at)}` : 'none found the hold in place';
     lines.push(!checks.length ? 'ARES: no finished check of this hold.'
-      : `ARES: ${checks.length === 1 ? '1 finished check' : `${checks.length} finished checks`} of this hold, ${good}${kind === 'lapsed' ? `, then found the change ${formatTime(protection.at)}` : ''}.`);
+      : `ARES: ${checks.length === 1 ? '1 finished check' : `${checks.length} finished checks`} of this hold, ${good}${kind === 'lapsed' ? `, then found the change ${formatTime(protection.at)}` : ''}.${protection.check ? ` ${editedSaid(protection.check)}` : ''}`);
   }
   const found = (Array.isArray(obligation.defender_findings) ? obligation.defender_findings : [])[0];
   const said = found && Array.isArray(found.outputs) ? found.outputs[0] : null;
@@ -1421,8 +1557,8 @@ function checkedSoFar(item, obligation, protection, latest) {
     const early = kind === 'lapsed' && Date.parse(found.recorded_at) < Date.parse(protection.at);
     lines.push(`Zoltra, ${formatTime(found.recorded_at) || 'time not recorded'}: ${said.observed_behavior || said.why}${/[.!?]$/.test(said.observed_behavior || said.why) ? '' : '.'}${early ? ' That was before this change was found.' : ''}`);
   } else lines.push(`Zoltra: no statement about this ${aboutInvoice(obligation, latest) ? 'invoice' : 'case'} in the latest results.`);
-  const replies = repliesOf(obligation) || [];
-  if (replies.length && replies.every((reply) => replyState(reply).label === 'Verified')) lines.push(`Customer: ${replies.length === 1 ? '1 reply' : `${replies.length} replies`} found on the ticket.`);
+  const { said: told } = customerTold(repliesOf(obligation) || []);
+  if (told) lines.push(`Customer: ${told}`);
   return lines;
 }
 
@@ -1449,6 +1585,9 @@ function stillUnknown(obligation, protection, latest, all) {
   if (kind === 'lapsed') {
     const by = (conflict.current_readback || {}).modified_by;
     open.push(`Why the invoice changed. The ERP names ${by || 'no one'} and gives no reason.`);
+    const { check } = protection;
+    if (check && check.outcome === 'not_held') open.push("Who took the invoice off hold. The check doesn't show that.");
+    else if (check && !['still_held', 'paid'].includes(check.outcome)) open.push(`Whether the invoice is on hold. ${editedSaid(check)}`);
   }
   const unread = (all || []).filter((entry) => entry.unread && entry.org_id === obligation.org_id && entry.native_invoice_id === obligation.native_invoice_id);
   if (unread.length) open.push(`${about ? 'Whether another case holds or checked this invoice since' : 'What other cases with this ID show'}. Case ${unread.map((entry) => entry.case_id.slice(0, 8)).join(', ')} couldn't be read.`);
@@ -1456,8 +1595,11 @@ function stillUnknown(obligation, protection, latest, all) {
   if (latest) open.push(`The invoice's ERP details after ${formatTime(latest.at)}. ARES shows no newer ERP read ${where}.`, ...holdDoubt(obligation, protection, latest));
   else if (about) open.push(`The invoice's state in the ERP. ARES shows no ERP read ${where}.`);
   const replies = repliesOf(obligation);
+  const told = customerTold(replies || []);
   if (!replies) open.push("What the customer was told. The replies couldn't be read.");
-  else if (replies.some((reply) => replyState(reply).label !== 'Verified')) open.push(`What the customer was told. Replies: ${replySummary(obligation)}.`);
+  else if (told.said && told.open.length) open.push(`What else the customer was told. Other replies: ${replySummary(told.open)}.`);
+  else if (replies.length && replies.every((reply) => replyState(reply).label === 'Not sent')) open.push(`Whether anyone else updated the customer. ${replies.length === 1 ? "ARES's reply wasn't" : "ARES's replies weren't"} sent.`);
+  else if (told.open.length) open.push(`What the customer was told. Replies: ${replySummary(replies)}.`);
   if (!about) return open;
   const payment = obligation.payment || {};
   if (payment.state === 'unlinked') open.push('Whether a payment is in progress. None is linked to this case.');
@@ -1485,7 +1627,7 @@ function briefOf(item, obligation, all) {
     stake: atStake(item, obligation, latest), wait: ifYouWait(obligation, protection, latest),
     checked: checkedSoFar(item, obligation, protection, latest), unknown: stillUnknown(obligation, protection, latest, all),
     amounts: said ? amountNote(`${said.observed_behavior || ''} ${said.why || ''}`, obligation.observation && obligation.observation.record) : null,
-    recommend: `${nextStep(item, obligation, protection)}${protection.kind !== 'lapsed' && forMe ? ' Compare the request with the evidence, then approve it or decline it with a reason.' : ''}` };
+    recommend: `${nextStep(item, obligation, protection)}${protection.kind !== 'lapsed' && forMe && !isBatch(forMe) ? ' Compare the request with the evidence, then approve it or decline it with a reason.' : ''}` };
 }
 
 function caseHash(caseId, { tab, at } = {}) {
@@ -2071,7 +2213,7 @@ function lapseNotice(obligation, all) {
     el('strong', { text: peer ? 'Peer invoice changed' : protection.kind === 'lapsed' ? 'Protection lapsed' : 'Protection lapsed earlier' }),
     el('p', {
       text: `A recheck (${plainText(payload.trigger || 'due')}) found ${plainText(payload.reason) || 'a change'} at ${formatTime(payload.observed_at || lapse.recorded_at)}. Status changed from ${plainText(payload.previous_status) || 'unknown'} to ${plainText(payload.status || (obligation.effect || {}).status)}. ${peer ? 'The hold was still in place at that check.' : payload.conflict && payload.conflict.detail ? payload.conflict.detail : ''}`,
-    }));
+    }), !peer && protection.check ? el('p', { id: 'newest-check', text: `${editedSaid(protection.check)} ${editedReadWords(protection)}` }) : null);
 }
 
 // The first hold's check, in words that don't call a finished release a conflict.
@@ -2085,7 +2227,7 @@ function explainedRecheck(obligation, recheck) {
 function effectReason(obligation) {
   const { reason } = obligation.effect || {};
   const recheck = (obligation.recheck && obligation.recheck.recorded) || {};
-  return reason && !(explainedRecheck(obligation, recheck) && reason === recheck.conflict.kind) ? plainText(reason) : '';
+  return reason && !(explainedRecheck(obligation, recheck) && reason === recheck.conflict.kind) ? reasonWords(reason) : '';
 }
 
 const EVIDENCE_REFUSALS = ['approval_evidence_missing', 'approval_evidence_invalid', 'approval_target_mismatch', 'approval_revision_mismatch',
@@ -2095,8 +2237,10 @@ const EVIDENCE_REFUSALS = ['approval_evidence_missing', 'approval_evidence_inval
 // shown as stored, and a missing one is never guessed.
 function refusalStep(reason) {
   if (!reason) return "The action was refused, but no reason is recorded. Review the case before you act, and don't assume the cause.";
+  if (reason === 'authority_changed') return `${NEVER_BEGAN} Check the new evidence before anyone asks again.`;
   const why = `The action was refused. Reason: ${plainText(reason)}.`;
   if (reason.startsWith('grant_')) return `${why} Check Authority for what is allowed now.`;
+  if (reason === 'connector_scope_unavailable') return `${why} ${NO_BATCH}`;
   if (EVIDENCE_REFUSALS.includes(reason)) return `${why} Check the evidence against the current invoice.`;
   return `${why} Check that before you choose the next step.`;
 }
@@ -2117,11 +2261,10 @@ function nextDecisionText(obligation, all) {
   }
   if (waiting) {
     const mine = waiting.requested && state.me && waiting.requested.by === state.me.principal_id;
-    const wider = waiting.request && waiting.request.capability === 'bill.batch_hold';
-    const label = wider ? 'Batch hold request' : 'Request';
+    if (isBatch(waiting)) return `This batch hold can't run. ${state.me.can_write ? 'Decline it with a reason.' : 'An operator or owner can decline it.'}`;
     return mine || !state.me.can_write
-      ? `${label} needs a decision from another lab member.`
-      : `${label} needs your decision. Approve it once or decline with a reason.`;
+      ? 'Request needs a decision from another lab member.'
+      : 'Request needs your decision. Approve it once or decline with a reason.';
   }
   if (effect.status === 'needs_investigation') {
     const { kind } = protectionOf(obligation, all);
@@ -2143,7 +2286,7 @@ function recheckTiming(action, at) {
   if (!action || !at) return 'No check is scheduled';
   const hold = Boolean(action.request) && ['bill.hold', 'bill.batch_hold'].includes(action.request.capability);
   const took = (action.targets || []).some((target) => target.after && ['held', 'held_from_readback', 'released', 'released_from_readback'].includes(target.outcome));
-  if (hold && took && ['executed', 'partial'].includes(action.status)) return `Next due ${formatTime(at)}`;
+  if (hold && took && (['executed', 'partial'].includes(action.status) || editedOpen(action))) return `Next due ${formatTime(at)}`;
   if (hold && ['awaiting_decision', 'requested', 'dispatching'].includes(action.status)) return `Proposed for ${formatTime(at)}, only if the hold takes effect`;
   return 'No check is scheduled';
 }
@@ -2163,28 +2306,39 @@ function obligationDetail(obligation, all) {
     ? `independent check ${independent.confirmed ? 'confirmed' : plainText(independent.outcome)}${independent.reader_user_id ? ` by ${independent.reader_user_id}` : ' (checker not recorded)'}`
     : 'no independent check recorded';
   const latestRun = runs.length ? runs[runs.length - 1] : null;
-  const latestFound = latestRun && runFound(latestRun, isBatch((obligation.actions || []).find((action) => action.action_id === latestRun.action_id)));
-  const { kind: protectionKind, conflict: loss } = protectionOf(obligation, all);
+  const latestAgain = latestRun && editedRun(latestRun, (obligation.actions || []).find((action) => action.action_id === latestRun.action_id));
+  const latestFound = latestRun && !latestAgain && runFound(latestRun, isBatch((obligation.actions || []).find((action) => action.action_id === latestRun.action_id)));
+  const { kind: protectionKind, conflict: loss, check: protectionCheck, finder } = protectionOf(obligation, all);
   const lostRead = protectionKind === 'lapsed' && (loss.current_readback || {}).name === obligation.native_invoice_id
     && !(independent && Date.parse(independent.finished_at) >= Date.parse(loss.observed_at)) ? loss.current_readback : null;
-  const currentInvoice = lostRead || (independent && independent.invoice)
+  const currentInvoice = (protectionCheck && editedRead(finder, obligation.native_invoice_id)) || lostRead || (independent && independent.invoice)
     || (conflict && conflict.current_readback) || null;
   const about = aboutInvoice(obligation, latestInvoiceRead(obligation, all));
+  const primary = (obligation.actions || []).find((action) => action.action_id === obligation.primary_action_id) || null;
+  const readOn = (at) => (at ? ` Read ${whenAgo(at)}.` : " When it was read isn't recorded.");
+  const peerRead = peer.after || peer.before || null;
+  const laterPeer = independent && independent.peer && (!peerRead || Date.parse(independent.peer.observed_at) > Date.parse(peerRead.observed_at)) ? independent.peer : null;
+  const paused = primary ? pauseWords(primary, state.casePauses) : '';
+  const replies = repliesOf(obligation);
+  const told = customerTold(replies || []);
   const detail = el('dl', { class: 'kv' },
     el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
     el('dt', { text: 'Zoltra\'s finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
       amountNote(`${finding.observed_behavior || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record)),
     el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)}${decision.principal_id ? ` by ${memberName(decision.principal_id)}` : ''}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
     el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effectReason(obligation) ? `, ${effectReason(obligation)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
-    about ? [el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
-    el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}` : 'Not confirmed yet' }),
-    currentInvoice ? el('dt', { text: 'Invoice now' }) : null,
-    currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(currentInvoice, 'outstanding_amount')}` }) : null,
-    el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}` : 'Not checked yet' }),
+    about ? [el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${effect.impact.recorded_at ? `Recorded ${whenAgo(effect.impact.recorded_at)}` : "When it was recorded isn't known"}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
+    paused ? [el('dt', { text: 'Pause' }), el('dd', { text: paused })] : null,
+    primary && primary.request ? [el('dt', { text: 'Cost' }), el('dd', { text: (effect.impact && effect.impact.summary) || primary.request.impact || 'Not recorded' }),
+      el('dt', { text: 'How to undo it' }), el('dd', { text: primary.request.undo || 'Not recorded' })] : null,
+    el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}.${readOn(after.observed_at)}` : 'Not confirmed yet' }),
+    currentInvoice ? el('dt', { text: 'Invoice at the latest check' }) : null,
+    currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(currentInvoice, 'outstanding_amount')}.${readOn(currentInvoice.observed_at)}` }) : null,
+    el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}.${readOn((peerRead || {}).observed_at)}${laterPeer ? ` At the latest check: ${readWords(laterPeer).toLowerCase()}.${readOn(laterPeer.observed_at)}` : ''}` : 'Not checked yet' }),
     el('dt', { text: 'Recheck' }), el('dd', { text: `${explainedRecheck(obligation, recorded) || plainText(recorded.last_result) || 'not run'}${conflict && !explainedRecheck(obligation, recorded) ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${effect.status ? ` - ${recheckTiming((obligation.actions || []).find((action) => action.action_id === obligation.primary_action_id), recorded.next_at)}` : ''}` }),
-    el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}.` : 'None recorded yet' }),
+    el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestAgain ? `read the invoice again after the change, ${formatTime(latestRun.recorded_at)}` : `${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}`}.` : 'None recorded yet' }),
     ] : null,
-    el('dt', { text: 'Customer replies' }), el('dd', { text: `${capitalize(replySummary(obligation))}. What the records show, above, lists each one.` }),
+    el('dt', { text: 'Customer replies' }), el('dd', { text: `${!told.said ? `${capitalize(replySummary(replies))}.` : `${told.said}${told.open.length ? ` Others: ${replySummary(told.open)}.` : ''}`} Summary lists each one.` }),
   );
   return el('div', { class: 'obligation-detail' }, lapseNotice(obligation, all), detail);
 }
@@ -2393,8 +2547,8 @@ function shiftChecksSection(obligations, handoffs) {
   const due = [
     ...obligations.flatMap((entry) => {
       const { kind, action } = protectionOf(entry, obligations);
-      const next = ['held', 'overdue'].includes(kind) && action.recheck ? action.recheck.next_at : null;
-      return next ? [{ at: next, text: `Hold on ${entry.native_invoice_id}`, sub: `ARES check · case ${entry.case_id.slice(0, 8)}`, caseId: entry.case_id }] : [];
+      const next = (['held', 'overdue'].includes(kind) || (kind === 'lapsed' && editedOpen(action))) && action.recheck ? action.recheck.next_at : null;
+      return next ? [{ at: next, text: `${kind === 'lapsed' ? 'Changed invoice' : 'Hold on'} ${entry.native_invoice_id}`, sub: `ARES check · case ${entry.case_id.slice(0, 8)}`, caseId: entry.case_id }] : [];
     }),
     ...(handoffs || []).slice(0, 5).flatMap((handoff) => (handoff.next_checks || []).filter((check) => check.owner_principal_id === state.me.principal_id)
       .map((check) => ({ at: check.due_at, text: check.summary, sub: `From a handoff, yours · case ${check.case_id.slice(0, 8)} · ARES doesn't record if it was done`, caseId: check.case_id }))),
@@ -2531,7 +2685,7 @@ async function renderShiftView(token) {
 // ---------- Actions ----------
 // Every request ARES stores, by case. What each one did is its own history. The
 // invoice's newest read is shown beside it and may come from another action.
-function obligationSection(obligations) {
+function obligationSection(obligations, pauses = null) {
   const list = obligations.flatMap((obligation) => (obligation.actions || []).filter((action) => action.request).map((action) => ({ obligation, action })))
     .sort((a, b) => requestedAt(b.action) - requestedAt(a.action));
   const line = ({ obligation, action }) => {
@@ -2540,11 +2694,11 @@ function obligationSection(obligations) {
     const { recheck, confirmed } = holdChecks(obligation, action);
     const did = tookEffect(action, invoice) ? 'Hold carried out' : wasReleased(action, invoice) ? 'Hold released' : resultUnknown(action, invoice) ? 'Result unknown' : capitalize(plainText(action.status));
     const found = !isHold(action) || !tookEffect(action, invoice) ? null
-      : recheck.conflict ? `Its last check found a change ${formatTime(recheck.conflict.observed_at)}.` : confirmed ? `Its last good check was ${formatTime(recheck.last_confirmed_at)}.` : 'No independent check has confirmed it.';
+      : recheck.conflict ? `${editedCheck(action, invoice) ? 'A' : 'Its last'} check found a change ${formatTime(recheck.conflict.observed_at)}.${editedCheck(action, invoice) ? ` ${editedSaid(editedCheck(action, invoice))}` : ''}` : confirmed ? `Its last good check was ${formatTime(recheck.last_confirmed_at)}.` : 'No independent check has confirmed it.';
     return row([
       el('a', { id: `action-${action.action_id}`, class: 'row-title', href: caseHash(obligation.case_id, { tab: 'timeline', at: `event-asked-${action.action_id}` }), text: `${actionLabel(action)} on ${invoice}` }),
       el('p', { class: 'row-sub', text: `${obligation.org_id} · case ${obligation.case_id.slice(0, 8)} · owner ${obligation.owner_display_name} · requested ${formatTime((action.requested || {}).at || action.created_at)}` }),
-      el('p', { class: 'row-line', text: `${did}.${['refused', 'declined'].includes(action.status) && action.reason && action.reason !== 'operator_declined' ? ` Reason: ${plainText(action.reason)}.` : ''}${found ? ` ${found}` : ''}` }),
+      el('p', { class: 'row-line', text: `${did}.${['refused', 'declined'].includes(action.status) && action.reason && action.reason !== 'operator_declined' ? ` Reason: ${reasonWords(action.reason)}.` : ''}${pauseWords(action, pauses) ? ` ${pauseWords(action, pauses)}` : ''}${found ? ` ${found}` : ''}` }),
       el('p', { class: 'row-sub', text: latest ? `Newest read of this invoice, from any case: ${readWords(latest.read).toLowerCase()}, ${whenAgo(latest.at)}.` : 'No ERP read of this invoice is recorded.' }),
     ], el('span', { class: `pill ${action.status === 'awaiting_decision' ? 'warn' : ''}`, text: action.status === 'awaiting_decision' ? 'Waiting for a decision' : did }));
   };
@@ -2556,12 +2710,14 @@ function obligationSection(obligations) {
 }
 
 async function renderActionsView(token) {
-  const result = await api('/api/v1/obligations');
+  const quietly = (path) => api(path, { quiet: true }).catch(() => ({ ok: false }));
+  const [result, paused, members] = await Promise.all([api('/api/v1/obligations'), quietly('/api/v1/pauses'), quietly('/api/v1/members')]);
   if (token !== state.renderToken) return null;
+  state.caseMembers = members.ok && members.data && Array.isArray(members.data.members) ? members.data.members : null;
   if (!result.ok || !Array.isArray(result.data.obligations)) throw new Error(errorMessage(result, "Actions couldn't be loaded."));
   return el('div', { class: 'stack' },
     el('div', { class: 'heading' }, el('h1', { text: 'Actions' }), el('p', { text: 'Holds and releases requested on any case, and what their own checks found.' })),
-    obligationSection(result.data.obligations));
+    obligationSection(result.data.obligations, paused.ok ? paused.data : null));
 }
 
 // ---------- Queue: list and preview ----------
@@ -3811,32 +3967,192 @@ function watchArrivals() {
   window.addEventListener('storage', (event) => { if (state.me && [PERSON_KEY, `${VISITS_KEY}|${seenOwner()}`].includes(event.key)) syncVisits(); });
 }
 
+// The server uses the approval recorded last, whichever version of the invoice it is for.
 function laterApproval(candidate, current) {
   if (!current) return true;
-  const a = String(candidate.evidence && candidate.evidence.invoice_revision || '');
-  const b = String(current.evidence && current.evidence.invoice_revision || '');
-  if (a !== b) return a > b;
-  return String(candidate.recorded_at || '') > String(current.recorded_at || '');
+  const [a, b] = [Date.parse(candidate.recorded_at) || 0, Date.parse(current.recorded_at) || 0];
+  return a === b ? String(candidate.approval_ref) > String(current.approval_ref) : a > b;
 }
 
-function latestInvoiceApproval(approvals, item) {
+function latestInvoiceApproval(approvals, orgId, invoice) {
   let best = null;
   for (const entry of Array.isArray(approvals) ? approvals : []) {
-    if (!entry.evidence || entry.org_id !== item.scope.org_id) continue;
-    if (entry.evidence.invoice_name !== item.scope.native_invoice_id) continue;
+    if (!entry.evidence || !entry.decision || entry.org_id !== orgId || entry.evidence.invoice_name !== invoice) continue;
     if (laterApproval(entry, best)) best = entry;
   }
   return best;
 }
 
-function distinctApprovalsByInvoice(approvals, orgId) {
-  const byInvoice = new Map();
-  for (const entry of Array.isArray(approvals) ? approvals : []) {
-    if (!entry.evidence || entry.org_id !== orgId) continue;
-    const name = entry.evidence.invoice_name;
-    if (laterApproval(entry, byInvoice.get(name) || null)) byInvoice.set(name, entry);
+// ---------- Whether a hold can be requested ----------
+// The server refuses a second hold on an invoice, from any case, until the first
+// was refused, declined or proven released. The page shows what is in the way, and
+// reads this again just before sending.
+// Proven means the same here as on the server: Finance took this hold off, or a
+// confirmed release through ARES names it, or the newest check of an edited invoice
+// found it off hold. A paid invoice proves none of these.
+function holdFreed(action, invoice, actions) {
+  const { conflict } = action.recheck || {};
+  if (action.status === 'needs_investigation' && conflict && conflict.kind === 'released_by_finance'
+    && (conflict.current_readback || {}).name === invoice) return true;
+  if (editedCleared(action, invoice)) return true;
+  return actions.some((entry) => wasReleased(entry, invoice) && entry.status === 'executed'
+    && entry.request.hold_action_id === action.action_id && Boolean(entry.release) && entry.release.confirmed === true);
+}
+
+function holdsOn(invoice, orgId, all) {
+  const cases = (all || []).filter((entry) => entry.org_id === orgId);
+  const actions = cases.flatMap((entry) => entry.actions || []);
+  return cases.flatMap((entry) => {
+    const holds = (entry.actions || []).filter((action) => isHold(action) && holdNames(action).includes(invoice));
+    if (!holds.length) return [];
+    const found = holds.filter((action) => action.status === 'awaiting_decision').map((action) => ({ kind: 'waiting', action, caseId: entry.case_id }));
+    const protection = protectionOf({ ...entry, native_invoice_id: invoice }, all);
+    const read = editedRead(protection.finder, invoice) || (protection.conflict || {}).current_readback;
+    const freed = Boolean(protection.action) && holdFreed(protection.action, invoice, actions);
+    if (protection.kind === 'unknown') found.push({ kind: 'unknown', action: protection.action, caseId: entry.case_id, text: protection.text });
+    else if (['held', 'unchecked', 'overdue', 'peer'].includes(protection.kind)
+      || (protection.kind === 'lapsed' && !freed && !(read && read.name === invoice && read.on_hold === false))) found.push({ kind: 'active', action: protection.action, caseId: entry.case_id });
+    else {
+      const counted = holds.filter((action) => !['awaiting_decision', 'refused', 'declined'].includes(action.status) && !holdFreed(action, invoice, actions)).at(-1);
+      if (counted) found.push({ kind: 'counted', action: counted, caseId: entry.case_id });
+    }
+    return found;
+  });
+}
+
+function holdFoundText({ kind, action, text }, invoice) {
+  const check = editedCheck(action, invoice);
+  if (check && ['active', 'counted'].includes(kind)) {
+    const { next_at: next } = action.recheck;
+    return `ARES still counts the hold on ${invoice} requested ${formatTime((action.requested || {}).at || action.created_at)}, because the invoice was edited after it. ${editedSaid(check)} ARES recorded: ${check.detail} ${check.outcome === 'paid' ? "A hold can't stop a payment already made." : `New hold requests are refused until a check finds the invoice off hold.${editedOpen(action) && next ? ` Next check due ${formatTime(next)}.` : ''}`}`;
   }
-  return [...byInvoice.values()];
+  if (kind === 'waiting') return `A ${isBatch(action) ? `batch hold that includes ${invoice}` : `hold on ${invoice}`} is already waiting for a decision. ${memberName((action.requested || {}).by)} asked for it ${formatTime((action.requested || {}).at || action.created_at)}.${isBatch(action) ? " It can't run, so it has to be declined first." : ''}`;
+  if (kind === 'active') return `ARES placed a hold on ${invoice} ${formatTime((targetOf(action, invoice) || {}).completed_at)}, and nothing shows that it was lifted.`;
+  if (kind === 'counted') return `ARES still counts the hold on ${invoice} requested ${formatTime((action.requested || {}).at || action.created_at)}, because no check or release proves that hold was taken off. It refuses new hold requests for this invoice until one does.`;
+  return `${text} Find out what happened to ${invoice} before another hold is requested.`;
+}
+
+// Why the server would refuse a hold over its evidence, or ''. With a revision,
+// this is about a request that already names one.
+function evidenceGap(approval, latest, revision) {
+  const read = (latest && latest.read) || null;
+  if (read && read.is_paid) return `The newest read shows this invoice is paid. Read ${whenAgo(latest.at)}.`;
+  if (!approval) return 'No approval evidence is recorded for this invoice.';
+  const { evidence } = approval;
+  if (revision && evidence.invoice_revision !== revision) return `The request is for the invoice as last changed ${formatTime(revision)}. The approval evidence is now for the version changed ${formatTime(evidence.invoice_revision)}.`;
+  if (read && laterChange(read.modified_at, evidence.invoice_revision)) return `The approval evidence is out of date. It is for the invoice as last changed ${formatTime(evidence.invoice_revision)}, and the invoice changed again ${formatTime(read.modified_at)}.`;
+  if (evidence.source_health !== 'healthy') return 'The source of the approval evidence was not healthy when it was recorded.';
+  if (evidence.protected_label) return 'The approval evidence says this invoice is protected.';
+  if (evidence.owner_ambiguous) return "The approval evidence doesn't say clearly who owns this invoice.";
+  if (read && evidence.approved_payee === read.supplier && evidence.approved_bill_no === read.bill_no) return 'The approval evidence matches the invoice, so there is no difference to hold it for.';
+  return '';
+}
+
+// The one grant the server would go by: the newest that names this invoice, even
+// if it has ended. It never falls back to an older grant or to a person.
+function grantsNaming(read, target) {
+  return ((read && read.grants) || []).filter((grant) => (grant.allowed_targets || []).includes(target))
+    .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || (a.grant_id < b.grant_id ? 1 : -1));
+}
+
+const GRANT_OVER = {
+  expired: (grant) => `ended ${whenAgo(grant.valid_until)}`, revoked: () => 'was revoked', not_yet_valid: (grant) => `doesn't start until ${formatTime(grant.valid_from)}`,
+};
+
+function holdRoute(item, read, latest, approval) {
+  if (!read || read.failed) return { block: "Grants and pauses couldn't be loaded, so this page can't tell what would happen to a request. Refresh to try again." };
+  const grant = grantsNaming(read, targetRef(item)).find((entry) => entry.action === 'bill.hold' && entry.org_id === item.scope.org_id) || null;
+  if (!grant) return { grant: null, block: '' };
+  const say = (block) => ({ grant, block });
+  const pauses = read.pauses || {};
+  const local = (pauses.cases || []).find((entry) => entry.case_id === item.case_id);
+  const pause = local || pauses.global;
+  if (pause) return say(`${local ? 'This case' : 'The lab'} was paused by ${byName(pause.paused_by)} ${formatTime(pause.paused_at)}. Grant ${grant.grant_id} names this invoice, and ARES refuses holds that go through a grant during a pause.`);
+  if (!grantState(grant, read).live) {
+    const over = GRANT_OVER[grant.effective_state];
+    return say(`Grant ${grant.grant_id} names this invoice and ${over ? over(grant) : "ARES can't confirm what it allows"}. ARES would check a new hold against that grant and refuse it, without asking a person. Only an owner can record a new grant, and this page has no control for that.`);
+  }
+  if (latest && latest.read.outstanding_amount > grant.limit.max_amount) return say(`Grant ${grant.grant_id} covers up to ${grant.limit.max_amount} ${grant.limit.currency}. This invoice has more left to pay, so ARES would refuse the hold.`);
+  if (approval && approval.evidence.invoice_class !== grant.invoice_class) return say(`Grant ${grant.grant_id} covers ${plainText(grant.invoice_class)} only, and the approval evidence says ${plainText(approval.evidence.invoice_class)}.`);
+  return say('');
+}
+
+// What stops any new hold here, what stops only a single one, and who would decide.
+function holdOffer(item, all, approvals, read) {
+  const { org_id: org, native_invoice_id: invoice } = item.scope;
+  const latest = latestInvoiceRead({ case_id: null, org_id: org, native_invoice_id: invoice }, all);
+  const approval = latestInvoiceApproval(approvals, org, invoice);
+  const found = holdsOn(invoice, org, all);
+  const stops = found.map((entry) => ({ text: holdFoundText(entry, invoice), caseId: entry.caseId }));
+  if (!all) stops.push({ text: "Holds and requests couldn't be loaded, so this page can't tell if one is already waiting. Refresh to try again." });
+  if (!found.length && latest && latest.read.on_hold) stops.push({ text: `The newest read shows this invoice already on hold. Read ${whenAgo(latest.at)}.` });
+  if (!approvals) stops.push({ text: "Approval evidence couldn't be loaded. Refresh to try again." });
+  // While a hold is in place, its own change makes the evidence older. That is expected.
+  const gap = approvals && approval && !found.length && !(latest && latest.read.on_hold) ? evidenceGap(approval, latest) : '';
+  if (gap) stops.push({ text: `${gap}${latest && latest.read.is_paid ? '' : ' New evidence has to be recorded before a hold can be requested.'}` });
+  const route = holdRoute(item, read, latest, approval);
+  return { approval, stops, grant: route.grant || null, grantStop: route.block,
+    key: approval ? [approval.approval_ref, approval.evidence.invoice_revision, route.grant ? `${route.grant.grant_id} ${route.grant.revision}` : 'person'].join('|') : '' };
+}
+
+// Read again just before sending. Someone may have asked for the same hold since
+// this page loaded, or the evidence or grant behind it may have changed.
+async function holdStillOpen(item, shown) {
+  const [stored, evidence, authority] = await Promise.all(['/api/v1/obligations', '/api/v1/approvals', '/api/v1/authority'].map((path) => api(path).catch(() => ({ ok: false }))));
+  const all = stored.ok && stored.data && Array.isArray(stored.data.obligations) ? stored.data.obligations : null;
+  const approvals = evidence.ok && evidence.data && Array.isArray(evidence.data.approvals) ? evidence.data.approvals : null;
+  const read = authorityOf(authority);
+  if (!all || !approvals || !read) return "ARES couldn't check for another hold, so nothing was sent. What you typed is kept. Try again.";
+  const now = holdOffer(item, all, approvals, read);
+  if (now.stops.length || now.grantStop || now.key !== shown.key) return 'Something changed after this page loaded, so nothing was sent. What you typed is kept. Review Response before you try again.';
+  return '';
+}
+
+async function askForHold(form, item, offer, ask) {
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  setNotice(null);
+  button.disabled = true;
+  const asked = window.location.hash;
+  const stop = await holdStillOpen(item, offer);
+  if (stop) { setNotice(stop, 'error'); await rerender(); } else await ask();
+  // The form is far down the page and the result is at the top.
+  const notice = document.getElementById('notice');
+  if (window.location.hash === asked && !notice.hidden) notice.scrollIntoView({ block: 'center' });
+}
+
+const EXPIRY_WORDS = { stop_new_holds_keep_applied_hold_until_released: 'ARES starts no new holds under it. A hold already in place stays until someone releases it.' };
+
+function grantTerms(grant) {
+  const words = (value) => value || 'Not recorded';
+  return [
+    ['Cost', words(grant.allowed_impact)], ['How to undo it', words(grant.reversal)],
+    ['End date', formatTime(grant.valid_until) || 'Not recorded'],
+    ['When it ends', EXPIRY_WORDS[grant.expiry_behavior] || capitalize(plainText(grant.expiry_behavior)) || 'Not recorded'],
+  ];
+}
+
+// The hosted server refuses every batch hold after approval, so the page offers
+// neither the request nor the approval. A waiting one can still be declined.
+const NO_BATCH = 'Batch holds are not available. ARES carries out a hold on one invoice at a time.';
+
+// What approving a waiting hold would run into now. The server has the last word.
+function holdDoubts(action, item, all, approvals) {
+  if (!isHold(action)) return [];
+  const org = item.scope.org_id;
+  if (isBatch(action)) return [`${NO_BATCH} This request can't be approved. Decline it to free its invoices for single holds.`];
+  const doubts = [];
+  for (const name of holdNames(action)) {
+    const at = (action.request.target_revisions || []).find((entry) => entry.invoice_name === name);
+    const others = holdsOn(name, org, all).filter((entry) => !(entry.kind === 'waiting' && entry.action.action_id === action.action_id));
+    const latest = latestInvoiceRead({ case_id: null, org_id: org, native_invoice_id: name }, all);
+    for (const entry of others) doubts.push(entry.kind === 'waiting' ? `Another request to hold ${name} is waiting too. Only one of them is needed.` : holdFoundText(entry, name));
+    if (!others.some((entry) => entry.kind !== 'waiting') && approvals) {
+      const gap = evidenceGap(latestInvoiceApproval(approvals, org, name), latest, at && at.expected_revision);
+      if (gap) doubts.push(`${gap} ARES would refuse this hold if it were approved now.`);
+    }
+  }
+  return doubts;
 }
 
 function actionLabel(action) {
@@ -3856,6 +4172,25 @@ function memberName(id) {
   if (state.me && id === state.me.principal_id) return 'You';
   const member = (state.caseMembers || []).find((entry) => entry.principal_id === id);
   return (member && member.display_name) || id || 'Not recorded';
+}
+
+// The same name inside a sentence.
+function byName(id) {
+  const name = memberName(id);
+  return name === 'You' ? 'you' : id ? name : 'someone not recorded';
+}
+
+// The server keeps who paused, and when, in the refusal's own sentence. What
+// stopped a request then is separate from whether anything is paused now.
+function pauseWords(action, pauses) {
+  const { code, detail } = action.refused || {};
+  if (!['global_paused', 'case_paused'].includes(code)) return '';
+  const [, at, by] = /^Paused at (\S+) by ([^;]+);/.exec(detail || '') || [];
+  const lab = code === 'global_paused';
+  const what = lab ? 'The lab' : 'This case';
+  const now = pauses ? (lab ? pauses.global : (pauses.cases || []).find((entry) => entry.case_id === action.case_id)) || null : undefined;
+  return `${at ? `${what} was paused by ${byName(by)} ${formatTime(at)}.` : "Who paused it isn't recorded."} ${now === undefined ? "Whether it is paused now couldn't be read."
+    : !now ? `${what} isn't paused now.` : now.paused_at === at ? 'That pause is still on.' : `${what} is paused again now, by ${byName(now.paused_by)} ${formatTime(now.paused_at)}.`}`;
 }
 
 // What the choice does, before the buttons. The wording is the requester's own.
@@ -3884,14 +4219,14 @@ function requestFacts(action) {
   ];
 }
 
-function decisionSheet(action, item, drafts) {
+function decisionSheet(action, item, drafts, doubts = []) {
   const mine = action.requested && state.me && action.requested.by === state.me.principal_id;
-  const wider = action.request && action.request.capability === 'bill.batch_hold';
+  const batch = isBatch(action);
   const draft = decisionDraft(action, drafts);
   const reasonId = `decision-reason-${action.action_id}`;
   const textarea = el('textarea', {
     id: reasonId, maxlength: '400',
-    placeholder: wider ? 'Reason for approving or declining the batch hold' : 'Reason for your decision',
+    placeholder: batch ? 'Reason for declining the batch hold' : 'Reason for your decision',
     'aria-label': 'Decision reason',
   });
   textarea.value = draft && typeof draft.body.reason === 'string' ? draft.body.reason : '';
@@ -3912,16 +4247,18 @@ function decisionSheet(action, item, drafts) {
     statement(requestFacts(action)),
     el('p', { class: 'hint', text: 'Why, what it does, cost and undo are in the requester\'s words.' }),
     el('p', { class: 'hint', text: 'The request stays pending until someone decides.' }),
+    ...doubts.map((text) => el('p', { class: 'fact-note', text })),
   ];
   if (state.me.can_write && !Array.isArray(drafts)) {
     parts.push(el('p', { class: 'hint', text: "Your saved draft couldn't be loaded. Refresh before you write." }));
   }
-  if (state.me.can_write && !mine) {
+  // The server lets a person decline their own request, but never approve it.
+  if (state.me.can_write && (!mine || batch)) {
     parts.push(el('label', { for: reasonId, text: 'Decision reason' }));
     parts.push(textarea);
     parts.push(draftNote(local, 'request', { savedText }));
     parts.push(el('div', { class: 'decision-actions' },
-      el('button', { class: 'button', type: 'button', text: 'Approve once', onclick: () => { decide('approve'); } }),
+      batch ? null : el('button', { class: 'button', type: 'button', text: 'Approve once', onclick: () => { decide('approve'); } }),
       el('button', { class: 'button danger', type: 'button', text: 'Decline with reason', onclick: () => { decide('decline'); } }),
       el('button', { class: 'button secondary', type: 'button', text: 'Save draft', onclick: () => { void saveDecisionDraft(action, textarea.value, local); } }),
       draft ? el('span', { class: 'hint', text: `Draft saved, revision ${draft.draft_revision}${draft.object_changed ? ', request changed since' : ''}` }) : null,
@@ -3938,7 +4275,7 @@ function decisionSheet(action, item, drafts) {
       ));
     }
   } else {
-    parts.push(el('p', { class: 'empty', text: 'Your role is read only. An operator or owner can decide.' }));
+    parts.push(el('p', { class: 'empty', text: `Your role is read only. An operator or owner can ${batch ? 'decline it' : 'decide'}.` }));
   }
   return el('div', { id: `decide-${action.action_id}`, class: 'decision-sheet', tabindex: '-1' }, parts);
 }
@@ -3973,6 +4310,10 @@ async function saveDecisionDraft(action, text, local) {
 
 async function decideAction(action, decision, reason) {
   setNotice(null);
+  if (decision === 'approve' && isBatch(action)) {
+    setNotice(`${NO_BATCH} Nothing was sent.`, 'error');
+    return;
+  }
   const trimmed = String(reason || '').trim();
   if (!trimmed) {
     setNotice(ERRORS.invalid_action_decision, 'error');
@@ -4028,44 +4369,6 @@ async function approveAction(action) {
   await decideAction(action, 'approve', 'Approved once pending native connector execution and independent readback.');
 }
 
-function widerRequestForm(item, firstApproval, approvals) {
-  const peerNames = distinctApprovalsByInvoice(approvals, item.scope.org_id)
-    .map((entry) => entry.evidence.invoice_name)
-    .filter((name) => name !== item.scope.native_invoice_id);
-  const peerDefault = peerNames[0] || '';
-  const started = draftsFor(item.case_id).some((entry) => entry.ref === 'batch-hold');
-  return el('details', { class: 'decision-sheet', open: started ? 'open' : undefined },
-    el('summary', { text: 'Request a batch hold' }),
-    el('form', {
-      class: 'form',
-      onsubmit: (event) => {
-        event.preventDefault();
-        const secondName = event.currentTarget.elements.second_name.value.trim();
-        const secondRevision = event.currentTarget.elements.second_revision.value.trim();
-        const peerName = event.currentTarget.elements.peer_name.value.trim();
-        if (!secondName || !secondRevision || !peerName) {
-          setNotice('Enter the second invoice, its revision and a peer invoice.', 'error');
-          return;
-        }
-        if (secondName === item.scope.native_invoice_id || peerName === secondName || peerName === item.scope.native_invoice_id) {
-          setNotice('Use three different invoices: two to hold and one peer.', 'error');
-          return;
-        }
-        void requestWiderHold(item, firstApproval, secondName, secondRevision, peerName);
-      },
-    },
-    el('label', { for: 'wider-second', text: 'Second invoice to hold' }),
-    draftField(el('input', { id: 'wider-second', name: 'second_name', maxlength: '140', required: 'required', placeholder: 'Invoice with the same changed payee' }), { scope: item.case_id, kind: 'second invoice', ref: 'batch-hold' }),
-    el('label', { for: 'wider-second-revision', text: 'Second invoice revision' }),
-    draftField(el('input', { id: 'wider-second-revision', name: 'second_revision', maxlength: '120', required: 'required', value: firstApproval.evidence.invoice_revision }), { scope: item.case_id, kind: 'second invoice revision', ref: 'batch-hold' }),
-    el('label', { for: 'wider-peer', text: 'Peer invoice' }),
-    draftField(el('input', { id: 'wider-peer', name: 'peer_name', maxlength: '140', required: 'required', value: peerDefault, placeholder: 'Invoice that must stay payable' }), { scope: item.case_id, kind: 'batch peer invoice', ref: 'batch-hold' }),
-    el('p', { class: 'hint', text: 'Another operator must approve this before the hold is placed.' }),
-    el('div', { class: 'actions' }, el('button', { class: 'button secondary', type: 'submit', text: 'Request batch hold' })),
-    ),
-  );
-}
-
 const REQUEST_FIELDS = ['expected_case_revision', 'capability', 'target_ref', 'peer_ref', 'expected_target_revision',
   'purpose', 'expected_effect', 'impact', 'undo', 'no_reply', 'recheck_at'];
 const sentRequests = new Map();
@@ -4076,8 +4379,8 @@ function requestRecorded(view, caseId, sent) {
   const stored = view && view.request;
   if (!stored || !state.me || !view.action_id || typeof view.status !== 'string' || view.case_id !== caseId || stored.case_id !== caseId
     || !view.requested || view.requested.by !== state.me.principal_id || stored.hold_action_id) return false;
-  const names = sent.target_names || [afterRef(sent.target_ref)];
-  const revisions = sent.target_revisions || [{ invoice_name: names[0], expected_revision: sent.expected_target_revision }];
+  const names = [afterRef(sent.target_ref)];
+  const revisions = [{ invoice_name: names[0], expected_revision: sent.expected_target_revision }];
   const same = (list, want, equal) => Array.isArray(list) && list.length === want.length && want.every((entry, index) => equal(list[index], entry));
   return REQUEST_FIELDS.every((name) => stored[name] === sent[name])
     && same(stored.target_names, names, (one, two) => one === two)
@@ -4104,43 +4407,62 @@ function requestSaid(label, view) {
   if (view.status === 'awaiting_decision') return `${label} requested. Another lab member must approve it.`;
   const refused = view.status === 'refused';
   const why = (view.refused && view.refused.code) || (refused && view.reason) || null;
-  const reason = why ? ` Reason: ${plainText(why)}.` : refused ? " The reason isn't recorded." : '';
+  const reason = why ? ` Reason: ${reasonWords(why)}.` : refused ? " The reason isn't recorded." : '';
   return `${label} request recorded. Its status is ${plainText(view.status)}.${reason} Check Response for details.`;
 }
 
-async function requestWiderHold(item, firstApproval, secondName, secondRevision, peerName) {
-  setNotice(null);
-  const org = item.scope.org_id;
-  const invoiceName = item.scope.native_invoice_id;
-  const { result, view } = await sendRequest(item.case_id, {
-    expected_case_revision: item.revision,
-    capability: 'bill.batch_hold', target_ref: `${org}:ap:batch`,
-    target_names: [invoiceName, secondName],
-    target_revisions: [
-      { invoice_name: invoiceName, expected_revision: firstApproval.evidence.invoice_revision },
-      { invoice_name: secondName, expected_revision: secondRevision },
-    ],
-    peer_ref: `${org}:ap:${peerName}`,
-    expected_target_revision: firstApproval.evidence.invoice_revision,
-    purpose: `${invoiceName} and ${secondName} share the same disputed payee approval and need one wider decision.`,
-    expected_effect: `Hold only ${invoiceName} and ${secondName} if another operator approves; nothing is sent while it waits.`,
-    impact: `Two supplier payments may be delayed while Finance reviews; peer ${peerName} stays payable.`,
-    undo: 'Finance review and release under its own authorized identity.',
-    no_reply: 'No customer reply is sent while the wider request waits or if it is declined.',
-  });
-  if (!view) {
-    setNotice(changeFailed(result, 'The batch hold request could not be created.', "Check Response for the request before you try again. What you typed is kept."), 'error');
-    await rerender();
-    return;
-  }
-  clearDraft({ scope: item.case_id, kind: 'second invoice', ref: 'batch-hold' }, secondName);
-  clearDraft({ scope: item.case_id, kind: 'batch peer invoice', ref: 'batch-hold' }, peerName);
-  clearDraft({ scope: item.case_id, kind: 'second invoice revision', ref: 'batch-hold' }, secondRevision);
-  setNotice(requestSaid('Batch hold', view), view.status === 'awaiting_decision' ? 'ok' : view.status === 'refused' ? 'warn' : 'info');
-  await rerender();
+const HOLD_UNDO = 'Finance review and release under its own authorized identity.';
+
+// The form shows these words before anything is sent, and they are what is stored.
+function holdEffect(invoice) {
+  return `Exclude only ${invoice} from the next eligible payment run until Finance reviews.`;
 }
 
-function caseActionSection(item, obligation, approvals, drafts) {
+function holdCost(invoice) {
+  return `One supplier payment may be delayed while Finance reviews ${invoice}; legitimate peer invoices stay payable.`;
+}
+
+// A single hold when the server would take one, or else why not.
+function holdArea(item, obligation, approvals, read) {
+  const offer = holdOffer(item, state.allObligations, approvals, read);
+  const { approval, grant } = offer;
+  const about = aboutInvoice(obligation, latestInvoiceRead(obligation, state.allObligations));
+  if (approvals && !approval && !offer.stops.length) {
+    return el('p', { class: 'empty', text: about ? 'This invoice needs independent approval evidence before you can request a hold.'
+      : about === null ? `${CANT_TELL} No hold can be requested from here.` : "ARES can only request holds on invoices. The recorded event isn't an invoice event, so there is nothing to request here." });
+  }
+  const invoice = item.scope.native_invoice_id;
+  const stops = [...offer.stops, ...(offer.grantStop ? [{ text: offer.grantStop }] : [])];
+  const terms = grant ? [el('p', { class: 'row-title', text: `What grant ${grant.grant_id} says` }), statement(grantTerms(grant))] : null;
+  return el('div', { id: 'hold-area', class: 'stack' }, stops.length ? el('div', { id: 'hold-unavailable', class: 'decision-sheet' },
+    el('p', { class: 'row-title', text: "A single hold can't be requested now" }),
+    stops.map(({ text, caseId }) => el('p', {}, `${text} `, caseId && caseId !== item.case_id ? el('a', { class: 'state-link', href: caseHash(caseId, { tab: 'actions' }), text: `Open case ${caseId.slice(0, 8)}` }) : null)),
+    terms) : el('form', {
+    class: 'form',
+    onsubmit: (event) => {
+      event.preventDefault();
+      const peerName = event.currentTarget.elements.peer_name.value.trim();
+      if (!peerName || peerName === invoice) {
+        setNotice(peerName ? 'The peer has to be a different invoice.' : 'Enter a peer invoice.', 'error');
+        return;
+      }
+      void askForHold(event.currentTarget, item, offer, () => requestHold(item, approval, peerName));
+    },
+  },
+  statement([
+    ['What it does', holdEffect(invoice)], ['Cost', holdCost(invoice)], ['How to undo it', HOLD_UNDO],
+    ['Evidence', `Approval ${approval.approval_ref}, for the invoice as last changed ${formatTime(approval.evidence.invoice_revision)}`],
+    ['Who decides', grant ? `Nobody else. Grant ${grant.grant_id} names this invoice, so ARES tries the hold as soon as you ask.` : 'Another lab member has to approve it. No grant names this invoice.'],
+  ]),
+  terms,
+  el('label', { for: 'hold-peer', text: 'Peer invoice' }),
+  draftField(el('input', { id: 'hold-peer', name: 'peer_name', maxlength: '140', required: 'required', placeholder: 'Invoice that must stay payable' }),
+    { scope: item.case_id, kind: 'peer invoice', ref: 'hold' }),
+  el('div', { class: 'actions' }, el('button', { class: 'button', type: 'submit', text: 'Request invoice hold' }))),
+  el('p', { id: 'batch-unavailable', class: 'row-note', text: `${NO_BATCH} Request each one from its own case.` }));
+}
+
+function caseActionSection(item, obligation, approvals, drafts, read) {
   if (!obligation) return null;
   const actions = Array.isArray(obligation.actions) ? obligation.actions : [];
   const hold = actions.find((action) => action.request && action.request.capability === 'bill.hold') || null;
@@ -4152,38 +4474,8 @@ function caseActionSection(item, obligation, approvals, drafts) {
     parts.push(el('p', { class: 'row-note', text: 'This case has more than one hold. The decision and action result below are from the first one. Current state, at the top of the page, uses the latest hold that took effect.' }));
   }
   parts.push(obligationDetail(obligation, state.allObligations));
-  for (const action of waiting) parts.push(decisionSheet(action, item, drafts));
-  if (!hold && canWrite) {
-    const approval = latestInvoiceApproval(approvals, item);
-    if (!approval) {
-      const about = aboutInvoice(obligation, latestInvoiceRead(obligation, state.allObligations));
-      parts.push(el('p', { class: 'empty', text: about ? 'This invoice needs independent approval evidence before you can request a hold.'
-        : about === null ? `${CANT_TELL} No hold can be requested from here.` : "ARES can only request holds on invoices. The recorded event isn't an invoice event, so there is nothing to request here." }));
-    } else {
-      parts.push(el('form', {
-        class: 'form',
-        onsubmit: (event) => {
-          event.preventDefault();
-          const peerName = event.currentTarget.elements.peer_name.value.trim();
-          if (!peerName) {
-            setNotice('Enter a peer invoice.', 'error');
-            return;
-          }
-          void requestHold(item, approval, peerName);
-        },
-      },
-      el('label', { for: 'hold-peer', text: 'Peer invoice' }),
-      draftField(el('input', { id: 'hold-peer', name: 'peer_name', maxlength: '140', required: 'required', placeholder: 'Invoice that must stay payable' }),
-        { scope: item.case_id, kind: 'peer invoice', ref: 'hold' }),
-      el('p', { class: 'hint', text: `Based on approval ${approval.approval_ref}, invoice revision ${approval.evidence.invoice_revision}. Another lab member must approve the hold.` }),
-      el('div', { class: 'actions' }, el('button', { class: 'button', type: 'submit', text: 'Request invoice hold' })),
-      ));
-    }
-  }
-  const firstApproval = latestInvoiceApproval(approvals, item);
-  if (canWrite && firstApproval) {
-    parts.push(widerRequestForm(item, firstApproval, approvals));
-  }
+  for (const action of waiting) parts.push(decisionSheet(action, item, drafts, holdDoubts(action, item, state.allObligations, approvals)));
+  if (canWrite) parts.push(holdArea(item, obligation, approvals, read));
   return section('Response', hold ? capitalize(plainText(hold.status)) : (waiting.length ? capitalize(plainText(waiting[waiting.length - 1].status)) : 'No action requested'), parts);
 }
 
@@ -4197,9 +4489,9 @@ async function requestHold(item, approval, peerName) {
     peer_ref: `${item.scope.org_id}:ap:${peerName}`,
     expected_target_revision: approval.evidence.invoice_revision,
     purpose: `Customer dispute and approval evidence differ from the current invoice record for ${invoiceName}.`,
-    expected_effect: `Exclude only ${invoiceName} from the next eligible payment run until Finance reviews.`,
-    impact: `One supplier payment may be delayed while Finance reviews ${invoiceName}; legitimate peer invoices stay payable.`,
-    undo: 'Finance review and release under its own authorized identity.',
+    expected_effect: holdEffect(invoiceName),
+    impact: holdCost(invoiceName),
+    undo: HOLD_UNDO,
     no_reply: 'Customer receives a factual status reply after the hold is confirmed.',
   });
   if (!view) {
@@ -4230,8 +4522,8 @@ function caseStateSection(item, caseState, pausesState) {
     el('dt', { text: 'Zoltra' }), contact,
     el('dt', { text: 'Waiting on decision' }), el('dd', { text: !caseState ? NOT_LOADED : stateData.worker_waiting_on_decision ? `Yes - ${waiting.join(', ') || 'action pending'}` : 'No' }),
     el('dt', { text: 'Incident' }), el('dd', { text: !caseState ? NOT_LOADED : incident.sustained ? `Ongoing (${(incident.basis || []).map(plainText).join(', ')})` : 'No ongoing incident' }),
-    el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${local.paused_by} at ${formatTime(local.paused_at)} - ${local.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
-    el('dt', { text: 'Lab automation' }), el('dd', { text: globalPause ? `Paused by ${globalPause.paused_by} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
+    el('dt', { text: 'Case automation' }), el('dd', { text: local ? `Paused by ${byName(local.paused_by)} at ${formatTime(local.paused_at)} - ${local.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
+    el('dt', { text: 'Lab automation' }), el('dd', { text: globalPause ? `Paused by ${byName(globalPause.paused_by)} at ${formatTime(globalPause.paused_at)} - ${globalPause.reason}` : pausesState ? 'Not paused' : NOT_LOADED }),
   ];
   const controls = [];
   if (!pausesState) {
@@ -4993,6 +5285,14 @@ function namedChange(conflict, peer) {
   return name ? `The saved change names only ${name}. It doesn't say what was found on the rest of the batch.` : null;
 }
 
+// A saved run of a later check on an edited invoice. The server stores the first
+// finding's time and result with it, so only its own saved time tells it apart.
+function editedRun(run, action) {
+  const { conflict } = (action && action.recheck) || {};
+  return Boolean(conflict && conflict.kind === 'edited' && action.reason === 'edited' && run.action_id === action.action_id && !run.notification_id
+    && run.outcome === 'conflict' && Date.parse(run.recorded_at) > Date.parse(conflict.observed_at) && !(Date.parse(run.checked_at) > Date.parse(conflict.observed_at)));
+}
+
 function runFound(run, batch) {
   if (batch) return run.outcome ? `batch result: ${plainText(run.outcome)}` : '';
   return RUN_FOUND[run.outcome] || plainText(run.outcome);
@@ -5088,7 +5388,7 @@ function actionEvents({ obligation }, person) {
     } else if (['refused', 'needs_investigation', 'partial', 'executed'].includes(action.status)) {
       const why = (action.refused && action.refused.code) || action.reason || (target && target.outcome);
       events.push({ id: `event-done-${id}`, at: (action.refused && action.refused.at) || action.updated_at, voice: 'ares', title: `${name} not carried out`, body: [
-        quiet(why ? `Reason: ${plainText(why)}.` : 'The reason isn\'t recorded.')] });
+        neverBegan(action) ? el('p', { text: NEVER_BEGAN }) : quiet(why ? `Reason: ${plainText(why)}.` : 'The reason isn\'t recorded.'), pauseWords(action, state.casePauses) ? el('p', { text: pauseWords(action, state.casePauses) }) : null] });
     }
     const { recheck, checks, confirmed } = holdChecks(obligation, action);
     const elsewhere = checkedInstead(action, invoice);
@@ -5106,7 +5406,21 @@ function actionEvents({ obligation }, person) {
         : freed && Date.parse(freed.completed_at) > Date.parse(at) ? `That was ${batch ? 'the result' : 'true'} then. The hold ${batch ? `on ${invoice} ` : ''}was released later.`
           : `This is what the ${many ? 'checks' : 'check'} found then. Current state, above, says what is known now.` });
     };
-    const runs = (scheduledRuns(obligation) || []).filter((run) => run.action_id === id);
+    const saved = (scheduledRuns(obligation) || []).filter((run) => run.action_id === id);
+    const again = saved.filter((run) => editedRun(run, action));
+    const runs = saved.filter((run) => !again.includes(run));
+    const check = editedCheck(action, invoice);
+    // The page gets only the newest result, so an older check is listed without one.
+    const newest = check ? again.filter((run) => Date.parse(run.recorded_at) >= Date.parse(check.checked_at)).at(-1) : null;
+    for (const run of again.filter((entry) => entry !== newest)) {
+      events.push({ id: `event-run-${run.run_id}`, at: run.recorded_at, voice: 'check', title: 'Check read the changed invoice again', body: [
+        quiet("What this one found isn't listed. ARES sends this page only the newest result.")] });
+    }
+    if (check) {
+      events.push({ id: `event-edited-${id}`, at: check.checked_at, voice: 'check', tone: check.outcome === 'not_held' ? '' : 'warn', title: `Newest check ${editedFound(check)}`, body: [
+        el('p', { text: editedReadWords({ check, finder: action }) }), quiet(`ARES recorded: ${check.detail}`),
+        quiet("The first finding stays on record. This check doesn't show who changed the hold, and it doesn't approve a new one.")] });
+    }
     // A check that found a change already has its own entry below, so the saved
     // run is noted there instead of being counted twice.
     const foundBy = (conflict, noticeId) => runs.find((run) => (noticeId && run.notification_id === noticeId)
@@ -5159,7 +5473,8 @@ function actionEvents({ obligation }, person) {
           run ? quiet(`This was a scheduled check.${RUN_WHY[run.trigger] ? ` ${RUN_WHY[run.trigger]}` : ''}${run.outcome ? '' : " The check's own result: not recorded."}`) : null] });
     }
   }
-  for (const [index, reply] of (repliesOf(obligation) || []).entries()) {
+  const replies = repliesOf(obligation) || [];
+  for (const [index, reply] of replies.entries()) {
     const { label, tone, text } = replyState(reply);
     const work = (obligation.work_items || []).find((entry) => entry.work_id === reply.work_id);
     const sent = reply.reply_article;
@@ -5168,7 +5483,7 @@ function actionEvents({ obligation }, person) {
       ...lossesOf(reply.action_id)].some((entry) => sent && Date.parse(entry.conflict.observed_at) > Date.parse(sent.created_at));
     events.push({ id: `event-reply-${index}`, at: (sent && sent.created_at) || reply.finished_at || (work && work.created_at), voice: 'reply', tone: tone === 'ok' ? '' : tone,
       title: `Customer reply: ${label.toLowerCase()}`, body: [
-        el('p', { text: `${reply.ticket_id ? `Ticket ${reply.ticket_id}. ` : ''}${text}` }),
+        el('p', { text: `${reply.ticket_id ? `Ticket ${reply.ticket_id}. ` : ''}${text}${laterFound(replies, reply) ? LATER_FOUND : ''}` }),
         words ? el('blockquote', { class: 'note-text', text: words }) : null,
         over ? el('p', { class: 'fact-note', text: 'The hold behind this reply is no longer confirmed. Check what the customer was told.' }) : null] });
   }
@@ -5392,7 +5707,8 @@ function missingBlock(input, records, failed) {
     if (['unknown', 'unchecked', 'overdue'].includes(protection.kind)) missing.push("We don't know if the hold is in place now.");
     if (protection.kind === 'lapsed') {
       const last = action.recheck.last_checked_at;
-      missing.push(Date.parse(last) > Date.parse(protection.at) ? `A later check, ${formatTime(last)}, didn't settle whether the hold is back.` : `ARES has no newer read of this invoice than ${formatTime(protection.at)}.`);
+      if (protection.check) { if (!['not_held', 'still_held', 'paid'].includes(protection.check.outcome)) missing.push(editedSaid(protection.check)); }
+      else missing.push(Date.parse(last) > Date.parse(protection.at) ? `A later check, ${formatTime(last)}, didn't settle whether the hold is back.` : `ARES has no newer read of this invoice than ${formatTime(protection.at)}.`);
     }
     const runs = scheduledRuns(obligation);
     const blank = (runs || []).filter((run) => !run.outcome || !run.checked_at).length;
@@ -5825,8 +6141,9 @@ function caseAuthority(item, read, about) {
   const target = targetRef(item);
   const pauses = (read && read.pauses) || {};
   const local = (pauses.cases || []).find((entry) => entry.case_id === item.case_id) || null;
-  const naming = read ? read.grants.filter((grant) => (grant.allowed_targets || []).includes(target)).map((grant) => ({ grant, now: grantState(grant, read) })) : [];
-  const live = naming.filter(({ now }) => now.live);
+  const naming = grantsNaming(read, target).map((grant) => ({ grant, now: grantState(grant, read) }));
+  // The server goes by the newest one only.
+  const live = naming.slice(0, 1).filter(({ now }) => now.live);
   const stopped = pauses.global ? 'All automated work is paused.' : local ? 'This case is paused.' : '';
   const why = pauses.global || local;
   const shown = state.caseGrants && state.caseGrants.pauses;
@@ -5836,9 +6153,9 @@ function caseAuthority(item, read, about) {
   const word = !read ? 'Unknown' : read.failed ? 'Not confirmed' : stopped ? 'Paused' : live.length ? 'Eligible' : known ? 'None now' : about === null ? 'Unknown' : 'None apply';
   return el('div', { id: 'case-authority' }, section('Standing authority', word, el('div', { class: 'side-item' },
     !read ? el('p', { text: "Grants and pauses couldn't be loaded. Don't assume any action can run without approval." })
-      : stopped ? el('p', { text: `${stopped} ARES starts nothing on ${about ? 'this invoice' : 'this case'} by itself${live.length ? ', even though a grant covers it' : ''}. Paused ${formatTime(why.paused_at)}: ${why.reason}` })
+      : stopped ? el('p', { text: `${stopped} ARES starts nothing on ${about ? 'this invoice' : 'this case'} by itself${live.length ? ', even though a grant covers it' : ''}. Paused by ${byName(why.paused_by)} ${formatTime(why.paused_at)}: ${why.reason}` })
         : live.length ? el('p', { text: `ARES may try a hold on ${what} without asking, up to ${live[0].grant.limit.max_amount} USD. It checks the invoice, its approval record and the amount first, so the hold can still be refused.` })
-          : el('p', { text: naming.length ? `No grant can act on ${what} now. A person has to approve a hold.`
+          : el('p', { text: naming.length ? `No grant can act on ${what} now. ARES checks a single hold against the newest grant that names the invoice, so it would refuse one now without asking a person.`
             : about ? 'No grant names this invoice. A person has to approve a hold.'
               : about === null ? `${CANT_TELL} Don't assume any action can run without approval.`
                 : "Grants name exact invoices. The recorded event isn't an invoice event, so none is matched to this case." }),
@@ -5858,11 +6175,11 @@ function caseContext(item, obligation, all, { caseState, pauses, authority }) {
     if (tookEffect(action, invoice)) {
       const { recheck, confirmed } = holdChecks(obligation, action);
       const lost = foundChanges(obligation).find((entry) => entry.actionId === action.action_id && !conflictIsAboutPeer(obligation, entry.conflict, action.action_id) && !explainedBy(obligation, entry.conflict, action.action_id));
-      return `Worked ${formatTime(targetOf(action, invoice).completed_at)}.${confirmed ? ` Last good check ${formatTime(recheck.last_confirmed_at)}.` : ' Never confirmed by an independent check.'}${lost ? ` Lost by ${formatTime(lost.conflict.observed_at)}.` : ''}`;
+      return `Worked ${formatTime(targetOf(action, invoice).completed_at)}.${confirmed ? ` Last good check ${formatTime(recheck.last_confirmed_at)}.` : ' Never confirmed by an independent check.'}${lost ? ` Lost by ${formatTime(lost.conflict.observed_at)}.` : ''}${editedCheck(action, invoice) ? ` ${editedSaid(editedCheck(action, invoice))}` : ''}`;
     }
     if (wasReleased(action, invoice)) return `Released ${formatTime(targetOf(action, invoice).completed_at)}.`;
     if (resultUnknown(action, invoice)) return 'Result unknown.';
-    return `${capitalize(plainText(action.status))}${action.reason && action.reason !== 'operator_declined' ? `, ${plainText(action.reason)}` : ''}.`;
+    return `${capitalize(plainText(action.status))}${action.reason && action.reason !== 'operator_declined' ? `, ${reasonWords(action.reason)}` : ''}. ${pauseWords(action, state.casePauses)}`.trim();
   };
   const about = aboutInvoice(obligation, latest);
   state.caseGrants = { item, read: authority, pauses, about };
@@ -6026,7 +6343,7 @@ function renderCase(data, ctx) {
   }
   resolutionParts.push(todo);
   resolutionParts.push(resolveForm);
-  const actionSection = caseActionSection(item, obligation, approvals, drafts);
+  const actionSection = caseActionSection(item, obligation, approvals, drafts, ctx.authority);
   const findingForm = findingArea({ item, obligation, findings: ctx.findings, protection, person: personIn(labels) });
 
   const handoffs = Array.isArray(data.handoff_next_checks) ? data.handoff_next_checks : null;
@@ -6106,7 +6423,7 @@ function caseLinksSection(linksData) {
         el('p', { class: 'row-sub', text: `Recorded ${formatTime(link.recorded_at)}` }),
       ]);
     })
-    : el('p', { class: 'empty', text: linksData ? 'No related cases.' : "These couldn't be loaded. Refresh to try again." });
+    : el('p', { class: 'empty', text: linksData ? 'No recorded links.' : "These couldn't be loaded. Refresh to try again." });
   return section('Related cases', linksData ? `${list.length} recorded` : 'Unknown', body);
 }
 
@@ -6144,12 +6461,13 @@ async function renderCaseView(token) {
     ? obligationsResult.data.obligations : null;
   const obligations = (allObligations || []).filter((entry) => entry.case_id === id);
   const approvals = approvalsResult.ok && Array.isArray(approvalsResult.data.approvals)
-    ? approvalsResult.data.approvals : [];
+    ? approvalsResult.data.approvals : null;
   const caseState = stateResult.ok ? stateResult.data : null;
   const pauses = pausesResult.ok ? pausesResult.data : null;
   const drafts = draftsResult.ok && Array.isArray(draftsResult.data.drafts)
     ? draftsResult.data.drafts : null;
   state.caseDrafts = drafts;
+  state.casePauses = pauses;
   state.allObligations = allObligations;
   return renderCase(result.data, {
     tab: parseHash().tab || 'summary', authority: authorityOf(grantsResult),
@@ -8186,7 +8504,7 @@ const toAnyone = (text) => text.replace(/waiting for (?:your decision|another la
 // become untrue once its time passes. ARES also checks a hold it couldn't confirm
 // again, unless that hold is waiting for a person.
 function recheckLine({ kind, action }) {
-  const planned = ['held', 'overdue'].includes(kind) || (['unknown', 'unchecked'].includes(kind) && action && action.status === 'executed');
+  const planned = ['held', 'overdue'].includes(kind) || (['unknown', 'unchecked'].includes(kind) && action && action.status === 'executed') || (kind === 'lapsed' && editedOpen(action));
   const due = planned && action.recheck ? action.recheck.next_at : null;
   if (!due) return 'No ARES check is scheduled.';
   return Date.parse(due) < serverNow() ? `ARES check overdue. It was due ${formatTime(due)}.` : `ARES check scheduled for ${formatTime(due)}.`;
@@ -8392,7 +8710,7 @@ function handoffReview(model, said) {
     if (action) link.textContent = `${actionLabel({ request: { capability: action.capability } })}, requested ${formatTime(action.requested_at)}`;
   }
   const cited = (input.brief || []).flatMap((entry) => entry.decision_ids);
-  const own = waiting.filter((entry) => cited.includes(entry.action_id) && entry.by === input.receiver_principal_id);
+  const own = waiting.filter((entry) => cited.includes(entry.action_id) && entry.by === input.receiver_principal_id && entry.capability !== 'bill.batch_hold');
   const what = [input.brief ? 'briefs' : null, 'notes', input.next_checks ? 'owners and due times' : null].filter(Boolean);
   const node = el('form', { class: 'form handoff-review', novalidate: 'novalidate', onsubmit: (event) => { event.preventDefault(); void sendHandoff(); } },
     el('h3', { id: 'handoff-review-title', tabindex: '-1', text: `This is what ${nameOf(input.receiver_principal_id)} will get` }),
@@ -9001,6 +9319,7 @@ function grantRows(auth) {
         el('p', { text: `Max ${grant.limit.max_amount} USD · ${grant.limit.max_targets} target` }),
         el('p', { class: 'row-sub', text: `${formatTime(grant.valid_from)} to ${formatTime(grant.valid_until)}` }),
         el('p', { class: 'row-sub', text: plainText(grant.evidence_condition) }),
+        grantTerms(grant).filter(([label]) => label !== 'End date').map(([label, value]) => el('p', { class: 'row-sub', text: `${label}: ${value}` })),
       ),
       el('td', {},
         el('span', { class: `pill ${now.tone}`, text: now.label }),

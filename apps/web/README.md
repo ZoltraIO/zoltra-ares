@@ -56,7 +56,7 @@ The case view has a **Response** tab, and the rail has **Authority**. Both work 
 - **Authority.** A read-only table lists each grant's action, scope, exclusions, evidence condition, validity, allowed impact, grant owner, last use and revoke. Operators can revoke with a reason. Only an owner can enable a grant again, so an operator sees the control disabled with `owner_required`. Viewers see no write controls anywhere.
 - Agent requests inside a grant act without waiting. These screens add no approval step to them.
 
-The browser test for these screens uses `tests/p08b/stdio.ts <operator|owner|viewer>`. It runs the real P08 services against a scratch database and the P03 loopback fake ERP, seeds one dispute case with a waiting wider request, an active grant, a revoked grant and a defender turn whose hold ran under the grant, and serves only the routes above.
+The browser test for these screens uses `tests/p08b/stdio.ts <operator|owner|viewer>`. It runs the real P08 services against a scratch database and the P03 loopback fake ERP. It seeds a dispute case whose invoice is held by a defender turn under an active grant, a second case with a waiting wider request on two other invoices (one invoice has at most one open hold action), and a revoked grant, and serves the routes above for both cases.
 
 ## Intervene, save context and hand off
 
@@ -72,7 +72,7 @@ These P10 screens work only in the isolated browser test. They use the P10 route
 - **Handoffs.** **Handoffs** in the rail lists recorded handoffs and lets you leave one for a named person. Each is a fixed copy of open cases, waiting decisions, pauses, active grants, open payment reconciliations and notes. Only the receiver can acknowledge it, and after that it is read-only. After the response state has been read on another screen, the Shift page also shows the latest handoff addressed to you. Shift starts no reads of its own.
 - Viewers can read all of this and see no write controls.
 
-The browser test for these screens uses `tests/p10b/stdio.ts <operator|owner|viewer>`. It runs the real P08 and P10 services against a scratch database and the P03 loopback fake ERP. It seeds three cases (two on the same invoice), a waiting wider request, an active and a revoked grant, a defender turn, two saved contexts, one finding, one open payment reconciliation and a handoff to the analyst. Driver-only hooks move another case, move the loaded case and age the source reads. Each request frame from the test driver is limited to 4096 bytes, so very long form text is refused by the test transport.
+The browser test for these screens uses `tests/p10b/stdio.ts <operator|owner|viewer>`. It runs the real P08 and P10 services against a scratch database and the P03 loopback fake ERP. It seeds three cases (two on the same invoice), a defender turn whose hold is then released through ARES, a waiting wider request on the released invoice and one other (one invoice has at most one open hold action), an active and a revoked grant, two saved contexts, one finding, one open payment reconciliation and a handoff to the analyst. Driver-only hooks move another case, move the loaded case and age the source reads. Each request frame from the test driver is limited to 4096 bytes, so very long form text is refused by the test transport.
 
 ## Coverage screen
 

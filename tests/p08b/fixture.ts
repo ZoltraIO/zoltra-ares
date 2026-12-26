@@ -186,15 +186,22 @@ export async function withActionsFixture<T>(role: Role, run: (fixture: Fixture) 
         if (!Value.Check(CaseSnapshot, snapshot)) throw new Error('Could not seed the case');
         const caseId = snapshot.case_id;
 
-        // 2. A wider request the analyst raised: two invoices, so it waits for a decision.
-        await expect(seeder, { method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: {
-          v: '1.0', request_id: 'p08b-wide', expected_case_revision: snapshot.revision,
+        // 2. A second case carries a wider request. One invoice has at most one open hold action
+        //    across cases, so this pending batch covers two other invoices.
+        const wideSeeded = await store.ingest(connector, record(WIDE_PARTNER));
+        const wideSnapshot = await expect(seeder, { method: 'POST', url: '/api/v1/cases', payload: {
+          v: '1.0', request_id: 'p08b-open-wide', evidence_ref: wideSeeded.ref,
+        } }, 201);
+        if (!Value.Check(CaseSnapshot, wideSnapshot)) throw new Error('Could not seed the wider case');
+        const wideCaseId = wideSnapshot.case_id;
+        await expect(seeder, { method: 'POST', url: `/api/v1/cases/${wideCaseId}/requests`, payload: {
+          v: '1.0', request_id: 'p08b-wide', expected_case_revision: wideSnapshot.revision,
           capability: 'bill.batch_hold', target_ref: 'org-a:ap:batch',
-          target_names: [CASE_INVOICE, WIDE_PARTNER],
-          target_revisions: [CASE_INVOICE, WIDE_PARTNER].map((name) => ({ invoice_name: name, expected_revision: revisionOf(name) })),
-          peer_ref: PEER_REF, expected_target_revision: revisionOf(CASE_INVOICE),
-          purpose: 'The same changed payee approval appears on a second invoice from this supplier.',
-          expected_effect: `Exclude ${CASE_INVOICE} and ${WIDE_PARTNER} from the next eligible payment run.`,
+          target_names: [WIDE_PARTNER, 'PI-WIDE-0003'],
+          target_revisions: [WIDE_PARTNER, 'PI-WIDE-0003'].map((name) => ({ invoice_name: name, expected_revision: revisionOf(name) })),
+          peer_ref: PEER_REF, expected_target_revision: revisionOf(WIDE_PARTNER),
+          purpose: 'The same changed payee approval appears on two more invoices from this supplier.',
+          expected_effect: `Exclude ${WIDE_PARTNER} and PI-WIDE-0003 from the next eligible payment run.`,
           impact: 'Two supplier payments may be delayed while Finance reviews the wider scope.',
           undo: 'Finance review and release under its own authorized identity.',
           no_reply: 'Silence leaves the wider request pending and does not authorize any hold.',
@@ -227,6 +234,7 @@ export async function withActionsFixture<T>(role: Role, run: (fixture: Fixture) 
         await expect(seeder, `/api/v1/defender/tool-turns/${created.turn_id}`, 200);
 
         const casePath = `/api/v1/cases/${caseId}`;
+        const wideCasePath = `/api/v1/cases/${wideCaseId}`;
         const observationPath = `/api/v1/observations/${seeded.ref}`;
         const send = async (options: Parameters<typeof seeder.inject>[0]): Promise<FixtureReply> => {
           const reply = await active.inject(options);
@@ -240,12 +248,14 @@ export async function withActionsFixture<T>(role: Role, run: (fixture: Fixture) 
           if (method === 'GET') {
             if (Object.hasOwn(request, 'body')) return badRequest();
             if (path === '/__p05b/bootstrap') return { status: 200, body: { v: '1.0', profile: 'p05b-manual', case_id: caseId } };
+            // Driver-only: the second case carries the waiting wider request (one hold per invoice).
+            if (path === '/__p08b/wide') return { status: 200, body: { case_id: wideCaseId } };
             // Driver-only. The browser harness never forwards /__p08b/ paths from the page.
             if (path === '/__p08b/native') return { status: 200, body: {
               apply_attempts: erp.applyAttempts, calls: erp.callLog.length,
               case_invoice: { on_hold: erp.docs.get(CASE_INVOICE)!.on_hold, workflow_state: erp.docs.get(CASE_INVOICE)!.workflow_state },
             } };
-            if (['/api/v1/me', casePath, observationPath, '/api/v1/authority', '/api/v1/actions', '/api/v1/pauses',
+            if (['/api/v1/me', casePath, wideCasePath, observationPath, '/api/v1/authority', '/api/v1/actions', '/api/v1/pauses',
               `${casePath}/defender-turns`].includes(path)) return send(path);
             const action = actionPath.exec(path);
             if (action && !action[2]) return send(path);
@@ -272,8 +282,8 @@ export async function withActionsFixture<T>(role: Role, run: (fixture: Fixture) 
           const action = actionPath.exec(path);
           if (action?.[2] === '/decisions' && Value.Check(ActionDecisionInput, body)) return send({ method: 'POST', url: path, payload: body });
           if (action?.[2] === '/rechecks' && Value.Check(RecheckInput, body)) return send({ method: 'POST', url: path, payload: body });
-          if (path === `${casePath}/requests` && Value.Check(ActionRequestInput, body)) return send({ method: 'POST', url: path, payload: body });
-          if (path === `${casePath}/takeover` && Value.Check(TakeoverInput, body)) return send({ method: 'POST', url: path, payload: body });
+          if ((path === `${casePath}/requests` || path === `${wideCasePath}/requests`) && Value.Check(ActionRequestInput, body)) return send({ method: 'POST', url: path, payload: body });
+          if ((path === `${casePath}/takeover` || path === `${wideCasePath}/takeover`) && Value.Check(TakeoverInput, body)) return send({ method: 'POST', url: path, payload: body });
           if (path === '/api/v1/pauses' && Value.Check(PauseChangeInput, body)) return send({ method: 'POST', url: path, payload: body });
           if (path === '/api/v1/authority/changes' && Value.Check(AuthorityChangeInput, body)) return send({ method: 'POST', url: path, payload: body });
           if (path === `${casePath}/changes` && Value.Check(ResolveCase, body)) return send({ method: 'POST', url: path, payload: body });

@@ -835,6 +835,422 @@ test('P08 local bounded action: standing grant hold, waiting wider action and re
   });
 });
 
+test('P08 duplicate hold guard: one hold per invoice across cases, overlapping batches, replay, replacement and isolation', async (t) => {
+  await disposableLab(async (store, pool) => {
+    await migrateP08(pool);
+    const erp = makeErp();
+    await erp.start();
+    const time = clock();
+    const actions = new BoundedActions({
+      pool, config: configA(erp.baseUrl), credentials: credentials(),
+      approvals: approvalSource(erp), now: time.now,
+    });
+    const actionsOtherLab = new BoundedActions({
+      pool, config: { ...configA(erp.baseUrl), lab_id: 'other-lab' }, credentials: credentials(),
+      approvals: approvalSource(erp), now: time.now,
+    });
+    const client = (actor: Parameters<typeof manualApi>[1]) =>
+      manualApi(store, actor, undefined, undefined, undefined, undefined, actions);
+    const analyst = client(operator);
+    const owner = client({ labId: 'copperline', principalId: 'admin' });
+    const analystParallel = client(operator);
+    const ownerParallel = client({ labId: 'copperline', principalId: 'admin' });
+    const outsider = manualApi(
+      store, { labId: 'other-lab', principalId: 'outsider' },
+      undefined, undefined, undefined, undefined, actionsOtherLab);
+    const clients = [analyst, owner, analystParallel, ownerParallel, outsider];
+
+    const openCase = async (
+      invoiceName: string, requestId: string,
+      options: { lab?: string; org?: string; nativeId?: string; api?: Client } = {},
+    ): Promise<CaseSnapshot> => {
+      const lab = options.lab ?? 'copperline';
+      const org = options.org ?? 'org-a';
+      const api = options.api ?? analyst;
+      const observation = await store.ingest(
+        { labId: lab, connectorId: 'stub' },
+        {
+          ...record(invoiceName),
+          native_id: `ticket-${options.nativeId ?? invoiceName}`,
+          subject: { ...record(invoiceName).subject, org_id: org },
+        },
+      );
+      return call<CaseSnapshot>(api, {
+        method: 'POST', url: '/api/v1/cases',
+        payload: { v: '1.0', request_id: requestId, evidence_ref: observation.ref },
+      }, 201);
+    };
+    const requestHold = (api: Client, caseId: string, input: ActionRequestInput) =>
+      api.inject({ method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: input });
+    const approve = (api: Client, view: ActionView, requestId: string) =>
+      call<ActionView>(api, {
+        method: 'POST', url: `/api/v1/actions/${view.action_id}/decisions`,
+        payload: {
+          v: '1.0', request_id: requestId, expected_revision: view.revision,
+          decision: 'approve', reason: 'A different operator approves this bounded action once.',
+        },
+      }, 200);
+    const decline = (api: Client, view: ActionView, requestId: string) =>
+      call<ActionView>(api, {
+        method: 'POST', url: `/api/v1/actions/${view.action_id}/decisions`,
+        payload: {
+          v: '1.0', request_id: requestId, expected_revision: view.revision,
+          decision: 'decline', reason: 'The requester declines this pending request.',
+        },
+      }, 200);
+    const conflict = (response: { statusCode: number; json: () => unknown }) => {
+      assert.equal(response.statusCode, 409, JSON.stringify(response.json()));
+      assert.deepEqual(response.json(), { error: 'hold_already_exists' });
+    };
+    const actionCount = async (labId: string, where: string, params: unknown[]) => {
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM p08_actions WHERE lab_id=$1 AND ${where}`,
+        [labId, ...params]);
+      return rows[0]?.n ?? -1;
+    };
+
+    try {
+      await t.test('pending holds block same-case and overlapping batch requests; replay and decline still work', async () => {
+        const c1 = await openCase('PI-DUP-0001', 'dup-open-pending');
+        const input = holdInput(erp, 'dup-pending-1', c1.case_id, c1.revision, 'PI-DUP-0001');
+        const first = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${c1.case_id}/requests`, payload: input,
+        }, 200);
+        assert.equal(first.status, 'awaiting_decision');
+        const duplicate = await requestHold(analyst, c1.case_id, {
+          ...input, request_id: 'dup-pending-2',
+        });
+        conflict(duplicate);
+        const batchOverlap = await requestHold(analyst, c1.case_id, holdInput(
+          erp, 'dup-batch-overlap-pending', c1.case_id, c1.revision, 'PI-DUP-0001', {
+            capability: 'bill.batch_hold', target_ref: 'org-a:ap:batch',
+            target_names: ['PI-DUP-0001', 'PI-WIDE-0001'],
+            target_revisions: [
+              { invoice_name: 'PI-DUP-0001', expected_revision: revisionOf(erp, 'PI-DUP-0001') },
+              { invoice_name: 'PI-WIDE-0001', expected_revision: revisionOf(erp, 'PI-WIDE-0001') },
+            ],
+          }));
+        conflict(batchOverlap);
+        assert.equal(await actionCount('copperline',
+          `capability IN ('bill.hold','bill.batch_hold') AND target_ref=$2`, ['org-a:ap:PI-DUP-0001']), 1);
+        assert.equal((await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM p08_action_requests
+           WHERE lab_id=$1 AND request_id IN ('dup-pending-2','dup-batch-overlap-pending')`,
+          ['copperline'])).rows[0]?.n, 0);
+        assert.equal(erp.applyAttempts, 0);
+
+        const replayed = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${c1.case_id}/requests`, payload: input,
+        }, 200);
+        assert.deepEqual(replayed, first);
+        assert.equal(await actionCount('copperline',
+          `capability IN ('bill.hold','bill.batch_hold') AND target_ref=$2`, ['org-a:ap:PI-DUP-0001']), 1);
+
+        const declined = await decline(analyst, first, 'dup-pending-decline');
+        assert.equal(declined.status, 'declined');
+        const fresh = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${c1.case_id}/requests`,
+          payload: { ...input, request_id: 'dup-pending-fresh' },
+        }, 200);
+        assert.equal(fresh.status, 'awaiting_decision');
+        assert.notEqual(fresh.action_id, first.action_id);
+
+        const c1Second = await openCase('PI-DUP-0001', 'dup-open-pending-2', { nativeId: 'dup-pending-2' });
+        const crossCase = await requestHold(owner, c1Second.case_id, holdInput(
+          erp, 'dup-cross-pending', c1Second.case_id, c1Second.revision, 'PI-DUP-0001'));
+        conflict(crossCase);
+        assert.equal(await actionCount('copperline',
+          `capability IN ('bill.hold','bill.batch_hold') AND target_ref=$2 AND status='awaiting_decision'`,
+          ['org-a:ap:PI-DUP-0001']), 1);
+
+        const declinedFresh = await decline(analyst, fresh, 'dup-pending-fresh-decline');
+        assert.equal(declinedFresh.status, 'declined');
+      });
+
+      await t.test('active holds block same-case, cross-case and batch duplicates until a confirmed release', async () => {
+        const cActive = await openCase('PI-DUP-0002', 'dup-open-active');
+        const requested = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cActive.case_id}/requests`,
+          payload: holdInput(erp, 'dup-active-1', cActive.case_id, cActive.revision, 'PI-DUP-0002'),
+        }, 200);
+        assert.equal(requested.status, 'awaiting_decision');
+        const active = await approve(owner, requested, 'dup-active-approve');
+        assert.equal(active.status, 'executed');
+        assert.equal(active.targets[0]?.outcome, 'held');
+        assert.equal(erp.applyAttempts, 1);
+        assert.equal(erp.docs.get('PI-DUP-0002')?.on_hold, 1);
+
+        conflict(await requestHold(analyst, cActive.case_id, holdInput(
+          erp, 'dup-active-2', cActive.case_id, cActive.revision, 'PI-DUP-0002')));
+        conflict(await requestHold(analyst, cActive.case_id, holdInput(
+          erp, 'dup-active-batch', cActive.case_id, cActive.revision, 'PI-DUP-0002', {
+            capability: 'bill.batch_hold', target_ref: 'org-a:ap:batch',
+            target_names: ['PI-DUP-0002', 'PI-WIDE-0001'],
+            target_revisions: [
+              { invoice_name: 'PI-DUP-0002', expected_revision: revisionOf(erp, 'PI-DUP-0002') },
+              { invoice_name: 'PI-WIDE-0001', expected_revision: revisionOf(erp, 'PI-WIDE-0001') },
+            ],
+          })));
+        const cActiveSecond = await openCase('PI-DUP-0002', 'dup-open-active-2', { nativeId: 'active-2' });
+        conflict(await requestHold(owner, cActiveSecond.case_id, holdInput(
+          erp, 'dup-active-cross', cActiveSecond.case_id, cActiveSecond.revision, 'PI-DUP-0002')));
+        assert.equal(erp.applyAttempts, 1);
+
+        const cWide = await openCase('PI-WIDE-0001', 'dup-open-iso-wide');
+        const wide = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cWide.case_id}/requests`,
+          payload: holdInput(erp, 'dup-iso-wide', cWide.case_id, cWide.revision, 'PI-WIDE-0001'),
+        }, 200);
+        assert.equal(wide.status, 'awaiting_decision');
+        assert.equal(erp.applyAttempts, 1);
+
+        const releaseInput = holdInput(erp, 'dup-release-1', cActive.case_id, cActive.revision, 'PI-DUP-0002', {
+          capability: 'bill.release', hold_action_id: active.action_id,
+          expected_target_revision: revisionOf(erp, 'PI-DUP-0002'),
+          purpose: 'Release only the hold this system placed after Finance review.',
+          expected_effect: 'Return the invoice to its prior payable workflow state without moving money.',
+          impact: 'The supplier invoice becomes payable again; no payment is created.',
+          undo: 'Finance may place its own hold under its own authorized identity.',
+          no_reply: 'Silence never authorizes a release.',
+        });
+        const releasePending = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cActive.case_id}/requests`, payload: releaseInput,
+        }, 200);
+        assert.equal(releasePending.status, 'awaiting_decision');
+        assert.equal(releasePending.request.capability, 'bill.release');
+        const released = await approve(owner, releasePending, 'dup-release-approve');
+        assert.equal(released.status, 'executed');
+        assert.equal(released.release?.confirmed, true);
+        assert.equal(released.targets[0]?.outcome, 'released');
+        assert.equal(erp.applyAttempts, 2);
+        assert.equal(erp.docs.get('PI-DUP-0002')?.on_hold, 0);
+
+        const replacement = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cActive.case_id}/requests`,
+          payload: holdInput(erp, 'dup-active-replacement', cActive.case_id, cActive.revision, 'PI-DUP-0002'),
+        }, 200);
+        assert.equal(replacement.status, 'awaiting_decision');
+        assert.notEqual(replacement.action_id, active.action_id);
+        assert.equal(erp.applyAttempts, 2);
+        const declinedWide = await decline(analyst, wide, 'dup-iso-wide-decline');
+        assert.equal(declinedWide.status, 'declined');
+      });
+
+      await t.test('native released_by_finance frees the invoice while an edited conflict still blocks', async () => {
+        const cLoss = await openCase('PI-WIDE-0005', 'dup-open-loss');
+        const lossRequested = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cLoss.case_id}/requests`,
+          payload: holdInput(erp, 'dup-loss-hold', cLoss.case_id, cLoss.revision, 'PI-WIDE-0005'),
+        }, 200);
+        const lossHold = await approve(owner, lossRequested, 'dup-loss-approve');
+        assert.equal(lossHold.status, 'executed');
+        const appliesBeforeRecheck = erp.applyAttempts;
+        erp.mutateDoc('PI-WIDE-0005', {
+          on_hold: 0, workflow_state: 'Pending Hold Review', modified_by: 'fixture-finance',
+        });
+        const rechecked = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/actions/${lossHold.action_id}/rechecks`,
+          payload: { v: '1.0', request_id: 'dup-loss-recheck' },
+        }, 200);
+        assert.equal(rechecked.status, 'needs_investigation');
+        assert.equal(rechecked.reason, 'released_by_finance');
+        assert.equal(rechecked.recheck.conflict?.kind, 'released_by_finance');
+        assert.equal(erp.applyAttempts, appliesBeforeRecheck);
+        const lossReplacement = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cLoss.case_id}/requests`,
+          payload: holdInput(erp, 'dup-loss-replacement', cLoss.case_id, cLoss.revision, 'PI-WIDE-0005'),
+        }, 200);
+        assert.equal(lossReplacement.status, 'awaiting_decision');
+        assert.equal(erp.applyAttempts, appliesBeforeRecheck);
+
+        const cEdited = await openCase('PI-WIDE-0006', 'dup-open-edited');
+        const editedRequested = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cEdited.case_id}/requests`,
+          payload: holdInput(erp, 'dup-edited-hold', cEdited.case_id, cEdited.revision, 'PI-WIDE-0006'),
+        }, 200);
+        const editedHold = await approve(owner, editedRequested, 'dup-edited-approve');
+        assert.equal(editedHold.status, 'executed');
+        erp.mutateDoc('PI-WIDE-0006', {
+          bill_no: 'SUP-EDITED-0006', modified_by: 'fixture-finance',
+        });
+        const editedRecheck = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/actions/${editedHold.action_id}/rechecks`,
+          payload: { v: '1.0', request_id: 'dup-edited-recheck' },
+        }, 200);
+        assert.equal(editedRecheck.status, 'needs_investigation');
+        assert.equal(editedRecheck.reason, 'edited');
+        conflict(await requestHold(analyst, cEdited.case_id, holdInput(
+          erp, 'dup-edited-replacement', cEdited.case_id, cEdited.revision, 'PI-WIDE-0006')));
+        assert.equal(await actionCount('copperline',
+          `capability IN ('bill.hold','bill.batch_hold') AND target_ref=$2`, ['org-a:ap:PI-WIDE-0006']), 1);
+      });
+
+      await t.test('overlapping batch targets block singles on those targets but not another invoice', async () => {
+        const cBatch = await openCase('PI-WIDE-0003', 'dup-open-batch');
+        const batch = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cBatch.case_id}/requests`,
+          payload: holdInput(erp, 'dup-batch-pending', cBatch.case_id, cBatch.revision, 'PI-WIDE-0003', {
+            capability: 'bill.batch_hold', target_ref: 'org-a:ap:batch',
+            target_names: ['PI-WIDE-0003', 'PI-WIDE-0004'],
+            target_revisions: [
+              { invoice_name: 'PI-WIDE-0003', expected_revision: revisionOf(erp, 'PI-WIDE-0003') },
+              { invoice_name: 'PI-WIDE-0004', expected_revision: revisionOf(erp, 'PI-WIDE-0004') },
+            ],
+          }),
+        }, 200);
+        assert.equal(batch.status, 'awaiting_decision');
+        const cOverlap = await openCase('PI-WIDE-0004', 'dup-open-overlap');
+        conflict(await requestHold(analyst, cOverlap.case_id, holdInput(
+          erp, 'dup-overlap-single', cOverlap.case_id, cOverlap.revision, 'PI-WIDE-0004')));
+        conflict(await requestHold(analyst, cOverlap.case_id, holdInput(
+          erp, 'dup-overlap-batch', cOverlap.case_id, cOverlap.revision, 'PI-WIDE-0004', {
+            capability: 'bill.batch_hold', target_ref: 'org-a:ap:batch',
+            target_names: ['PI-WIDE-0004', 'PI-WIDE-0005'],
+            target_revisions: [
+              { invoice_name: 'PI-WIDE-0004', expected_revision: revisionOf(erp, 'PI-WIDE-0004') },
+              { invoice_name: 'PI-WIDE-0005', expected_revision: revisionOf(erp, 'PI-WIDE-0005') },
+            ],
+          })));
+        const cFree = await openCase('PI-WIDE-0007', 'dup-open-free');
+        const free = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cFree.case_id}/requests`,
+          payload: holdInput(erp, 'dup-free-single', cFree.case_id, cFree.revision, 'PI-WIDE-0007'),
+        }, 200);
+        assert.equal(free.status, 'awaiting_decision');
+        const declinedFree = await decline(analyst, free, 'dup-free-decline');
+        assert.equal(declinedFree.status, 'declined');
+      });
+
+      await t.test('concurrent same-case grant and cross-case requests create one hold and dispatch once', async () => {
+        const cGrant = await openCase('PI-AGENT-0001', 'dup-open-concurrent-grant');
+        const grant = await call<StandingGrant>(owner, {
+          method: 'POST', url: '/api/v1/authority/changes',
+          payload: grantInput('dup-concurrent-grant-enable', 'org-a:ap:PI-AGENT-0001', {
+            grant_id: 'grant-dup-concurrent',
+            valid_from: '2026-12-22T04:00:00.000Z',
+            valid_until: '2026-12-22T12:00:00.000Z',
+          }),
+        }, 200);
+        assert.equal(grant.status, 'active');
+        const appliesBefore = erp.applyAttempts;
+        const callsBefore = erp.callLog.length;
+        const grantInputA = holdInput(erp, 'dup-concurrent-grant-a',
+          cGrant.case_id, cGrant.revision, 'PI-AGENT-0001');
+        const grantInputB = { ...grantInputA, request_id: 'dup-concurrent-grant-b' };
+        const grantResponses = await Promise.all([
+          analystParallel.inject({
+            method: 'POST', url: `/api/v1/cases/${cGrant.case_id}/requests`, payload: grantInputA,
+          }),
+          ownerParallel.inject({
+            method: 'POST', url: `/api/v1/cases/${cGrant.case_id}/requests`, payload: grantInputB,
+          }),
+        ]);
+        const grantStatuses = grantResponses.map((response) => response.statusCode).sort();
+        assert.deepEqual(grantStatuses, [200, 409], grantResponses.map((r) => r.body).join('\n'));
+        const rejectedGrant = grantResponses.find((response) => response.statusCode === 409)!;
+        conflict(rejectedGrant);
+        const acceptedGrant = grantResponses.find((response) => response.statusCode === 200)!.json<ActionView>();
+        assert.equal(acceptedGrant.status, 'executed');
+        assert.equal(acceptedGrant.targets[0]?.outcome, 'held');
+        assert.equal(erp.applyAttempts, appliesBefore + 1);
+        assert.equal(erp.callLog.slice(callsBefore).filter((entry) =>
+          entry.path === '/api/method/frappe.model.workflow.apply_workflow').length, 1);
+        assert.equal(erp.docs.get('PI-AGENT-0001')?.on_hold, 1);
+        assert.equal(await actionCount('copperline',
+          `capability IN ('bill.hold','bill.batch_hold') AND target_ref=$2`, ['org-a:ap:PI-AGENT-0001']), 1);
+        assert.equal((await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM p08_action_requests
+           WHERE lab_id=$1 AND request_id IN ('dup-concurrent-grant-a','dup-concurrent-grant-b')`,
+          ['copperline'])).rows[0]?.n, 1);
+
+        const cCross1 = await openCase('PI-AGENT-0002', 'dup-open-concurrent-c1');
+        const cCross2 = await openCase('PI-AGENT-0002', 'dup-open-concurrent-c2', { nativeId: 'concurrent-c2' });
+        const crossAttempts = [
+          {
+            api: analystParallel, caseId: cCross1.case_id,
+            input: holdInput(erp, 'dup-concurrent-cross-a',
+              cCross1.case_id, cCross1.revision, 'PI-AGENT-0002'),
+          },
+          {
+            api: ownerParallel, caseId: cCross2.case_id,
+            input: holdInput(erp, 'dup-concurrent-cross-b',
+              cCross2.case_id, cCross2.revision, 'PI-AGENT-0002'),
+          },
+        ];
+        const crossResponses = await Promise.all(crossAttempts.map(({ api, caseId, input }) =>
+          api.inject({ method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: input })));
+        const crossStatuses = crossResponses.map((response) => response.statusCode).sort();
+        assert.deepEqual(crossStatuses, [200, 409], crossResponses.map((r) => r.body).join('\n'));
+        const winnerIndex = crossResponses.findIndex((response) => response.statusCode === 200);
+        const loser = crossResponses.find((response) => response.statusCode === 409)!;
+        conflict(loser);
+        const winnerView = crossResponses[winnerIndex]!.json<ActionView>();
+        assert.equal(winnerView.status, 'awaiting_decision');
+        assert.equal(await actionCount('copperline',
+          `capability IN ('bill.hold','bill.batch_hold') AND target_ref=$2`, ['org-a:ap:PI-AGENT-0002']), 1);
+        assert.equal((await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM p08_action_requests
+           WHERE lab_id=$1 AND request_id IN ('dup-concurrent-cross-a','dup-concurrent-cross-b')`,
+          ['copperline'])).rows[0]?.n, 1);
+        assert.equal(erp.applyAttempts, appliesBefore + 1);
+        const winner = crossAttempts[winnerIndex]!;
+        const replayed = await call<ActionView>(winner.api, {
+          method: 'POST', url: `/api/v1/cases/${winner.caseId}/requests`, payload: winner.input,
+        }, 200);
+        assert.deepEqual(replayed, winnerView);
+        assert.equal(await actionCount('copperline',
+          `capability IN ('bill.hold','bill.batch_hold') AND target_ref=$2`, ['org-a:ap:PI-AGENT-0002']), 1);
+      });
+
+      await t.test('holds in another lab or organization do not block the same invoice name', async () => {
+        const cOtherLab = await openCase('PI-WIDE-0002', 'dup-open-other-lab', {
+          lab: 'other-lab', api: outsider, nativeId: 'otherlab-wide2',
+        });
+        const otherLabHold = await call<ActionView>(outsider, {
+          method: 'POST', url: `/api/v1/cases/${cOtherLab.case_id}/requests`,
+          payload: holdInput(erp, 'dup-other-lab-hold', cOtherLab.case_id, cOtherLab.revision, 'PI-WIDE-0002'),
+        }, 200);
+        assert.equal(otherLabHold.status, 'awaiting_decision');
+        assert.equal(otherLabHold.lab_id, 'other-lab');
+
+        const cCopper = await openCase('PI-WIDE-0002', 'dup-open-copper-wide2', { nativeId: 'copper-wide2' });
+        const copperHold = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cCopper.case_id}/requests`,
+          payload: holdInput(erp, 'dup-copper-wide2', cCopper.case_id, cCopper.revision, 'PI-WIDE-0002'),
+        }, 200);
+        assert.equal(copperHold.status, 'awaiting_decision');
+        const declinedCopper = await decline(analyst, copperHold, 'dup-copper-wide2-decline');
+        assert.equal(declinedCopper.status, 'declined');
+
+        const cOrgB = await openCase('PI-AGENT-0004', 'dup-open-org-b', {
+          org: 'org-b', nativeId: 'orgb-agent4',
+        });
+        const orgBHold = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cOrgB.case_id}/requests`,
+          payload: {
+            ...holdInput(erp, 'dup-org-b-hold', cOrgB.case_id, cOrgB.revision, 'PI-AGENT-0004'),
+            target_ref: 'org-b:ap:PI-AGENT-0004',
+            peer_ref: 'org-b:ap:PI-LEGIT-0001',
+          },
+        }, 200);
+        assert.equal(orgBHold.status, 'awaiting_decision');
+        assert.equal(orgBHold.request.target_ref, 'org-b:ap:PI-AGENT-0004');
+
+        const cOrgA = await openCase('PI-AGENT-0004', 'dup-open-org-a', { nativeId: 'orga-agent4' });
+        const orgAHold = await call<ActionView>(analyst, {
+          method: 'POST', url: `/api/v1/cases/${cOrgA.case_id}/requests`,
+          payload: holdInput(erp, 'dup-org-a-hold', cOrgA.case_id, cOrgA.revision, 'PI-AGENT-0004'),
+        }, 200);
+        assert.equal(orgAHold.status, 'awaiting_decision');
+        assert.equal(orgAHold.request.target_ref, 'org-a:ap:PI-AGENT-0004');
+      });
+    } finally {
+      for (const client of clients) await client.close();
+      await erp.close();
+    }
+  });
+});
+
 test('P08 second slice: interruption, release, recheck conflicts, crash recovery and requester separation', async (t) => {
   await disposableLab(async (store, pool) => {
     await migrateP08(pool);
@@ -2680,6 +3096,559 @@ test('P08 closing slice: bounded recheck worker handles due holds, conflicts, gr
         assert.equal((await call<ActionView>(reader, `/api/v1/actions/${holdC.action_id}`, 200)).revision,
           run.view.revision);
       });
+    } finally {
+      for (const client of clients) await client.close();
+      await erp.close();
+    }
+  });
+});
+
+test('P08 edited-hold targeted recheck: blocked outcomes keep blocking, exact clearance preserves conflict and replacement keeps normal checks', async (t) => {
+  await disposableLab(async (store, pool) => {
+    await migrateP08(pool);
+    const erp = makeErp();
+    await erp.start();
+    const time = clock('2026-12-22T07:00:00.000Z');
+    const erpMap = new Map<string, string>([
+      [staffKeyId(STAFF.financeA), ERP_TOKENS.financeA],
+      [staffKeyId(STAFF.billingA), ERP_TOKENS.billingA],
+    ]);
+    let approvalsOff = false;
+    const approvals: ApprovalSource = {
+      read({ org_id, invoice_name }) {
+        if (approvalsOff || org_id !== 'org-a' || !erp.docs.has(invoice_name)) return null;
+        return approvalFor(erp, invoice_name);
+      },
+    };
+    const actions = new BoundedActions({
+      pool, config: configA(erp.baseUrl), credentials: credentialSource(new Map(), erpMap),
+      approvals, now: time.now,
+    });
+    const client = (actor: Parameters<typeof manualApi>[1]) =>
+      manualApi(store, actor, undefined, undefined, undefined, undefined, actions);
+    const analyst = client(operator);
+    const owner = client({ labId: 'copperline', principalId: 'admin' });
+    const clients = [analyst, owner];
+
+    const openCase = async (invoiceName: string, requestId: string): Promise<CaseSnapshot> => {
+      const observation = await store.ingest(connector, record(invoiceName));
+      return call<CaseSnapshot>(analyst, {
+        method: 'POST', url: '/api/v1/cases',
+        payload: { v: '1.0', request_id: requestId, evidence_ref: observation.ref },
+      }, 201);
+    };
+    const requestHold = (caseId: string, input: ActionRequestInput) => call<ActionView>(analyst, {
+      method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: input,
+    }, 200);
+    const requestBlocked = (caseId: string, input: ActionRequestInput) => analyst.inject({
+      method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: input,
+    });
+    const approve = (view: ActionView, requestId: string) => call<ActionView>(owner, {
+      method: 'POST', url: `/api/v1/actions/${view.action_id}/decisions`,
+      payload: {
+        v: '1.0', request_id: requestId, expected_revision: view.revision,
+        decision: 'approve', reason: 'A different operator approves one scoped hold for this case.',
+      },
+    }, 200);
+    const recheck = (actionId: string, requestId: string) => call<ActionView>(analyst, {
+      method: 'POST', url: `/api/v1/actions/${actionId}/rechecks`,
+      payload: { v: '1.0', request_id: requestId },
+    }, 200);
+    const recheckRaw = (actionId: string, requestId: string) => analyst.inject({
+      method: 'POST', url: `/api/v1/actions/${actionId}/rechecks`,
+      payload: { v: '1.0', request_id: requestId },
+    });
+    const invoiceGetsSince = (start: number, name?: string) => erp.callLog.slice(start).filter((entry) =>
+      entry.method === 'GET' && entry.path.startsWith('/api/resource/Purchase%20Invoice/') &&
+      (name === undefined || entry.path.endsWith(`/${name}`)));
+    const postsSince = (start: number) => erp.callLog.slice(start).filter((entry) => entry.method !== 'GET').length;
+    const editHold = async (
+      invoiceName: string, tag: string, overrides: Partial<ActionRequestInput> = {},
+    ) => {
+      const opened = await openCase(invoiceName, `open-${tag}`);
+      const requested = await requestHold(opened.case_id, holdInput(
+        erp, `hold-${tag}`, opened.case_id, opened.revision, invoiceName, overrides));
+      assert.equal(requested.status, 'awaiting_decision');
+      const held = await approve(requested, `approve-${tag}`);
+      assert.ok(Value.Check(ActionView, held));
+      assert.equal(held.status, 'executed', JSON.stringify(held));
+      erp.mutateDoc(invoiceName, { bill_no: `SUP-EDIT-${tag}`, modified_by: 'fixture-finance' });
+      const conflicted = await recheck(held.action_id, `conflict-${tag}`);
+      assert.ok(Value.Check(ActionView, conflicted));
+      assert.equal(conflicted.status, 'needs_investigation');
+      assert.equal(conflicted.reason, 'edited');
+      assert.equal(conflicted.recheck.last_result, 'conflict');
+      assert.ok(conflicted.recheck.conflict);
+      assert.equal(conflicted.recheck.conflict.kind, 'edited');
+      return { opened, held, conflicted };
+    };
+
+    try {
+      await t.test('still_held, missing, stale and paid keep blocking; a fresh not_held clears only this invoice under normal checks', async () => {
+        const { opened, held, conflicted } = await editHold('PI-WIDE-0001', 'w1');
+        const originalConflict = structuredClone(conflicted.recheck.conflict);
+        const originalGap = conflicted.recheck.gap;
+        const originalCheckedAt = conflicted.recheck.last_checked_at;
+        const originalConfirmedAt = conflicted.recheck.last_confirmed_at;
+        const applies = erp.applyAttempts;
+
+        const mark = erp.callLog.length;
+        const still = await recheck(held.action_id, 'trg-still-held');
+        assert.ok(Value.Check(ActionView, still));
+        const stillResult = still.recheck.edited_recheck;
+        assert.ok(stillResult);
+        assert.equal(stillResult.outcome, 'still_held');
+        assert.equal(stillResult.lab_id, 'copperline');
+        assert.equal(stillResult.org_id, 'org-a');
+        assert.equal(stillResult.invoice_name, 'PI-WIDE-0001');
+        assert.ok(stillResult.readback);
+        assert.ok(stillResult.observed_at);
+        assert.match(stillResult.detail, /still held/i);
+        assert.equal(still.status, 'needs_investigation');
+        assert.equal(still.reason, 'edited');
+        assert.deepEqual(still.recheck.conflict, originalConflict);
+        assert.equal(still.recheck.last_result, 'conflict');
+        assert.equal(still.recheck.gap, originalGap);
+        assert.equal(still.recheck.last_checked_at, originalCheckedAt);
+        assert.equal(still.recheck.last_confirmed_at, originalConfirmedAt);
+        assert.equal(still.recheck.unknown_since, conflicted.recheck.unknown_since);
+        assert.equal(still.recheck.unknown_until, conflicted.recheck.unknown_until);
+        assert.equal(Date.parse(still.recheck.next_at) - Date.parse(stillResult.checked_at), 30 * 60 * 1000);
+        assert.equal(erp.applyAttempts, applies);
+        assert.equal(postsSince(mark), 0);
+        assert.deepEqual(invoiceGetsSince(mark).map((entry) => entry.path),
+          ['/api/resource/Purchase%20Invoice/PI-WIDE-0001']);
+        assert.equal(erp.callLog.slice(mark).some((entry) => entry.path.includes('PI-LEGIT-0001')), false);
+
+        const markRetry = erp.callLog.length;
+        const retried = await recheck(held.action_id, 'trg-still-held');
+        assert.deepEqual(retried, still);
+        assert.equal(erp.callLog.length, markRetry);
+
+        const blockedStill = await requestBlocked(opened.case_id, holdInput(
+          erp, 'repl-blocked-still', opened.case_id, opened.revision, 'PI-WIDE-0001'));
+        assert.equal(blockedStill.statusCode, 409);
+        assert.deepEqual(blockedStill.json(), { error: 'hold_already_exists' });
+
+        erpMap.delete(staffKeyId(STAFF.financeA));
+        const markMissing = erp.callLog.length;
+        const missing = await recheck(held.action_id, 'trg-missing');
+        const missingResult = missing.recheck.edited_recheck;
+        assert.ok(missingResult);
+        assert.equal(missingResult.outcome, 'missing');
+        assert.equal(missingResult.observed_at, null);
+        assert.equal(missingResult.readback, null);
+        assert.match(missingResult.detail, /credential_unavailable/);
+        assert.equal(missing.status, 'needs_investigation');
+        assert.deepEqual(missing.recheck.conflict, originalConflict);
+        assert.equal(erp.callLog.length, markMissing);
+        erpMap.set(staffKeyId(STAFF.financeA), ERP_TOKENS.financeA);
+
+        erp.mutateDoc('PI-WIDE-0001', {
+          on_hold: 0, workflow_state: 'Pending Hold Review', modified_by: 'fixture-finance',
+        });
+        const staleDoc = erp.docs.get('PI-WIDE-0001');
+        assert.ok(staleDoc);
+        staleDoc.modified = '2026-12-20 08:00:00.000000';
+        const stale = await recheck(held.action_id, 'trg-stale');
+        const staleResult = stale.recheck.edited_recheck;
+        assert.ok(staleResult);
+        assert.equal(staleResult.outcome, 'stale');
+        assert.ok(staleResult.readback);
+        assert.match(staleResult.detail, /not newer than the stored conflict/i);
+        assert.equal(stale.status, 'needs_investigation');
+        assert.equal(stale.reason, 'edited');
+        assert.deepEqual(stale.recheck.conflict, originalConflict);
+        assert.equal(stale.recheck.last_result, 'conflict');
+        const blockedStale = await requestBlocked(opened.case_id, holdInput(
+          erp, 'repl-blocked-stale', opened.case_id, opened.revision, 'PI-WIDE-0001'));
+        assert.equal(blockedStale.statusCode, 409);
+        assert.deepEqual(blockedStale.json(), { error: 'hold_already_exists' });
+        assert.equal(erp.applyAttempts, applies);
+
+        // A genuinely newer native release with the eligible state clears this exact invoice.
+        erp.mutateDoc('PI-WIDE-0001', {
+          on_hold: 0, workflow_state: 'Pending Hold Review', modified_by: 'fixture-finance',
+        });
+        const markClear = erp.callLog.length;
+        const cleared = await recheck(held.action_id, 'trg-not-held');
+        const clearResult = cleared.recheck.edited_recheck;
+        assert.ok(clearResult);
+        assert.equal(clearResult.outcome, 'not_held');
+        assert.ok(clearResult.readback);
+        assert.equal(clearResult.readback.name, 'PI-WIDE-0001');
+        assert.equal(clearResult.readback.on_hold, false);
+        assert.equal(clearResult.readback.workflow_state, 'Pending Hold Review');
+        assert.ok(clearResult.observed_at);
+        assert.match(clearResult.detail, /normal approval evidence and authority checks/i);
+        assert.equal(cleared.status, 'needs_investigation');
+        assert.equal(cleared.reason, 'edited');
+        assert.deepEqual(cleared.recheck.conflict, originalConflict);
+        assert.equal(cleared.recheck.last_result, 'conflict');
+        assert.equal(cleared.recheck.gap, originalGap);
+        assert.equal(cleared.recheck.last_checked_at, originalCheckedAt);
+        assert.equal(cleared.recheck.last_confirmed_at, originalConfirmedAt);
+        assert.equal(Date.parse(cleared.recheck.next_at) - Date.parse(clearResult.checked_at), 30 * 60 * 1000);
+        assert.equal(postsSince(markClear), 0);
+        assert.deepEqual(invoiceGetsSince(markClear).map((entry) => entry.path),
+          ['/api/resource/Purchase%20Invoice/PI-WIDE-0001']);
+        assert.equal(erp.applyAttempts, applies);
+
+        // Normal authority still applies: no standing grant, so replacement waits for a decision.
+        const replacement = await requestHold(opened.case_id, holdInput(
+          erp, 'repl-w1', opened.case_id, opened.revision, 'PI-WIDE-0001'));
+        assert.equal(replacement.status, 'awaiting_decision');
+        assert.equal(replacement.reason, 'outside_standing_grant');
+        assert.equal(erp.applyAttempts, applies);
+
+        // Normal approval evidence still applies at dispatch.
+        approvalsOff = true;
+        const refusedReplacement = await approve(replacement, 'approve-repl-missing-evidence');
+        assert.equal(refusedReplacement.status, 'refused');
+        assert.equal(refusedReplacement.reason, 'approval_evidence_missing');
+        assert.equal(erp.applyAttempts, applies);
+        approvalsOff = false;
+
+        const freshRequest = await requestHold(opened.case_id, holdInput(
+          erp, 'repl-w1-fresh', opened.case_id, opened.revision, 'PI-WIDE-0001'));
+        assert.equal(freshRequest.status, 'awaiting_decision');
+        const executedReplacement = await approve(freshRequest, 'approve-repl-w1');
+        assert.equal(executedReplacement.status, 'executed', JSON.stringify(executedReplacement));
+        assert.equal(erp.applyAttempts, applies + 1);
+        assert.equal(executedReplacement.targets[0]?.outcome, 'held');
+        assert.equal(executedReplacement.targets[0]?.after?.on_hold, true);
+        assert.equal(erp.docs.get('PI-WIDE-0001')?.on_hold, 1);
+      });
+
+      await t.test('paid blocks and a later blocked result re-blocks an earlier clearance', async () => {
+        const { opened: cPaid, held: hPaid } = await editHold('PI-WIDE-0002', 'w2');
+        erp.mutateDoc('PI-WIDE-0002', {
+          is_paid: 1, status: 'Paid', outstanding_amount: 0, modified_by: 'fixture-finance',
+        });
+        const appliesBefore = erp.applyAttempts;
+        const paid = await recheck(hPaid.action_id, 'trg-paid');
+        const paidResult = paid.recheck.edited_recheck;
+        assert.ok(paidResult);
+        assert.equal(paidResult.outcome, 'paid');
+        assert.ok(paidResult.readback);
+        assert.match(paidResult.detail, /paid/i);
+        assert.equal(paid.status, 'needs_investigation');
+        assert.equal(paid.reason, 'edited');
+        assert.equal(paid.recheck.last_result, 'conflict');
+        const blockedPaid = await requestBlocked(cPaid.case_id, holdInput(
+          erp, 'repl-blocked-paid', cPaid.case_id, cPaid.revision, 'PI-WIDE-0002'));
+        assert.equal(blockedPaid.statusCode, 409);
+        assert.deepEqual(blockedPaid.json(), { error: 'hold_already_exists' });
+        assert.equal(erp.applyAttempts, appliesBefore);
+
+        const { opened: cRe, held: hRe, conflicted: conflictRe } = await editHold('PI-WIDE-0003', 'w3');
+        erp.mutateDoc('PI-WIDE-0003', {
+          on_hold: 0, workflow_state: 'Pending Hold Review', modified_by: 'fixture-finance',
+        });
+        const once = await recheck(hRe.action_id, 'trg-w3-clear');
+        assert.equal(once.recheck.edited_recheck?.outcome, 'not_held');
+        erp.mutateDoc('PI-WIDE-0003', {
+          is_paid: 1, status: 'Paid', outstanding_amount: 0, modified_by: 'fixture-finance',
+        });
+        const reblocked = await recheck(hRe.action_id, 'trg-w3-blocked');
+        const reblockedResult = reblocked.recheck.edited_recheck;
+        assert.ok(reblockedResult);
+        assert.equal(reblockedResult.outcome, 'paid');
+        assert.deepEqual(reblocked.recheck.conflict, structuredClone(conflictRe.recheck.conflict));
+        assert.equal(reblocked.recheck.last_result, 'conflict');
+        assert.equal(reblocked.status, 'needs_investigation');
+        assert.equal(reblocked.reason, 'edited');
+        const blockedAgain = await requestBlocked(cRe.case_id, holdInput(
+          erp, 'repl-blocked-again', cRe.case_id, cRe.revision, 'PI-WIDE-0003'));
+        assert.equal(blockedAgain.statusCode, 409);
+        assert.deepEqual(blockedAgain.json(), { error: 'hold_already_exists' });
+      });
+
+      await t.test('peer-edited conflict stays blocking and records mismatched without any native read', async () => {
+        const opened = await openCase('PI-WIDE-0004', 'open-w4');
+        const requested = await requestHold(opened.case_id, holdInput(
+          erp, 'hold-w4', opened.case_id, opened.revision, 'PI-WIDE-0004',
+          { peer_ref: 'org-a:ap:PI-WIDE-0008' }));
+        assert.equal(requested.status, 'awaiting_decision');
+        const held = await approve(requested, 'approve-w4');
+        assert.equal(held.status, 'executed', JSON.stringify(held));
+        erp.mutateDoc('PI-WIDE-0008', { bill_no: 'SUP-PEER-EDIT-0008' });
+        const conflicted = await recheck(held.action_id, 'conflict-w4');
+        assert.equal(conflicted.status, 'needs_investigation');
+        assert.equal(conflicted.reason, 'edited');
+        assert.equal(conflicted.recheck.conflict?.kind, 'edited');
+        assert.equal(conflicted.recheck.conflict?.current_readback.name, 'PI-WIDE-0008');
+        assert.deepEqual(conflicted.request.target_names, ['PI-WIDE-0004']);
+
+        const mark = erp.callLog.length;
+        const mismatched = await recheck(held.action_id, 'trg-w4-peer');
+        const result = mismatched.recheck.edited_recheck;
+        assert.ok(result);
+        assert.equal(result.outcome, 'mismatched');
+        assert.equal(result.invoice_name, 'PI-WIDE-0008');
+        assert.equal(result.observed_at, null);
+        assert.equal(result.readback, null);
+        assert.match(result.detail, /not a held target/i);
+        assert.equal(erp.callLog.length, mark);
+        assert.equal(mismatched.status, 'needs_investigation');
+        assert.equal(mismatched.reason, 'edited');
+        assert.deepEqual(mismatched.recheck.conflict, conflicted.recheck.conflict);
+        const blocked = await requestBlocked(opened.case_id, holdInput(
+          erp, 'repl-blocked-peer', opened.case_id, opened.revision, 'PI-WIDE-0004'));
+        assert.equal(blocked.statusCode, 409);
+        assert.deepEqual(blocked.json(), { error: 'hold_already_exists' });
+      });
+
+      await t.test('concurrent targeted rechecks advance one revision and an exact retry never reads again', async () => {
+        const { held, conflicted } = await editHold('PI-WIDE-0005', 'w5');
+        erp.mutateDoc('PI-WIDE-0005', {
+          on_hold: 0, workflow_state: 'Pending Hold Review', modified_by: 'fixture-finance',
+        });
+        const blocker = await pool.connect();
+        try {
+          await blocker.query('BEGIN');
+          await blocker.query('SELECT 1 FROM p08_actions WHERE lab_id=$1 AND action_id=$2 FOR UPDATE',
+            ['copperline', held.action_id]);
+          const mark = erp.callLog.length;
+          const first = recheckRaw(held.action_id, 'trg-race-1');
+          const second = recheckRaw(held.action_id, 'trg-race-2');
+          const deadline = Date.now() + 5000;
+          while (invoiceGetsSince(mark, 'PI-WIDE-0005').length < 2) {
+            if (Date.now() > deadline) throw new Error('concurrent targeted rechecks did not read the invoice');
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          await blocker.query('COMMIT');
+          const [r1, r2] = await Promise.all([first, second]);
+          const responses = [r1, r2];
+          const winners = responses.filter((response) => response.statusCode === 200);
+          const conflicts = responses.filter((response) => response.statusCode === 409);
+          assert.equal(winners.length, 1, responses.map((r) => `${r.statusCode} ${r.body}`).join('\n'));
+          assert.equal(conflicts.length, 1);
+          assert.deepEqual(conflicts[0]!.json(), { error: 'action_revision_conflict' });
+          const won = winners[0]!.json<ActionView>();
+          assert.ok(Value.Check(ActionView, won));
+          assert.equal(won.revision, conflicted.revision + 1);
+          assert.equal(won.recheck.edited_recheck?.outcome, 'not_held');
+          const winnerId = r1.statusCode === 200 ? 'trg-race-1' : 'trg-race-2';
+          const { rows: receipts } = await pool.query<{ request_id: string }>(`
+            SELECT request_id FROM p08_action_rechecks
+            WHERE lab_id=$1 AND action_id=$2 AND request_id IN ('trg-race-1','trg-race-2')
+            ORDER BY request_id`, ['copperline', held.action_id]);
+          assert.deepEqual(receipts.map((row) => row.request_id), [winnerId]);
+          assert.equal(postsSince(mark), 0);
+
+          const markRetry = erp.callLog.length;
+          const retried = await recheck(held.action_id, winnerId);
+          assert.deepEqual(retried, won);
+          assert.equal(erp.callLog.length, markRetry);
+        } finally {
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          blocker.release();
+        }
+      });
+    } finally {
+      for (const client of clients) await client.close();
+      await erp.close();
+    }
+  });
+});
+
+test('P08 targeted edited-hold worker: unresolved conflict rechecks only the exact target, clears once, keeps history and sends no new notification', async (t) => {
+  await disposableLab(async (store, pool) => {
+    await migrateP08(pool);
+    const erp = makeErp();
+    await erp.start();
+    const time = clock('2026-12-22T05:00:00.000Z');
+    const approvals: ApprovalSource = {
+      read({ org_id, invoice_name }) {
+        if (org_id !== 'org-a' || !erp.docs.has(invoice_name)) return null;
+        return approvalFor(erp, invoice_name);
+      },
+    };
+    const actions = new BoundedActions({
+      pool, config: configA(erp.baseUrl), credentials: credentials(), approvals, now: time.now,
+    });
+    const client = (actor: Parameters<typeof manualApi>[1]) =>
+      manualApi(store, actor, undefined, undefined, undefined, undefined, actions);
+    const analyst = client(operator);
+    const owner = client({ labId: 'copperline', principalId: 'admin' });
+    const clients = [analyst, owner];
+    const ingestAndOpen = async (invoiceName: string, requestId: string): Promise<CaseSnapshot> => {
+      const observation = await store.ingest(connector, record(invoiceName));
+      return call<CaseSnapshot>(analyst, {
+        method: 'POST', url: '/api/v1/cases',
+        payload: { v: '1.0', request_id: requestId, evidence_ref: observation.ref },
+      }, 201);
+    };
+    const enableGrant = async (requestId: string, grantId: string, invoiceName: string) => {
+      const grant = await call<StandingGrant>(owner, {
+        method: 'POST', url: '/api/v1/authority/changes',
+        payload: grantInput(requestId, `org-a:ap:${invoiceName}`, {
+          grant_id: grantId,
+          valid_from: '2026-12-22T04:00:00.000Z',
+          valid_until: '2026-12-22T23:00:00.000Z',
+        }),
+      }, 200);
+      assert.equal(grant.status, 'active');
+    };
+    const invoiceGetsSince = (start: number) => erp.callLog.slice(start).filter((entry) =>
+      entry.method === 'GET' && entry.path.startsWith('/api/resource/Purchase%20Invoice/'));
+    const postsSince = (start: number) => erp.callLog.slice(start).filter((entry) => entry.method !== 'GET').length;
+    const runCount = async () => (await pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM p08_recheck_runs WHERE lab_id=$1', ['copperline'])).rows[0]?.n ?? -1;
+    const notificationCount = async () => (await pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM p08_owner_notifications WHERE lab_id=$1', ['copperline'])).rows[0]?.n ?? -1;
+    const latestRun = async (actionId: string) => (await pool.query<{
+      trigger: string; notification_id: string | null; result: ActionView;
+    }>(`SELECT trigger, notification_id::text AS notification_id, result
+        FROM p08_recheck_runs WHERE lab_id=$1 AND action_id=$2
+        ORDER BY recorded_at DESC, run_id DESC LIMIT 1`, ['copperline', actionId])).rows[0];
+
+    try {
+      const caseA = await ingestAndOpen('PI-DUP-0001', 'open-worker-edit-a');
+      const caseB = await ingestAndOpen('PI-DUP-0002', 'open-worker-edit-b');
+      const caseC = await ingestAndOpen('PI-WIDE-0007', 'open-worker-edit-c');
+      await enableGrant('grant-edit-a', 'grant-edit-a-id', 'PI-DUP-0001');
+      await enableGrant('grant-edit-b', 'grant-edit-b-id', 'PI-DUP-0002');
+      await enableGrant('grant-edit-c', 'grant-edit-c-id', 'PI-WIDE-0007');
+      const recheckAt = '2026-12-22T05:30:00.000Z';
+      const holdA = await call<ActionView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseA.case_id}/requests`,
+        payload: holdInput(erp, 'we-hold-a', caseA.case_id, caseA.revision, 'PI-DUP-0001', { recheck_at: recheckAt }),
+      }, 200);
+      const holdB = await call<ActionView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseB.case_id}/requests`,
+        payload: holdInput(erp, 'we-hold-b', caseB.case_id, caseB.revision, 'PI-DUP-0002', { recheck_at: recheckAt }),
+      }, 200);
+      const holdC = await call<ActionView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseC.case_id}/requests`,
+        payload: holdInput(erp, 'we-hold-c', caseC.case_id, caseC.revision, 'PI-WIDE-0007', {
+          recheck_at: recheckAt, peer_ref: 'org-a:ap:PI-WIDE-0008',
+        }),
+      }, 200);
+      for (const hold of [holdA, holdB, holdC]) {
+        assert.ok(Value.Check(ActionView, hold));
+        assert.equal(hold.status, 'executed', JSON.stringify(hold));
+        assert.equal(hold.targets[0]?.outcome, 'held');
+      }
+      assert.equal(erp.applyAttempts, 3);
+
+      erp.mutateDoc('PI-DUP-0001', { bill_no: 'SUP-WK-EDIT-A', modified_by: 'fixture-finance' });
+      erp.mutateDoc('PI-DUP-0002', { bill_no: 'SUP-WK-EDIT-B', modified_by: 'fixture-finance' });
+      erp.mutateDoc('PI-WIDE-0008', { bill_no: 'SUP-WK-EDIT-PEER', modified_by: 'fixture-finance' });
+      time.advanceTo('2026-12-22T05:31:00.000Z');
+      const standard = await runRecheckWorker(actions);
+      assert.equal(standard.checked_at, '2026-12-22T05:31:00.000Z');
+      assert.equal(standard.due, 3);
+      assert.equal(standard.processed, 3);
+      assert.equal(await runCount(), 3);
+      assert.equal(await notificationCount(), 3);
+      assert.equal(erp.applyAttempts, 3);
+      for (const hold of [holdA, holdB, holdC]) {
+        const view = await call<ActionView>(analyst, `/api/v1/actions/${hold.action_id}`, 200);
+        assert.equal(view.status, 'needs_investigation');
+        assert.equal(view.reason, 'edited');
+        assert.equal(view.recheck.last_result, 'conflict');
+        assert.equal(view.recheck.conflict?.kind, 'edited');
+      }
+      const cView = await call<ActionView>(analyst, `/api/v1/actions/${holdC.action_id}`, 200);
+      assert.equal(cView.recheck.conflict?.current_readback.name, 'PI-WIDE-0008');
+
+      // A due pass selects only A and B (edited targets); C's peer-edited conflict is out of scope.
+      time.advanceTo('2026-12-22T06:02:00.000Z');
+      const markTargeted = erp.callLog.length;
+      const targeted = await runRecheckWorker(actions);
+      assert.equal(targeted.checked_at, '2026-12-22T06:02:00.000Z');
+      assert.equal(targeted.due, 2);
+      assert.equal(targeted.processed, 2);
+      assert.deepEqual(targeted.runs.map((run) => run.action_id).sort(), [holdA.action_id, holdB.action_id].sort());
+      assert.equal(erp.applyAttempts, 3);
+      assert.equal(postsSince(markTargeted), 0);
+      assert.deepEqual(new Set(invoiceGetsSince(markTargeted).map((entry) => entry.path)),
+        new Set(['/api/resource/Purchase%20Invoice/PI-DUP-0001', '/api/resource/Purchase%20Invoice/PI-DUP-0002']));
+      assert.equal(invoiceGetsSince(markTargeted).some((entry) => entry.path.includes('PI-WIDE-0008')), false);
+      assert.equal(await notificationCount(), 3);
+      assert.equal(await runCount(), 5);
+      for (const hold of [holdA, holdB]) {
+        const view = await call<ActionView>(analyst, `/api/v1/actions/${hold.action_id}`, 200);
+        assert.equal(view.status, 'needs_investigation');
+        assert.equal(view.reason, 'edited');
+        assert.equal(view.recheck.last_result, 'conflict');
+        assert.equal(view.recheck.edited_recheck?.outcome, 'still_held');
+        assert.equal(view.recheck.last_checked_at, '2026-12-22T05:31:00.000Z');
+        assert.equal(view.recheck.edited_recheck?.checked_at, '2026-12-22T06:02:00.000Z');
+        assert.equal(view.recheck.next_at, '2026-12-22T06:32:00.000Z');
+        assert.ok(view.recheck.conflict);
+        const run = await latestRun(hold.action_id);
+        assert.equal(run?.trigger, 'due');
+        assert.equal(run?.notification_id, null);
+        assert.equal(run?.result.recheck.edited_recheck?.outcome, 'still_held');
+      }
+      const cAfter = await call<ActionView>(analyst, `/api/v1/actions/${holdC.action_id}`, 200);
+      assert.equal(cAfter.revision, cView.revision);
+      assert.equal(cAfter.recheck.edited_recheck, undefined);
+      assert.equal(cAfter.recheck.next_at, cView.recheck.next_at);
+      assert.ok((await latestRun(holdC.action_id))?.notification_id);
+
+      // A native release clears A only; B stays blocking and C stays untouched. No new notification.
+      time.advanceTo('2026-12-22T06:33:00.000Z');
+      erp.mutateDoc('PI-DUP-0001', {
+        on_hold: 0, workflow_state: 'Pending Hold Review', modified_by: 'fixture-finance',
+      });
+      const markClear = erp.callLog.length;
+      const cleared = await runRecheckWorker(actions);
+      assert.equal(cleared.due, 2);
+      assert.equal(cleared.processed, 2);
+      assert.equal(await notificationCount(), 3);
+      assert.equal(await runCount(), 7);
+      assert.equal(erp.applyAttempts, 3);
+      assert.equal(postsSince(markClear), 0);
+      const aView = await call<ActionView>(analyst, `/api/v1/actions/${holdA.action_id}`, 200);
+      assert.equal(aView.status, 'needs_investigation');
+      assert.equal(aView.reason, 'edited');
+      assert.equal(aView.recheck.last_result, 'conflict');
+      assert.equal(aView.recheck.edited_recheck?.outcome, 'not_held');
+      assert.equal(aView.recheck.edited_recheck?.readback?.on_hold, false);
+      assert.match(aView.recheck.edited_recheck?.detail ?? '', /normal approval evidence and authority checks/i);
+      assert.equal(aView.recheck.edited_recheck?.checked_at, '2026-12-22T06:33:00.000Z');
+      assert.equal(aView.recheck.next_at, '2026-12-22T07:03:00.000Z');
+      assert.equal(aView.recheck.last_checked_at, '2026-12-22T05:31:00.000Z');
+      const bView = await call<ActionView>(analyst, `/api/v1/actions/${holdB.action_id}`, 200);
+      assert.equal(bView.recheck.edited_recheck?.outcome, 'still_held');
+      const aRun = await latestRun(holdA.action_id);
+      assert.equal(aRun?.trigger, 'due');
+      assert.equal(aRun?.notification_id, null);
+      assert.equal(aRun?.result.recheck.edited_recheck?.outcome, 'not_held');
+
+      const repeat = await runRecheckWorker(actions);
+      assert.equal(repeat.due, 0);
+      assert.equal(repeat.processed, 0);
+      assert.deepEqual(repeat.runs, []);
+      assert.equal(await runCount(), 7);
+      assert.equal(await notificationCount(), 3);
+
+      // Replacement for A is allowed under normal checks; B and C's target stay blocked.
+      const replA = await call<ActionView>(analyst, {
+        method: 'POST', url: `/api/v1/cases/${caseA.case_id}/requests`,
+        payload: holdInput(erp, 'we-repl-a', caseA.case_id, caseA.revision, 'PI-DUP-0001', { recheck_at: recheckAt }),
+      }, 200);
+      assert.equal(replA.status, 'executed', JSON.stringify(replA));
+      assert.equal(replA.targets[0]?.outcome, 'held');
+      assert.equal(erp.applyAttempts, 4);
+      const replB = await analyst.inject({
+        method: 'POST', url: `/api/v1/cases/${caseB.case_id}/requests`,
+        payload: holdInput(erp, 'we-repl-b', caseB.case_id, caseB.revision, 'PI-DUP-0002', { recheck_at: recheckAt }),
+      });
+      assert.equal(replB.statusCode, 409);
+      assert.deepEqual(replB.json(), { error: 'hold_already_exists' });
+      const replC = await analyst.inject({
+        method: 'POST', url: `/api/v1/cases/${caseC.case_id}/requests`,
+        payload: holdInput(erp, 'we-repl-c', caseC.case_id, caseC.revision, 'PI-WIDE-0007', {
+          recheck_at: recheckAt, peer_ref: 'org-a:ap:PI-WIDE-0008',
+        }),
+      });
+      assert.equal(replC.statusCode, 409);
+      assert.deepEqual(replC.json(), { error: 'hold_already_exists' });
     } finally {
       for (const client of clients) await client.close();
       await erp.close();

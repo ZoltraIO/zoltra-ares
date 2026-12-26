@@ -28,15 +28,27 @@ export const InvoiceRecheckWork = Type.Object({
   invoice_name: InvoiceName, peer_ref: TargetRef, peer_name: InvoiceName,
   expected_state: Type.Literal('held'),
 }, Closed);
+// Targeted read-only recheck for an unresolved edited-hold conflict. It names
+// only the exact conflict invoice and never carries a peer, so the connector
+// reads that one invoice and sends no native write. Ordinary invoice.recheck
+// keeps the peer requirement.
+export const InvoiceEditedRecheckWork = Type.Object({
+  v: Version, work_id: Id, attempt_id: Id, kind: Type.Literal('invoice.edited_recheck'),
+  action_id: Id, org_id: Id,
+  invoice_name: InvoiceName,
+}, Closed);
 export const TicketReplyWork = Type.Object({
   v: Version, work_id: Id, attempt_id: Id, kind: Type.Literal('ticket.reply'),
   action_id: Id, case_id: Id, org_id: Id, ticket_id: Type.Integer({ minimum: 1, maximum: 2147483647 }),
   body: Type.String({ minLength: 1, maxLength: 1200, pattern: '\\S' }),
 }, Closed);
-export const ConnectorWork = Type.Union([InvoiceHoldWork, InvoiceRecheckWork, TicketReplyWork]);
+export const ConnectorWork = Type.Union([
+  InvoiceHoldWork, InvoiceRecheckWork, InvoiceEditedRecheckWork, TicketReplyWork,
+]);
 export type ConnectorWork = Static<typeof ConnectorWork>;
 export type InvoiceHoldWork = Static<typeof InvoiceHoldWork>;
 export type InvoiceRecheckWork = Static<typeof InvoiceRecheckWork>;
+export type InvoiceEditedRecheckWork = Static<typeof InvoiceEditedRecheckWork>;
 export type TicketReplyWork = Static<typeof TicketReplyWork>;
 
 export const ConnectorWorkResponse = Type.Object({
@@ -82,6 +94,19 @@ export const RecheckReceipt = Type.Object({
 }, Closed);
 export type RecheckReceipt = Static<typeof RecheckReceipt>;
 
+export const EditedRecheckReceipt = Type.Object({
+  v: Version, work_id: Id, attempt_id: Id, kind: Type.Literal('invoice.edited_recheck'),
+  outcome: Type.Union([Type.Literal('checked'), Type.Literal('unavailable')]),
+  detail: Detail,
+  // Null when the read-only billing identity could not be established; an
+  // unavailable identity never counts as an independent confirmation.
+  reader_user_id: Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()]),
+  // Only the targeted conflict invoice is read; there is no peer readback.
+  invoice: Type.Union([InvoiceObservation, Type.Null()]),
+  finished_at: Time,
+}, Closed);
+export type EditedRecheckReceipt = Static<typeof EditedRecheckReceipt>;
+
 export const ReplyReceipt = Type.Object({
   v: Version, work_id: Id, attempt_id: Id, kind: Type.Literal('ticket.reply'),
   outcome: Type.Union([Type.Literal('replied'), Type.Literal('refused'), Type.Literal('unknown')]),
@@ -103,7 +128,9 @@ export const ReplyReceipt = Type.Object({
 }, Closed);
 export type ReplyReceipt = Static<typeof ReplyReceipt>;
 
-export const ConnectorReceipt = Type.Union([HoldReceipt, RecheckReceipt, ReplyReceipt]);
+export const ConnectorReceipt = Type.Union([
+  HoldReceipt, RecheckReceipt, EditedRecheckReceipt, ReplyReceipt,
+]);
 export type ConnectorReceipt = Static<typeof ConnectorReceipt>;
 
 // Durable per-work intent written by the Copperline lab connector before any
@@ -121,6 +148,11 @@ export const RecheckWorkIntent = Type.Object({
   invoice_name: InvoiceName, peer_name: InvoiceName, started_at: Time,
 }, Closed);
 export type RecheckWorkIntent = Static<typeof RecheckWorkIntent>;
+export const EditedRecheckWorkIntent = Type.Object({
+  v: Version, work_id: Id, attempt_id: Id, kind: Type.Literal('invoice.edited_recheck'),
+  invoice_name: InvoiceName, started_at: Time,
+}, Closed);
+export type EditedRecheckWorkIntent = Static<typeof EditedRecheckWorkIntent>;
 export const ReplyWorkIntent = Type.Object({
   v: Version, work_id: Id, attempt_id: Id, kind: Type.Literal('ticket.reply'),
   ticket_id: Type.Integer({ minimum: 1, maximum: 2147483647 }),
@@ -134,7 +166,9 @@ export const ReplyWorkIntent = Type.Object({
   )),
 }, Closed);
 export type ReplyWorkIntent = Static<typeof ReplyWorkIntent>;
-export const WorkIntent = Type.Union([HoldWorkIntent, RecheckWorkIntent, ReplyWorkIntent]);
+export const WorkIntent = Type.Union([
+  HoldWorkIntent, RecheckWorkIntent, EditedRecheckWorkIntent, ReplyWorkIntent,
+]);
 export type WorkIntent = Static<typeof WorkIntent>;
 
 export const WorkReceiptAck = Type.Object({

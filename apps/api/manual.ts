@@ -133,6 +133,12 @@ function legacyActionView(view: ActionView): ActionView {
     },
     recheck: {
       ...view.recheck,
+      ...(view.recheck.edited_recheck ? {
+        edited_recheck: {
+          ...view.recheck.edited_recheck,
+          readback: legacyInvoiceOrNull(view.recheck.edited_recheck.readback),
+        },
+      } : {}),
       conflict: view.recheck.conflict === null ? null : {
         ...view.recheck.conflict,
         previous_readback: legacyInvoice(view.recheck.conflict.previous_readback),

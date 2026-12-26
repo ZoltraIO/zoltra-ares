@@ -6,7 +6,8 @@ import type { NativeAdapter, StoredArticle } from '../../apps/connector/native.j
 import { processWork, type ConnectorWorkClient } from '../../apps/connector/worker.js';
 import { readWorkIntent, readWorkReceipt, writeWorkIntent } from '../../apps/connector/work-state.js';
 import type {
-  ConnectorReceipt, ConnectorWork, InvoiceHoldWork, InvoiceRecheckWork, TicketReplyWork,
+  ConnectorReceipt, ConnectorWork, InvoiceEditedRecheckWork, InvoiceHoldWork,
+  InvoiceRecheckWork, TicketReplyWork,
 } from '../../packages/contracts/connector-work.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
 
@@ -67,6 +68,12 @@ const recheckWork: InvoiceRecheckWork = {
   peer_name: PEER, expected_state: 'held',
 };
 
+const editedRecheckWork: InvoiceEditedRecheckWork = {
+  v: '1.0', work_id: 'work-edited-recheck-1', attempt_id: 'att-edited-recheck-1',
+  kind: 'invoice.edited_recheck', action_id: 'act-hold-1', org_id: 'org-a',
+  invoice_name: INVOICE,
+};
+
 function fakeClient() {
   const starts: Array<{ workId: string; attemptId: string }> = [];
   const receipts: Array<{ workId: string; receipt: ConnectorReceipt }> = [];
@@ -95,12 +102,16 @@ function fakeNative(options: {
   alreadyHeld?: boolean;
   articles?: StoredArticle[];
   loggedUserThrows?: 'finance' | 'billing' | null;
+  peerUnavailable?: boolean;
+  invoiceUnavailable?: boolean;
 } = {}) {
   const state = {
     invoice: options.alreadyHeld ? heldObservation(INVOICE) : observation(INVOICE),
     peer: peerObservation(),
     applies: 0,
     creates: 0,
+    logged: [] as string[],
+    reads: [] as Array<{ credential: string; name: string }>,
     nextArticleId: 9001,
     articles: [...(options.articles ?? [])],
   };
@@ -126,6 +137,7 @@ function fakeNative(options: {
     },
     erp: {
       async loggedUser(credential) {
+        state.logged.push(credential);
         const finance = credential === 'finance-key:finance-secret';
         if ((finance && options.loggedUserThrows === 'finance') ||
             (!finance && options.loggedUserThrows === 'billing')) {
@@ -133,14 +145,22 @@ function fakeNative(options: {
         }
         return finance ? FINANCE_ID : BILLING_ID;
       },
-      async readInvoice(_credential, name) {
-        if (name === INVOICE) return state.invoice;
-        if (name === PEER) return state.peer;
+      async readInvoice(credential, name) {
+        state.reads.push({ credential, name });
+        if (name === INVOICE) {
+          if (options.invoiceUnavailable) throw new Error('erp_read_503');
+          return state.invoice;
+        }
+        if (name === PEER) {
+          if (options.peerUnavailable) throw new Error('erp_read_503');
+          return state.peer;
+        }
         throw new Error('unknown_invoice');
       },
-      async readOptionalInvoice(_credential, name) {
-        if (name === INVOICE) return state.invoice;
-        if (name === PEER) return state.peer;
+      async readOptionalInvoice(credential, name) {
+        state.reads.push({ credential, name });
+        if (name === INVOICE) return options.invoiceUnavailable ? null : state.invoice;
+        if (name === PEER) return options.peerUnavailable ? null : state.peer;
         return null;
       },
       async applyWorkflow(name) {
@@ -383,6 +403,97 @@ test('a pre-existing matching article is not this reply intent result and recove
   assert.equal(ambiguous.result.outcome, 'unknown');
   assert.equal(ambiguous.receipt?.detail, 'reply_reconciliation_ambiguous');
   assert.equal(ambiguous.creates, 0);
+});
+
+test('targeted edited recheck reads only the conflict invoice with an unavailable peer and never writes', async () => {
+  await withPrivateDir(async (directory) => {
+    const log = () => {};
+    const first = fakeClient();
+    const { native, state } = fakeNative({ peerUnavailable: true });
+    const processed = await processWork(
+      first.client, native, directory, editedRecheckWork as ConnectorWork, log);
+    assert.deepEqual(processed, { executed: true, resumed: false, outcome: 'checked' });
+    assert.equal(first.receipts.length, 1);
+    const receipt = first.receipts[0]?.receipt as Record<string, unknown> | undefined;
+    assert.equal(receipt?.kind, 'invoice.edited_recheck');
+    assert.equal(receipt?.outcome, 'checked');
+    assert.equal(receipt?.detail, null);
+    assert.equal(receipt?.reader_user_id, BILLING_ID);
+    assert.equal((receipt?.invoice as { name?: string } | null)?.name, INVOICE);
+    assert.equal(receipt !== undefined && 'peer' in receipt, false);
+    assert.equal(state.applies, 0);
+    assert.equal(state.creates, 0);
+    assert.deepEqual(state.logged, ['billing-key:billing-secret']);
+    assert.deepEqual(state.reads, [{ credential: 'billing-key:billing-secret', name: INVOICE }]);
+    const intent = await readWorkIntent(directory, editedRecheckWork.work_id);
+    assert.equal(intent?.kind, 'invoice.edited_recheck');
+    assert.equal(intent?.attempt_id, editedRecheckWork.attempt_id);
+    assert.equal((intent as { invoice_name?: string }).invoice_name, INVOICE);
+    assert.equal(intent !== null && 'peer_name' in intent, false);
+    assert.deepEqual(await readWorkReceipt(directory, editedRecheckWork.work_id), receipt);
+
+    // A restarted process resubmits the stored receipt without reading again.
+    const second = fakeClient();
+    const resumed = await processWork(
+      second.client, native, directory, editedRecheckWork as ConnectorWork, log);
+    assert.deepEqual(resumed, { executed: false, resumed: true, outcome: 'checked' });
+    assert.equal(state.reads.length, 1);
+    assert.deepEqual(second.receipts[0]?.receipt, receipt);
+  });
+
+  const missingDir = await mkdtemp('/tmp/ares-p02-worker-edited-missing-');
+  try {
+    const client = fakeClient();
+    const { native, state } = fakeNative({ loggedUserThrows: 'billing' });
+    const unavailable = await processWork(
+      client.client, native, missingDir, editedRecheckWork as ConnectorWork, () => {});
+    assert.deepEqual(unavailable, { executed: true, resumed: false, outcome: 'unavailable' });
+    const receipt = client.receipts[0]?.receipt as Record<string, unknown> | undefined;
+    assert.equal(receipt?.kind, 'invoice.edited_recheck');
+    assert.equal(receipt?.detail, 'reader_unavailable');
+    assert.equal(receipt?.reader_user_id, null);
+    assert.equal(receipt?.invoice, null);
+    assert.equal(state.reads.length, 0);
+    assert.equal(state.applies, 0);
+  } finally {
+    for (const name of await readdir(missingDir)) await unlink(join(missingDir, name));
+    await rmdir(missingDir);
+  }
+});
+
+test('ordinary recheck still requires the peer while targeted edited recheck does not', async () => {
+  await withPrivateDir(async (directory) => {
+    const client = fakeClient();
+    const { native, state } = fakeNative({ peerUnavailable: true });
+    const result = await processWork(client.client, native, directory, recheckWork as ConnectorWork, () => {});
+    assert.deepEqual(result, { executed: true, resumed: false, outcome: 'unavailable' });
+    const receipt = client.receipts[0]?.receipt as Record<string, unknown> | undefined;
+    assert.equal(receipt?.kind, 'invoice.recheck');
+    assert.equal(receipt?.detail, 'read_failed');
+    assert.equal(receipt?.reader_user_id, BILLING_ID);
+    assert.equal((receipt?.invoice as { name?: string } | null)?.name, INVOICE);
+    assert.equal(receipt?.peer, null);
+    assert.deepEqual(state.reads.map((entry) => entry.name), [INVOICE, PEER]);
+    assert.equal(state.reads.every((entry) => entry.credential === 'billing-key:billing-secret'), true);
+    assert.equal(state.applies, 0);
+  });
+
+  const okDir = await mkdtemp('/tmp/ares-p02-worker-recheck-peer-ok-');
+  try {
+    const client = fakeClient();
+    const { native, state } = fakeNative();
+    const result = await processWork(client.client, native, okDir, recheckWork as ConnectorWork, () => {});
+    assert.deepEqual(result, { executed: true, resumed: false, outcome: 'checked' });
+    const receipt = client.receipts[0]?.receipt as Record<string, unknown> | undefined;
+    assert.equal(receipt?.kind, 'invoice.recheck');
+    assert.equal(receipt?.detail, null);
+    assert.equal((receipt?.peer as { name?: string } | null)?.name, PEER);
+    assert.deepEqual(state.reads.map((entry) => entry.name), [INVOICE, PEER]);
+    assert.equal(state.applies, 0);
+  } finally {
+    for (const name of await readdir(okDir)) await unlink(join(okDir, name));
+    await rmdir(okDir);
+  }
 });
 
 test('normal reply creates one attributed article and a stored receipt prevents a duplicate', async () => {

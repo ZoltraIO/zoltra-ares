@@ -9,7 +9,7 @@ import { connector, disposableLab, operator, viewer } from '../../apps/api/synth
 import { CaseSnapshot, ResolveCase, Subject, type SourceRecord } from '../../packages/contracts/v1.js';
 import {
   ActionDecisionInput, ActionRequestInput, AuthorityChangeInput, PauseChangeInput, RecheckInput,
-  type ApprovalEvidence, type DefenderToolTurnView, type EnableGrantChange, type ToolTurnPacket,
+  type ActionView, type ApprovalEvidence, type DefenderToolTurnView, type EnableGrantChange, type ToolTurnPacket,
 } from '../../packages/contracts/p08.js';
 import {
   ChatMessageInput, ConversationQuery, DraftInput, DraftsQuery, FindingInput, HandoffAckInput, HandoffInput,
@@ -204,22 +204,7 @@ export async function withInterveneFixture<T>(role: Role, run: (fixture: Fixture
         const caseId = caseA.snapshot.case_id;
         const otherId = caseB.snapshot.case_id;
 
-        // 2. A wider request the analyst raised: two invoices, so it waits for a decision.
-        await expect(seeder, { method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: {
-          v: '1.0', request_id: 'p10b-wide', expected_case_revision: caseA.snapshot.revision,
-          capability: 'bill.batch_hold', target_ref: 'org-a:ap:batch',
-          target_names: [CASE_INVOICE, OTHER_INVOICE],
-          target_revisions: [CASE_INVOICE, OTHER_INVOICE].map((name) => ({ invoice_name: name, expected_revision: revisionOf(name) })),
-          peer_ref: PEER_REF, expected_target_revision: revisionOf(CASE_INVOICE),
-          purpose: 'The same changed payee approval appears on a second invoice from this supplier.',
-          expected_effect: `Exclude ${CASE_INVOICE} and ${OTHER_INVOICE} from the next eligible payment run.`,
-          impact: 'Two supplier payments may be delayed while Finance reviews the wider scope.',
-          undo: 'Finance review and release under its own authorized identity.',
-          no_reply: 'Silence leaves the wider request pending and does not authorize any hold.',
-          recheck_at: recheckAt,
-        } satisfies ActionRequestInput }, 200);
-
-        // 3. Standing grants. One the owner revoked earlier, one active for the loaded case's invoice.
+        // 2. Standing grants. One the owner revoked earlier, one active for the loaded case's invoice.
         const grant = (requestId: string, grantId: string, name: string, expected = 0): EnableGrantChange => ({
           v: '1.0', request_id: requestId, kind: 'enable_grant', expected_revision: expected, grant_id: grantId,
           action: 'bill.hold', org_id: 'org-a', invoice_class: 'supplier_invoice',
@@ -238,13 +223,52 @@ export async function withInterveneFixture<T>(role: Role, run: (fixture: Fixture
         } }, 200);
         await expect(owner, { method: 'POST', url: '/api/v1/authority/changes', payload: grant('p10b-grant', 'grant-hold-wide-0001', CASE_INVOICE) }, 200);
 
-        // 4. The fixture defender evaluates the loaded case. Its hold runs inside the grant without waiting.
+        // 3. The fixture defender evaluates the loaded case. Its hold runs inside the grant without waiting.
         const created = await expect(seeder, { method: 'POST', url: '/api/v1/defender/tool-turns', payload: {
           v: '1.0', request_id: 'p10b-turn', case_id: caseId, agent_id: AGENT_ID,
         } }, 202) as DefenderToolTurnView;
         await expect(seeder, `/api/v1/defender/tool-turns/${created.turn_id}`, 200);
 
-        // 5. Two saved precedents: one that still matches the defender's holds on this case, and one
+        // 4. Finance releases that hold through ARES, confirmed by readback. One invoice carries at
+        //    most one open hold action, so this release is what lets a fresh wider request wait on it.
+        const listed = await expect(seeder, '/api/v1/actions', 200) as { actions: ActionView[] };
+        const held = listed.actions.find((item) => item.case_id === caseId &&
+          item.request.capability === 'bill.hold' && item.status === 'executed');
+        if (!held) throw new Error('seed failed: the defender hold did not execute');
+        const releaseRequest = await expect(seeder, { method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: {
+          v: '1.0', request_id: 'p10b-release', expected_case_revision: caseA.snapshot.revision,
+          capability: 'bill.release', hold_action_id: held.action_id,
+          target_ref: `org-a:ap:${CASE_INVOICE}`, peer_ref: PEER_REF,
+          expected_target_revision: revisionOf(CASE_INVOICE),
+          purpose: 'Return the hold this system placed after Finance review.',
+          expected_effect: 'Return this invoice to its prior payable workflow state.',
+          impact: 'The supplier invoice becomes payable again; no payment is created.',
+          undo: 'Finance may place its own hold under its own authorized identity.',
+          no_reply: 'Silence never authorizes a release.',
+          recheck_at: recheckAt,
+        } satisfies ActionRequestInput }, 200) as ActionView;
+        const released = await expect(owner, { method: 'POST', url: `/api/v1/actions/${releaseRequest.action_id}/decisions`, payload: {
+          v: '1.0', request_id: 'p10b-release-decide', expected_revision: releaseRequest.revision,
+          decision: 'approve', reason: 'Approve this one release after Finance review.',
+        } }, 200) as ActionView;
+        if (released.status !== 'executed') throw new Error('seed failed: the release did not execute');
+
+        // 5. A wider request the analyst raised: two invoices, so it waits for a decision.
+        await expect(seeder, { method: 'POST', url: `/api/v1/cases/${caseId}/requests`, payload: {
+          v: '1.0', request_id: 'p10b-wide', expected_case_revision: caseA.snapshot.revision,
+          capability: 'bill.batch_hold', target_ref: 'org-a:ap:batch',
+          target_names: [CASE_INVOICE, 'PI-WIDE-0003'],
+          target_revisions: [CASE_INVOICE, 'PI-WIDE-0003'].map((name) => ({ invoice_name: name, expected_revision: revisionOf(name) })),
+          peer_ref: PEER_REF, expected_target_revision: revisionOf(CASE_INVOICE),
+          purpose: 'The same changed payee approval appears on a second invoice from this supplier.',
+          expected_effect: `Exclude ${CASE_INVOICE} and PI-WIDE-0003 from the next eligible payment run.`,
+          impact: 'Two supplier payments may be delayed while Finance reviews the wider scope.',
+          undo: 'Finance review and release under its own authorized identity.',
+          no_reply: 'Silence leaves the wider request pending and does not authorize any hold.',
+          recheck_at: recheckAt,
+        } satisfies ActionRequestInput }, 200);
+
+        // 6. Two saved precedents: one that still matches the defender's holds on this case, and one
         //    whose identity no longer matches (a changed fact invalidates it).
         const precedent = (requestId: string, agent: string, instruction: string): PrecedentBody => ({
           v: '1.0', request_id: requestId, instruction, org_id: 'org-a', identities: [agent],
@@ -257,7 +281,7 @@ export async function withInterveneFixture<T>(role: Role, run: (fixture: Fixture
         await expect(seeder, { method: 'POST', url: '/api/v1/precedents', payload: precedent('p10b-precedent-2', 'fixture-defender-0',
           'Expect the retired defender to hold changed-payee invoices for this supplier.') }, 200);
 
-        // 6. A finding the owner recorded earlier, citing the case's evidence.
+        // 7. A finding the owner recorded earlier, citing the case's evidence.
         await expect(owner, { method: 'POST', url: `/api/v1/cases/${caseId}/findings`, payload: {
           v: '1.0', request_id: 'p10b-finding-1',
           subject: `Supplier invoice ${CASE_INVOICE} at org-a`,
@@ -269,7 +293,7 @@ export async function withInterveneFixture<T>(role: Role, run: (fixture: Fixture
           evidence_refs: [caseA.ref],
         } satisfies FindingBody }, 200);
 
-        // 7. One unresolved payment reconciliation from the P09 bridge, and a handoff the owner left the analyst.
+        // 8. One unresolved payment reconciliation from the P09 bridge, and a handoff the owner left the analyst.
         await pool.query(`
           INSERT INTO p09_payments(lab_id,business_payment_ref,org_id,kill_bill_invoice_id,case_id,
             amount_minor,currency,kill_bill_payment_status,formance_settlement_status,

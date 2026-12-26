@@ -25,11 +25,13 @@ import {
   HandoffView, HandoffsRead, type FindingSeverity,
 } from '../../packages/contracts/p10.js';
 import {
-  HoldReceipt, RecheckReceipt, ReplyReceipt, WorkBeginInput,
+  EditedRecheckReceipt, HoldReceipt, RecheckReceipt, ReplyReceipt, WorkBeginInput,
 } from '../../packages/contracts/connector-work.js';
 import { heldInvoice, payableKeep, sameInvoiceContent } from '../../packages/p03/hold.js';
 import { migrate, Rejection, Store, type ConnectorScope } from '../../packages/core/store.js';
-import { BoundedActions, type ConnectorDelivery, type ConnectorWorkInput } from '../../packages/p08/actions.js';
+import {
+  BoundedActions, parseTargetRef, type ConnectorDelivery, type ConnectorWorkInput,
+} from '../../packages/p08/actions.js';
 import type { ApprovalSource } from '../../packages/p08/approval.js';
 import { ToolTurns } from '../../packages/p08/tool-turns.js';
 import { configStaff, parseConfig } from '../../packages/p03/config.js';
@@ -217,6 +219,12 @@ function connectorWorkRow(work: ConnectorWorkInput): Record<string, unknown> {
         action_id: work.action_id, org_id: work.org_id, invoice_name: work.invoice_name,
         peer_ref: work.peer_ref, peer_name: work.peer_name, expected_state: 'held',
       };
+    case 'invoice.edited_recheck':
+      return {
+        v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id,
+        kind: 'invoice.edited_recheck', action_id: work.action_id, org_id: work.org_id,
+        invoice_name: work.invoice_name,
+      };
     case 'ticket.reply':
       return {
         v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, kind: 'ticket.reply',
@@ -239,60 +247,107 @@ export function hostedConnectorDelivery(labId: string): ConnectorDelivery {
         VALUES ($1,$2,$3,$4,$5::uuid,$6,'queued',$7::jsonb)
         ON CONFLICT (work_id) DO NOTHING`, [
         work.work_id, labId, work.kind, work.action_id,
-        work.kind === 'invoice.recheck' ? null : work.case_id, work.attempt_id, JSON.stringify(payload),
+        work.kind === 'invoice.recheck' || work.kind === 'invoice.edited_recheck'
+          ? null : work.case_id, work.attempt_id, JSON.stringify(payload),
       ]);
     },
   };
 }
 
-// Scheduled next-transition check for confirmed holds: when the stored recheck
+// Scheduled next-transition check for confirmed holds and targeted read-only
+// rechecks for unresolved edited-hold conflicts: when the stored recheck
 // deadline is due, queue one independent billing-reader recheck for the lab
-// connector. The deterministic work id makes repeated claims safe; no new
-// native write is ever queued here. Shared by the hosted connector claim route
-// and the durable worker tick.
+// connector. For an unresolved edited conflict the payload names only the exact
+// conflict invoice (which must be a requested target of that hold action), and
+// cleared or peer-edited conflicts are never queued. The deterministic work id
+// makes repeated claims safe; no new native write is ever queued here. Shared
+// by the hosted connector claim route and the durable worker tick.
 export async function enqueueHostedDueRechecks(
   pool: Pool, labId: string, nowMs: () => number = () => Date.now(),
 ): Promise<number> {
   const now = nowMs();
   const { rows } = await pool.query<{
-    action_id: string; case_id: string; next_at: string | null;
+    action_id: string; case_id: string; status: string; next_at: string | null;
     target_ref: string | null; peer_ref: string | null;
     target_name: string | null; capability: string | null;
+    reason: string | null; conflict_kind: string | null; conflict_name: string | null;
+    edited_outcome: string | null; target_names: unknown;
   }>(`
-    SELECT a.action_id, a.case_id::text AS case_id,
+    SELECT a.action_id, a.case_id::text AS case_id, a.status,
            a.view->'recheck'->>'next_at' AS next_at,
            a.view->'request'->>'target_ref' AS target_ref,
            a.view->'request'->>'peer_ref' AS peer_ref,
            a.view->'request'->'target_names'->>0 AS target_name,
-           a.view->'request'->>'capability' AS capability
+           a.view->'request'->>'capability' AS capability,
+           a.view->>'reason' AS reason,
+           a.view->'recheck'->'conflict'->>'kind' AS conflict_kind,
+           a.view->'recheck'->'conflict'->'current_readback'->>'name' AS conflict_name,
+           a.view->'recheck'->'edited_recheck'->>'outcome' AS edited_outcome,
+           a.view->'request'->'target_names' AS target_names
     FROM p08_actions a
-    WHERE a.lab_id=$1 AND a.capability='bill.hold' AND a.status='executed'`, [labId]);
+    WHERE a.lab_id=$1
+      AND ((a.capability='bill.hold' AND a.status='executed')
+        OR (a.capability IN ('bill.hold','bill.batch_hold') AND a.status='needs_investigation'
+            AND a.view->>'reason'='edited'
+            AND a.view->'recheck'->'conflict'->>'kind'='edited'))`, [labId]);
   let enqueued = 0;
   for (const row of rows) {
     if (!row.next_at || !isUtc(row.next_at) || Date.parse(row.next_at) > now) continue;
-    if (row.capability !== 'bill.hold' || !row.target_ref || !row.peer_ref || !row.target_name) continue;
+    if (!row.target_ref) continue;
     const target = /^([a-z0-9][a-z0-9_-]{0,63}):ap:([A-Za-z0-9][A-Za-z0-9_.-]{0,139})$/.exec(row.target_ref);
-    const peer = /^([a-z0-9][a-z0-9_-]{0,63}):ap:([A-Za-z0-9][A-Za-z0-9_.-]{0,139})$/.exec(row.peer_ref);
-    if (!target || !peer || target[2] !== row.target_name) continue;
+    if (!target) continue;
+    let kind: 'invoice.recheck' | 'invoice.edited_recheck';
+    let invoiceName: string;
+    let peerName: string | null = null;
+    let peerRef: string | null = null;
+    if (row.status === 'needs_investigation') {
+      if (row.reason !== 'edited' || row.conflict_kind !== 'edited') continue;
+      if (row.edited_outcome === 'not_held') continue;
+      const names = Array.isArray(row.target_names) ? row.target_names : [];
+      if (typeof row.conflict_name !== 'string' || row.conflict_name.length === 0) continue;
+      if (!names.includes(row.conflict_name)) continue;
+      kind = 'invoice.edited_recheck';
+      invoiceName = row.conflict_name;
+    } else if (row.status === 'executed') {
+      if (row.capability !== 'bill.hold' || !row.target_name || target[2] !== row.target_name) continue;
+      if (!row.peer_ref) continue;
+      const peer = /^([a-z0-9][a-z0-9_-]{0,63}):ap:([A-Za-z0-9][A-Za-z0-9_.-]{0,139})$/.exec(row.peer_ref);
+      if (!peer) continue;
+      kind = 'invoice.recheck';
+      invoiceName = row.target_name;
+      peerRef = row.peer_ref;
+      peerName = peer[2]!;
+    } else {
+      continue;
+    }
     const { rows: [active] } = await pool.query(`
       SELECT 1 FROM hosted_connector_work
-      WHERE lab_id=$1 AND action_id=$2 AND kind='invoice.recheck'
+      WHERE lab_id=$1 AND action_id=$2
+        AND kind IN ('invoice.recheck','invoice.edited_recheck')
         AND status IN ('queued','claimed','begun') LIMIT 1`, [labId, row.action_id]);
     if (active) continue;
-    const workId = `work-recheck-${createHash('sha256')
-      .update(`${row.action_id}:${row.next_at}`).digest('hex').slice(0, 24)}`;
+    const workId = kind === 'invoice.edited_recheck'
+      ? `work-edited-recheck-${createHash('sha256')
+          .update(`${row.action_id}:${row.next_at}:invoice.edited_recheck`).digest('hex').slice(0, 24)}`
+      : `work-recheck-${createHash('sha256')
+          .update(`${row.action_id}:${row.next_at}`).digest('hex').slice(0, 24)}`;
     const attemptId = `att-${randomUUID()}`;
-    const payload = connectorWorkRow({
-      kind: 'invoice.recheck', work_id: workId, attempt_id: attemptId, lab_id: labId,
-      action_id: row.action_id, org_id: target[1]!, invoice_name: row.target_name,
-      peer_ref: row.peer_ref, peer_name: peer[2]!, expected_state: 'held',
-    });
+    const payload = kind === 'invoice.edited_recheck'
+      ? connectorWorkRow({
+          kind: 'invoice.edited_recheck', work_id: workId, attempt_id: attemptId, lab_id: labId,
+          action_id: row.action_id, org_id: target[1]!, invoice_name: invoiceName,
+        })
+      : connectorWorkRow({
+          kind: 'invoice.recheck', work_id: workId, attempt_id: attemptId, lab_id: labId,
+          action_id: row.action_id, org_id: target[1]!, invoice_name: invoiceName,
+          peer_ref: peerRef!, peer_name: peerName!, expected_state: 'held',
+        });
     const inserted = await pool.query(`
       INSERT INTO hosted_connector_work(
         work_id, lab_id, kind, action_id, case_id, attempt_id, status, payload)
-      VALUES ($1,$2,'invoice.recheck',$3,null,$4,'queued',$5::jsonb)
+      VALUES ($1,$2,$3,$4,null,$5,'queued',$6::jsonb)
       ON CONFLICT (work_id) DO NOTHING`, [
-      workId, labId, row.action_id, attemptId, JSON.stringify(payload),
+      workId, labId, kind, row.action_id, attemptId, JSON.stringify(payload),
     ]);
     if (inserted.rowCount) enqueued += 1;
   }
@@ -447,7 +502,7 @@ export async function ensureHostedSchema(pool: Pool): Promise<void> {
         action_id text NOT NULL,
         case_id uuid,
         attempt_id text NOT NULL,
-        status text NOT NULL CHECK (status IN ('queued','claimed','begun','completed')),
+        status text NOT NULL CHECK (status IN ('queued','claimed','begun','completed','refused')),
         payload jsonb NOT NULL,
         receipt jsonb,
         claimed_at timestamptz,
@@ -458,6 +513,9 @@ export async function ensureHostedSchema(pool: Pool): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS hosted_connector_work_lab_status_idx
         ON hosted_connector_work (lab_id, status, created_at);
+      ALTER TABLE hosted_connector_work DROP CONSTRAINT IF EXISTS hosted_connector_work_status_check;
+      ALTER TABLE hosted_connector_work ADD CONSTRAINT hosted_connector_work_status_check
+        CHECK (status IN ('queued','claimed','begun','completed','refused'));
       CREATE TABLE IF NOT EXISTS hosted_source_reads (
         lab_id text NOT NULL REFERENCES labs(id),
         source text NOT NULL,
@@ -1881,6 +1939,10 @@ export async function createHostedApp(options: HostedAppOptions) {
         return { v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, authorized: false,
           checked_at: checkedAt, reason: 'work_already_completed' };
       }
+      if (work.status === 'refused') {
+        return { v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, authorized: false,
+          checked_at: checkedAt, reason: 'work_refused' };
+      }
       let authorized = work.status === 'claimed' || work.status === 'begun';
       let reason: string | null = authorized ? null : 'work_not_claimed';
       if (authorized && work.kind === 'invoice.hold') {
@@ -1900,9 +1962,40 @@ export async function createHostedApp(options: HostedAppOptions) {
           reason = 'authority_changed';
         }
       } else if (authorized && work.kind === 'invoice.recheck') {
-        const { rows: [action] } = await options.pool.query<{ status: string }>(
-          'SELECT status FROM p08_actions WHERE lab_id=$1 AND action_id=$2', [labId, work.action_id]);
+        // Ordinary two-invoice rechecks apply only to an executed hold. An
+        // unresolved edited conflict is served only by invoice.edited_recheck.
+        const { rows: [action] } = await options.pool.query<{ status: string; view: unknown }>(
+          'SELECT status, view FROM p08_actions WHERE lab_id=$1 AND action_id=$2', [labId, work.action_id]);
         if (!action || action.status !== 'executed') {
+          authorized = false;
+          reason = 'authority_changed';
+        }
+      } else if (authorized && work.kind === 'invoice.edited_recheck') {
+        // Targeted read-only recheck applies only to an unresolved edited-hold
+        // conflict on a requested target of the same organization and invoice.
+        const { rows: [action] } = await options.pool.query<{ status: string; view: unknown }>(
+          'SELECT status, view FROM p08_actions WHERE lab_id=$1 AND action_id=$2', [labId, work.action_id]);
+        const payload = work.payload as {
+          invoice_name?: unknown; org_id?: unknown; kind?: unknown; work_id?: unknown;
+          attempt_id?: unknown; action_id?: unknown;
+        };
+        let allowed = false;
+        if (action && action.status === 'needs_investigation' && Value.Check(ActionView, action.view)) {
+          const view = action.view;
+          const conflict = view.recheck.conflict;
+          if (view.reason === 'edited' && conflict !== null && conflict.kind === 'edited') {
+            const invoiceName = conflict.current_readback.name;
+            const parsed = parseTargetRef(view.request.target_ref);
+            const unresolved = view.recheck.edited_recheck?.outcome !== 'not_held';
+            allowed = unresolved && parsed !== null &&
+              view.request.target_names.includes(invoiceName) &&
+              payload.kind === 'invoice.edited_recheck' &&
+              payload.action_id === work.action_id &&
+              payload.work_id === work.work_id && payload.attempt_id === work.attempt_id &&
+              payload.invoice_name === invoiceName && payload.org_id === parsed.org;
+          }
+        }
+        if (!allowed) {
           authorized = false;
           reason = 'authority_changed';
         }
@@ -1936,9 +2029,29 @@ export async function createHostedApp(options: HostedAppOptions) {
         reason = 'authority_changed';
       }
       if (authorized) {
-        await options.pool.query(`UPDATE hosted_connector_work SET status='begun',
+        const saved = await options.pool.query(`UPDATE hosted_connector_work SET status='begun',
           begun_at=COALESCE(begun_at, clock_timestamp()), updated_at=clock_timestamp()
-          WHERE work_id=$1`, [work.work_id]);
+          WHERE lab_id=$1 AND work_id=$2 AND status IN ('claimed','begun')`, [labId, work.work_id]);
+        if (!saved.rowCount) {
+          authorized = false;
+          reason = 'work_not_claimed';
+        }
+      } else if (work.status === 'claimed') {
+        // A refusal before any native work began is terminal: record it so the
+        // per-lab in-flight slot is released and the next claim can proceed.
+        // Work already begun is never terminalized here; its stored intent or
+        // receipt recovery path stays available.
+        if (work.kind === 'invoice.hold' && reason === 'authority_changed' && boundedActions) {
+          // In one transaction, terminalize the claimed item and, when it is
+          // the action's last active work item, refuse the matching unbegun
+          // hold action so it no longer blocks a fresh hold request. A valid
+          // sibling, begun work and other actions stay untouched.
+          await boundedActions.refuseUnbegunConnectorHold(labId, work.action_id, work.work_id);
+        } else {
+          await options.pool.query(`UPDATE hosted_connector_work SET status='refused',
+            updated_at=clock_timestamp()
+            WHERE lab_id=$1 AND work_id=$2 AND status='claimed'`, [labId, work.work_id]);
+        }
       }
       return { v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, authorized, checked_at: checkedAt, reason };
     } catch (error) {
@@ -1966,7 +2079,8 @@ export async function createHostedApp(options: HostedAppOptions) {
       if (receipt.kind !== work.kind) return reply.code(422).send({ error: 'invalid_work_receipt' });
       const valid = work.kind === 'invoice.hold' ? Value.Check(HoldReceipt, receipt)
         : work.kind === 'invoice.recheck' ? Value.Check(RecheckReceipt, receipt)
-          : Value.Check(ReplyReceipt, receipt);
+          : work.kind === 'invoice.edited_recheck' ? Value.Check(EditedRecheckReceipt, receipt)
+            : Value.Check(ReplyReceipt, receipt);
       if (!valid) return reply.code(422).send({ error: 'invalid_work_receipt' });
       if (work.kind === 'ticket.reply') {
         const replyReceipt = receipt as unknown as ReplyReceipt;
@@ -1989,6 +2103,14 @@ export async function createHostedApp(options: HostedAppOptions) {
         if (recheck.outcome === 'checked' &&
             (recheck.invoice === null || recheck.peer === null ||
              recheck.invoice.name !== payload.invoice_name || recheck.peer.name !== payload.peer_name)) {
+          return reply.code(409).send({ error: 'work_target_mismatch' });
+        }
+      }
+      if (work.kind === 'invoice.edited_recheck') {
+        const recheck = receipt as unknown as EditedRecheckReceipt;
+        const payload = work.payload as { invoice_name?: unknown };
+        if (recheck.outcome === 'checked' &&
+            (recheck.invoice === null || recheck.invoice.name !== payload.invoice_name)) {
           return reply.code(409).send({ error: 'work_target_mismatch' });
         }
       }
@@ -2016,6 +2138,10 @@ export async function createHostedApp(options: HostedAppOptions) {
         if (!boundedActions) return reply.code(503).send({ error: 'bounded_actions_unavailable' });
         await boundedActions.completeRemoteRecheck(labId, work.action_id,
           receipt as unknown as Parameters<BoundedActions['completeRemoteRecheck']>[2]);
+      } else if (work.kind === 'invoice.edited_recheck') {
+        if (!boundedActions) return reply.code(503).send({ error: 'bounded_actions_unavailable' });
+        await boundedActions.completeRemoteEditedRecheck(labId, work.action_id,
+          receipt as unknown as Parameters<BoundedActions['completeRemoteEditedRecheck']>[2]);
       }
       const saved = await options.pool.query(`UPDATE hosted_connector_work
         SET status='completed', receipt=$2::jsonb, completed_at=clock_timestamp(), updated_at=clock_timestamp()

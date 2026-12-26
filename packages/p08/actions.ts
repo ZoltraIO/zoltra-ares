@@ -8,6 +8,7 @@ import {
   ActionView,
   ApprovalEvidence,
   AuthorityChangeInput,
+  EditedRecheck,
   PauseChangeInput,
   PauseRecord,
   PauseStateView,
@@ -41,8 +42,9 @@ import {
 } from '../contracts/p08.js';
 import type { P03Config, WorkflowConfig } from '../contracts/p03.js';
 import {
+  EditedRecheckReceipt as EditedRecheckReceiptContract,
   HoldReceipt as HoldReceiptContract, RecheckReceipt as RecheckReceiptContract,
-  type HoldReceipt, type RecheckReceipt,
+  type EditedRecheckReceipt, type HoldReceipt, type RecheckReceipt,
 } from '../contracts/connector-work.js';
 import { isUtc } from '../contracts/v1.js';
 import type { CaseSnapshot } from '../contracts/v1.js';
@@ -174,6 +176,11 @@ export type ConnectorWorkInput =
     invoice_name: string; peer_ref: string; peer_name: string; expected_state: 'held';
   }
   | {
+    kind: 'invoice.edited_recheck'; work_id: string; attempt_id: string; lab_id: string;
+    action_id: string; org_id: string;
+    invoice_name: string;
+  }
+  | {
     kind: 'ticket.reply'; work_id: string; attempt_id: string; lab_id: string;
     action_id: string; case_id: string; org_id: string; ticket_id: number; body: string;
   };
@@ -226,7 +233,7 @@ function isConfirmedTarget(item: TargetResult): boolean {
 function recheckRecord(
   nextAt: string, lastResult: RecheckRecord['last_result'], gap: string, extra: RecheckExtra = {},
 ): RecheckRecord {
-  return {
+  const record: RecheckRecord = {
     next_at: nextAt,
     last_result: lastResult,
     gap: gap.slice(0, 400),
@@ -236,6 +243,8 @@ function recheckRecord(
     unknown_until: extra.unknown_until ?? null,
     conflict: extra.conflict ?? null,
   };
+  if (extra.edited_recheck !== undefined) record.edited_recheck = extra.edited_recheck;
+  return record;
 }
 
 type CaseRow = {
@@ -266,6 +275,75 @@ export function parseTargetRef(ref: string): { org: string; name: string } | nul
   const match = TARGET_REF_PATTERN.exec(ref);
   if (!match) return null;
   return { org: match[1], name: match[2] };
+}
+
+export type EditedRecheckRead =
+  | { ok: true; obs: InvoiceObservation }
+  | { ok: false; code: string };
+
+// Pure evaluator for a targeted read-only recheck of an unresolved edited-hold
+// conflict. It compares a fresh native read of the exact conflict invoice with
+// the stored original conflict. Missing, mismatched, stale, paid or still-held
+// reads always block. A not_held result means only that this exact invoice no
+// longer matches the held state in this lab, organization and site; it does not
+// infer who lifted the hold, and a replacement hold still needs the normal
+// evidence and authority checks.
+export function evaluateEditedRecheck(input: {
+  labId: string;
+  orgId: string;
+  invoiceName: string;
+  workflow: WorkflowConfig;
+  conflict: RecheckConflict;
+  checkedAt: string;
+  read: EditedRecheckRead;
+}): EditedRecheck {
+  const { labId, orgId, invoiceName, workflow, conflict, checkedAt, read } = input;
+  const base = { checked_at: checkedAt, lab_id: labId, org_id: orgId, invoice_name: invoiceName };
+  const result = (
+    outcome: EditedRecheck['outcome'],
+    observedAt: string | null,
+    readback: InvoiceObservation | null,
+    detail: string,
+  ): EditedRecheck => ({
+    ...base, outcome, observed_at: observedAt, readback, detail: detail.slice(0, 300),
+  });
+  if (!read.ok) {
+    return result('missing', null, null,
+      `Fresh native read of ${invoiceName} was unavailable (${read.code}); the hold release is not confirmed.`);
+  }
+  const obs = read.obs;
+  const observedAt = obs.observed_at;
+  if (obs.name !== invoiceName || obs.site_id !== workflow.site_id) {
+    return result('mismatched', observedAt, obs,
+      `Fresh native read returned ${obs.name} at ${obs.site_id}, not ${invoiceName} at ${workflow.site_id}; the hold release is not confirmed.`);
+  }
+  const obsObservedMs = Date.parse(obs.observed_at);
+  const conflictObservedMs = Date.parse(conflict.observed_at);
+  const obsModifiedMs = Date.parse(obs.modified_at);
+  const conflictAppearedMs = Date.parse(conflict.appeared_at);
+  const checkedMs = Date.parse(checkedAt);
+  const timesValid = [obsObservedMs, conflictObservedMs, obsModifiedMs, conflictAppearedMs, checkedMs]
+    .every(Number.isFinite);
+  if (!timesValid || obsObservedMs <= conflictObservedMs ||
+      obsModifiedMs < conflictAppearedMs || checkedMs <= conflictObservedMs) {
+    return result('stale', observedAt, obs,
+      `Fresh native read of ${invoiceName} is not newer than the stored conflict (observed ${obs.observed_at}, revised ${obs.modified_at}); the hold release is not confirmed.`);
+  }
+  if (obs.is_paid || obs.status.toLowerCase() === 'paid') {
+    return result('paid', observedAt, obs,
+      `Fresh native read shows ${invoiceName} is paid; a replacement hold is not allowed.`);
+  }
+  if (heldInvoice(workflow.site_id, workflow, obs) ||
+      obs.on_hold === true || obs.workflow_state === workflow.held_state) {
+    return result('still_held', observedAt, obs,
+      `Fresh native read shows ${invoiceName} is still held (${obs.workflow_state}, on hold ${obs.on_hold}); a replacement hold is not allowed.`);
+  }
+  if (!eligibleHold(workflow.site_id, workflow, obs)) {
+    return result('mismatched', observedAt, obs,
+      `Fresh native read of ${invoiceName} is not an open payable invoice in the eligible workflow state (${obs.workflow_state}, document status ${obs.docstatus}, status ${obs.status}, outstanding ${obs.outstanding_amount}); a replacement hold is not allowed.`);
+  }
+  return result('not_held', observedAt, obs,
+    `Fresh native read at ${obs.observed_at} found ${invoiceName} no longer held (${obs.workflow_state}); replacement still requires normal approval evidence and authority checks. No actor is inferred.`);
 }
 
 // True only when every dimension of `next` is equal to or narrower than `prior`, and at
@@ -1011,6 +1089,11 @@ export class BoundedActions {
         throw new Rejection(422, 'case_scope_mismatch');
       }
 
+      if (input.capability !== 'bill.release' &&
+          await this.hasConflictingHold(db, requester.labId, target!.org, invoiceNames)) {
+        throw new Rejection(409, 'hold_already_exists');
+      }
+
       if (input.capability === 'bill.release') {
         const holdRow = await this.actionRow(db, requester.labId, input.hold_action_id!);
         const holdTarget = holdRow?.view.targets.find((item) =>
@@ -1124,6 +1207,146 @@ export class BoundedActions {
     if (!created.dispatch) return created.view;
     if (this.options.beforeDispatch) await this.options.beforeDispatch(created.view);
     return this.dispatchGrant(requester.labId, created.view.action_id);
+  }
+
+  // One invoice may have only one pending, active or unresolved hold action in a lab and
+  // organization, across cases and overlapping batch targets. The caller already holds the
+  // lab row lock and has replayed exact retries before this check. Refused and declined
+  // actions do not block; a confirmed release, a native recheck proving Finance released
+  // the invoice after a hold, or a targeted read-only recheck proving the exact edited-hold
+  // conflict invoice is no longer held in this lab, organization and site frees that exact
+  // invoice for a fresh replacement request under the normal evidence and authority checks.
+  private async hasConflictingHold(
+    db: PoolClient, labId: string, org: string, invoiceNames: string[],
+  ): Promise<boolean> {
+    const { rows } = await db.query<{ status: ActionStatus; view: unknown }>(`
+      SELECT status, view FROM p08_actions
+      WHERE lab_id=$1 AND capability IN ('bill.hold','bill.batch_hold')
+        AND split_part(target_ref, ':ap:', 1) = $2`, [labId, org]);
+    const candidates: Array<{ view: View; names: string[] }> = [];
+    for (const row of rows) {
+      if (row.status === 'refused' || row.status === 'declined') continue;
+      if (!Value.Check(ActionView, row.view)) throw new Error('invalid_action_view');
+      const view = row.view;
+      if (view.status === 'refused' || view.status === 'declined') continue;
+      if (view.request.capability !== 'bill.hold' && view.request.capability !== 'bill.batch_hold') continue;
+      const parsed = parseTargetRef(view.request.target_ref);
+      if (!parsed || parsed.org !== org) continue;
+      const names = view.request.target_names.filter((name) => invoiceNames.includes(name));
+      if (names.length > 0) candidates.push({ view, names });
+    }
+    if (candidates.length === 0) return false;
+    const releases: View[] = [];
+    if (candidates.some(({ view }) =>
+      view.status === 'executed' || view.status === 'partial' || view.status === 'needs_investigation')) {
+      const { rows: releaseRows } = await db.query<{ view: unknown }>(`
+        SELECT view FROM p08_actions
+        WHERE lab_id=$1 AND capability='bill.release' AND status='executed'
+        ORDER BY created_at, action_id`, [labId]);
+      for (const row of releaseRows) {
+        if (!Value.Check(ActionView, row.view)) throw new Error('invalid_action_view');
+        if (row.view.status === 'executed') releases.push(row.view);
+      }
+    }
+    return candidates.some(({ view, names }) =>
+      names.some((name) => !this.holdReleased(view, name, releases)));
+  }
+
+  // A recorded targeted edited-hold recheck frees only the exact conflict
+  // invoice, and only while the latest result is a structurally valid not_held
+  // observation that still evaluates to not_held for the same lab, organization,
+  // invoice and original conflict. Any blocked latest result stays blocking.
+  private editedRecheckCleared(view: View, invoiceName: string): boolean {
+    if (view.status !== 'needs_investigation' || view.reason !== 'edited') return false;
+    const conflict = view.recheck.conflict;
+    const edited = view.recheck.edited_recheck;
+    if (!conflict || conflict.kind !== 'edited' || conflict.current_readback.name !== invoiceName) {
+      return false;
+    }
+    if (edited === undefined || edited === null || !Value.Check(EditedRecheck, edited)) return false;
+    if (edited.outcome !== 'not_held' || edited.readback === null || edited.observed_at === null) {
+      return false;
+    }
+    if (edited.lab_id !== view.lab_id || edited.invoice_name !== invoiceName) return false;
+    const parsed = parseTargetRef(view.request.target_ref);
+    if (!parsed || parsed.org !== edited.org_id) return false;
+    if (!view.request.target_names.includes(invoiceName)) return false;
+    const replayed = evaluateEditedRecheck({
+      labId: view.lab_id, orgId: parsed.org, invoiceName,
+      workflow: this.workflow, conflict, checkedAt: edited.checked_at,
+      read: { ok: true, obs: edited.readback },
+    });
+    return replayed.outcome === 'not_held' &&
+      replayed.observed_at === edited.observed_at &&
+      replayed.checked_at === edited.checked_at;
+  }
+
+  // An unresolved edited-hold conflict is the only state a targeted read-only
+  // recheck may act on: needs_investigation, reason edited, conflict kind edited.
+  // The conflict invoice is the one named by the stored conflict readback; only
+  // a requested target may clear, and peer-edited conflicts stay blocking.
+  private editedConflictTarget(view: View): {
+    orgId: string;
+    invoiceName: string;
+    isTarget: boolean;
+    conflict: RecheckConflict;
+  } | null {
+    if (view.status !== 'needs_investigation' || view.reason !== 'edited') return null;
+    const conflict = view.recheck.conflict;
+    if (!conflict || conflict.kind !== 'edited') return null;
+    const parsed = parseTargetRef(view.request.target_ref);
+    if (!parsed) return null;
+    const invoiceName = conflict.current_readback.name;
+    return {
+      orgId: parsed.org,
+      invoiceName,
+      isTarget: view.request.target_names.includes(invoiceName),
+      conflict,
+    };
+  }
+
+  // Targeted edited-hold rechecks keep the original conflict, last_result, gap,
+  // check/confirmation times and uncertainty period; only next_at and the
+  // targeted edited_recheck result change. Status and reason stay unchanged.
+  private targetedRecheckRecord(view: View, edited: EditedRecheck, nextAt: string): RecheckRecord {
+    const prior = view.recheck;
+    return recheckRecord(nextAt, prior.last_result, prior.gap, {
+      last_checked_at: prior.last_checked_at,
+      last_confirmed_at: prior.last_confirmed_at,
+      unknown_since: prior.unknown_since,
+      unknown_until: prior.unknown_until,
+      conflict: prior.conflict,
+      edited_recheck: edited,
+    });
+  }
+
+  private async readEditedInvoiceFresh(invoiceName: string): Promise<EditedRecheckRead> {
+    const token = this.options.credentials.erpToken(this.finance.staff);
+    if (!token) return { ok: false, code: 'credential_unavailable' };
+    const verified = await this.verifyFinance(token);
+    if (!verified.ok) return { ok: false, code: verified.code };
+    const draft = await this.readInvoice(token, invoiceName);
+    if (!draft.ok) return { ok: false, code: draft.code };
+    return { ok: true, obs: draft.obs };
+  }
+
+  private holdReleased(view: View, invoiceName: string, releases: View[]): boolean {
+    const conflict = view.recheck.conflict;
+    if (view.status === 'needs_investigation' && view.reason === 'released_by_finance' &&
+        conflict !== null && conflict.kind === 'released_by_finance' &&
+        conflict.current_readback.name === invoiceName) {
+      return true;
+    }
+    if (this.editedRecheckCleared(view, invoiceName)) return true;
+    return releases.some((release) => {
+      if (release.request.hold_action_id !== view.action_id ||
+          release.release?.confirmed !== true) return false;
+      const released = parseTargetRef(release.request.target_ref);
+      if (!released || released.name !== invoiceName) return false;
+      return release.targets.some((item) =>
+        item.target_ref === release.request.target_ref && item.invoice_name === invoiceName &&
+        (item.outcome === 'released' || item.outcome === 'released_from_readback'));
+    });
   }
 
   private readInvoiceError(error: unknown): string {
@@ -2200,6 +2423,48 @@ export class BoundedActions {
     return prepared.view;
   }
 
+  // A queued connector-delivered hold can be refused when begin finds that its
+  // approval evidence or authority changed before any native work began. In one
+  // transaction, terminalize the still-claimed item and, when no other
+  // queued/claimed/begun work item remains for this action, record the refusal
+  // on the action itself so it no longer stays dispatching/effect_queued and
+  // blocks a fresh request. A valid sibling work item, work already begun, or
+  // an action that is not a queued hold leaves the action untouched.
+  async refuseUnbegunConnectorHold(
+    labId: string, actionId: string, workId: string,
+  ): Promise<View | null> {
+    return this.tx(async (db) => {
+      const row = await this.actionRow(db, labId, actionId, true);
+      const { rows: [work] } = await db.query<{ status: string }>(`
+        SELECT status FROM hosted_connector_work
+        WHERE lab_id=$1 AND work_id=$2 FOR UPDATE`, [labId, workId]);
+      if (!work || work.status !== 'claimed') return null;
+      if (row && !Value.Check(ActionView, row.view)) throw new Error('invalid_action_view');
+      let saved: View | null = null;
+      if (row &&
+          row.status === 'dispatching' && row.view.reason === 'effect_queued' &&
+          row.view.request.capability === 'bill.hold') {
+        const { rows: [sibling] } = await db.query<{ work_id: string }>(`
+          SELECT work_id FROM hosted_connector_work
+          WHERE lab_id=$1 AND action_id=$2 AND work_id<>$3
+            AND status IN ('queued','claimed','begun')
+          ORDER BY created_at, work_id LIMIT 1`, [labId, actionId, workId]);
+        if (!sibling) {
+          const view = this.buildRefusal(
+            row, 'authority_changed',
+            'Approval evidence changed before connector work began; no native hold was sent.',
+            row.view.targets,
+          );
+          saved = await this.saveLocked(db, row, view, null);
+        }
+      }
+      await db.query(`UPDATE hosted_connector_work SET status='refused',
+        updated_at=clock_timestamp()
+        WHERE lab_id=$1 AND work_id=$2 AND status='claimed'`, [labId, workId]);
+      return saved;
+    });
+  }
+
   // Finalize a connector-delivered hold from the native before/after and peer
   // readback in the receipt. The hosted service only records an executed effect
   // when the independent native readback proves the hold, attribution and the
@@ -2448,6 +2713,10 @@ export class BoundedActions {
       const at = this.now();
       if (!isUtc(at)) throw new Error('invalid_clock');
       const prior = row.view.recheck;
+      // Targeted edited-hold conflicts are completed only by the distinct
+      // invoice.edited_recheck receipt. An ordinary recheck receipt never
+      // mutates an unresolved edited conflict; it returns the stored view.
+      if (this.editedConflictTarget(row.view)) return row.view;
       const closeUnknownUntil = prior.unknown_since && prior.unknown_until === null ? at : prior.unknown_until;
       // A check at or after the stored deadline is the scheduled next-transition
       // check, so a clean readback advances the deadline by one interval.
@@ -2507,14 +2776,34 @@ export class BoundedActions {
           const ticket = evidence ? /^ticket-(\d+)$/.exec(evidence.native_id) : null;
           if (ticket) {
             const ticketId = Number(ticket[1]);
-            // One deterministic reply work item per action: a repeated or
-            // redelivered confirmation never queues a second customer promise.
-            await this.options.connector.enqueue(db, {
-              kind: 'ticket.reply', work_id: `work-reply-${actionId}`, attempt_id: `att-${randomUUID()}`,
-              lab_id: labId, action_id: actionId, case_id: row.case_id, org_id: peer.org,
-              ticket_id: ticketId,
-              body: `We have placed a temporary hold on invoice ${targetName} while our team reviews your dispute. No payment will be released while the review is open. We will follow up once the review is complete.`,
-            });
+            // One deterministic reply work item per action. A repeated or
+            // redelivered confirmation never queues a second customer promise,
+            // and an active, begun, completed or uncertain reply is never
+            // duplicated or retried. Only reply attempts the server refused
+            // before they began (terminal refused with no begun time and no
+            // receipt) may be followed by one new attempt here, keeping the
+            // refused history and using its own deterministic work id. The new
+            // attempt is authorized again at begin against the fresh recheck
+            // confirmation, action readback, ticket and organization.
+            const { rows: replyWorks } = await db.query<{
+              work_id: string; status: string; begun_at: Date | null; receipt: unknown;
+            }>(`SELECT work_id, status, begun_at, receipt FROM hosted_connector_work
+                WHERE lab_id=$1 AND action_id=$2 AND kind='ticket.reply'
+                ORDER BY created_at, work_id`, [labId, actionId]);
+            const unbegunRefusalOnly = replyWorks.length === 0 ||
+              replyWorks.every((item) => item.status === 'refused' &&
+                item.begun_at === null && item.receipt === null);
+            if (unbegunRefusalOnly) {
+              const workId = replyWorks.length === 0
+                ? `work-reply-${actionId}`
+                : `work-reply-${actionId}-r${replyWorks.length + 1}`;
+              await this.options.connector.enqueue(db, {
+                kind: 'ticket.reply', work_id: workId, attempt_id: `att-${randomUUID()}`,
+                lab_id: labId, action_id: actionId, case_id: row.case_id, org_id: peer.org,
+                ticket_id: ticketId,
+                body: `We have placed a temporary hold on invoice ${targetName} while our team reviews your dispute. No payment will be released while the review is open. We will follow up once the review is complete.`,
+              });
+            }
           }
         }
         return saved;
@@ -2595,6 +2884,67 @@ export class BoundedActions {
       });
       const saved = await this.saveLocked(db, row, view);
       await recordDueRun(saved, null);
+      return saved;
+    });
+  }
+
+  // Record the targeted read-only recheck for an unresolved edited-hold
+  // conflict performed by the connector's read-only billing identity. It reads
+  // only the exact conflict invoice (never a peer), preserves the original
+  // conflict, status, reason and history, never confirms a hold, queues no
+  // customer reply or owner notification, and advances only next_at plus
+  // edited_recheck.
+  async completeRemoteEditedRecheck(
+    labId: string, actionId: string, receipt: EditedRecheckReceipt,
+  ): Promise<View> {
+    if (!Value.Check(EditedRecheckReceiptContract, receipt)) {
+      throw new Rejection(422, 'invalid_remote_receipt');
+    }
+    return this.tx(async (db) => {
+      const row = await this.actionRow(db, labId, actionId, true);
+      if (!row) throw new Rejection(404, 'action_not_found');
+      if (row.status !== 'needs_investigation') return row.view;
+      const edited = this.editedConflictTarget(row.view);
+      if (!edited) return row.view;
+      const request = row.view.request;
+      const at = this.now();
+      if (!isUtc(at)) throw new Error('invalid_clock');
+      const billingId = configStaff(this.config, 'billing').erp_account?.erp_user_id;
+      const due = Date.parse(at) >= Date.parse(request.recheck_at);
+      const nextAt = new Date(Date.parse(at) + RECHECK_INTERVAL_MS).toISOString();
+      const readerOk = receipt.outcome === 'checked' &&
+        receipt.reader_user_id === billingId &&
+        receipt.invoice !== null;
+      const read: EditedRecheckRead = readerOk
+        ? { ok: true, obs: receipt.invoice! }
+        : {
+            ok: false,
+            code: receipt.outcome !== 'checked'
+              ? (receipt.detail ?? 'read_unavailable')
+              : (receipt.reader_user_id !== billingId ? 'reader_mismatch' : 'invoice_missing'),
+          };
+      const evaluated: EditedRecheck = edited.isTarget
+        ? evaluateEditedRecheck({
+            labId, orgId: edited.orgId, invoiceName: edited.invoiceName,
+            workflow: this.workflow, conflict: edited.conflict, checkedAt: at, read,
+          })
+        : {
+            checked_at: at, outcome: 'mismatched', lab_id: row.view.lab_id,
+            org_id: edited.orgId, invoice_name: edited.invoiceName,
+            observed_at: null, readback: null,
+            detail: `Conflict invoice ${edited.invoiceName} is not a held target of this action; a replacement hold is not allowed.`.slice(0, 300),
+          };
+      const view = this.nextView(row, {
+        recheck: this.targetedRecheckRecord(row.view, evaluated, nextAt),
+      });
+      const saved = await this.saveLocked(db, row, view);
+      if (due) {
+        await db.query(`
+          INSERT INTO p08_recheck_runs(lab_id,run_id,action_id,trigger,result,notification_id,recorded_at)
+          VALUES ($1,$2,$3,'due',$4::jsonb,NULL,$5)`, [
+          labId, randomUUID(), row.action_id, JSON.stringify(saved), saved.updated_at,
+        ]);
+      }
       return saved;
     });
   }
@@ -3031,8 +3381,15 @@ export class BoundedActions {
       throw new Rejection(422, 'invalid_recheck');
     }
     const prepared = await this.tx(async (db): Promise<
-      { replay: true; view: View } |
-      { replay: false; revision: number; view: View; isHold: boolean; confirmedCount: number }
+      | { replay: true; view: View }
+      | {
+          replay: false; mode: 'standard'; revision: number; view: View;
+          isHold: boolean; confirmedCount: number;
+        }
+      | {
+          replay: false; mode: 'edited'; revision: number; view: View;
+          orgId: string; invoiceName: string; isTarget: boolean; conflict: RecheckConflict;
+        }
     > => {
       await this.role(db, actor, true);
       await db.query('SELECT id FROM labs WHERE id=$1 FOR NO KEY UPDATE', [actor.labId]);
@@ -3062,11 +3419,62 @@ export class BoundedActions {
           confirmed.length === 0) {
         throw new Rejection(409, 'action_not_recheckable');
       }
-      return { replay: false, revision: row.revision, view, isHold, confirmedCount: confirmed.length };
+      const edited = this.editedConflictTarget(view);
+      if (edited) {
+        return {
+          replay: false, mode: 'edited', revision: row.revision, view,
+          orgId: edited.orgId, invoiceName: edited.invoiceName,
+          isTarget: edited.isTarget, conflict: edited.conflict,
+        };
+      }
+      return {
+        replay: false, mode: 'standard', revision: row.revision, view,
+        isHold, confirmedCount: confirmed.length,
+      };
     });
     if (prepared.replay) return prepared.view;
 
     const view = prepared.view;
+    if (prepared.mode === 'edited') {
+      // A targeted read-only recheck reads only the exact conflict invoice, and
+      // only when that invoice is a requested target of this hold action. A
+      // peer-edited conflict stays blocking without any native read.
+      const read: EditedRecheckRead = prepared.isTarget
+        ? await this.readEditedInvoiceFresh(prepared.invoiceName)
+        : { ok: false, code: 'conflict_invoice_not_held_target' };
+      const at = this.now();
+      if (!isUtc(at)) throw new Error('invalid_clock');
+      const evaluated: EditedRecheck = prepared.isTarget
+        ? evaluateEditedRecheck({
+            labId: view.lab_id, orgId: prepared.orgId, invoiceName: prepared.invoiceName,
+            workflow: this.workflow, conflict: prepared.conflict, checkedAt: at, read,
+          })
+        : {
+            checked_at: at, outcome: 'mismatched', lab_id: view.lab_id,
+            org_id: prepared.orgId, invoice_name: prepared.invoiceName,
+            observed_at: null, readback: null,
+            detail: `Conflict invoice ${prepared.invoiceName} is not a held target of this action; a replacement hold is not allowed.`.slice(0, 300),
+          };
+      const nextAt = new Date(Date.parse(at) + RECHECK_INTERVAL_MS).toISOString();
+      return this.tx(async (db) => {
+        const row = await this.actionRow(db, actor.labId, actionId, true);
+        if (!row) throw new Rejection(404, 'action_not_found');
+        if (row.revision !== prepared.revision)
+          throw new Rejection(409, 'action_revision_conflict');
+        const saved = this.nextView(row, {
+          recheck: this.targetedRecheckRecord(row.view, evaluated, nextAt),
+        });
+        await this.saveLocked(db, row, saved);
+        await db.query(`
+          INSERT INTO p08_action_rechecks(lab_id,principal_id,request_id,action_id,request,result,recorded_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [
+          actor.labId, actor.principalId, input.request_id, actionId, JSON.stringify(input),
+          JSON.stringify(saved), saved.updated_at,
+        ]);
+        return saved;
+      });
+    }
+
     const read = await this.readRecheckFresh(view);
     const at = this.now();
     if (!isUtc(at)) throw new Error('invalid_clock');
@@ -3108,21 +3516,43 @@ export class BoundedActions {
     const at = this.now();
     if (!isUtc(at)) throw new Error('invalid_clock');
     const { rows } = await this.pool.query<{
-      action_id: string; case_id: string; next_at: string | null;
+      action_id: string; case_id: string; status: string; next_at: string | null;
       last_checked_at: string | null; grant_valid_until: string | null;
+      reason: string | null; conflict_kind: string | null; conflict_name: string | null;
+      edited_outcome: string | null; target_names: unknown;
     }>(`
-      SELECT a.action_id, a.case_id::text AS case_id,
+      SELECT a.action_id, a.case_id::text AS case_id, a.status,
              a.view->'recheck'->>'next_at' AS next_at,
              a.view->'recheck'->>'last_checked_at' AS last_checked_at,
+             a.view->>'reason' AS reason,
+             a.view->'recheck'->'conflict'->>'kind' AS conflict_kind,
+             a.view->'recheck'->'conflict'->'current_readback'->>'name' AS conflict_name,
+             a.view->'recheck'->'edited_recheck'->>'outcome' AS edited_outcome,
+             a.view->'request'->'target_names' AS target_names,
              g.grant_body->>'valid_until' AS grant_valid_until
       FROM p08_actions a
       LEFT JOIN p08_authority_grants g
         ON g.lab_id=a.lab_id AND g.grant_id=a.candidate_grant_id
       WHERE a.lab_id=$1 AND a.capability IN ('bill.hold','bill.batch_hold')
-        AND a.status IN ('executed','partial')
+        AND (a.status IN ('executed','partial')
+          OR (a.status='needs_investigation' AND a.view->>'reason'='edited'
+              AND a.view->'recheck'->'conflict'->>'kind'='edited'))
       ORDER BY a.created_at, a.action_id`, [labId]);
     const atMs = Date.parse(at);
     const due = rows.filter((row) => {
+      if (row.status === 'needs_investigation') {
+        // Targeted edited-hold rechecks run only for unresolved conflicts whose
+        // conflict invoice is one of this action's requested targets. A cleared
+        // result or a peer-edited conflict is never selected again.
+        if (row.reason !== 'edited' || row.conflict_kind !== 'edited') return false;
+        if (row.edited_outcome === 'not_held') return false;
+        if (typeof row.conflict_name !== 'string' ||
+            !Array.isArray(row.target_names) || !row.target_names.includes(row.conflict_name)) {
+          return false;
+        }
+      } else if (row.status !== 'executed' && row.status !== 'partial') {
+        return false;
+      }
       const dueByClock = row.next_at !== null && isUtc(row.next_at) &&
         Date.parse(row.next_at) <= atMs;
       const grantUntil = row.grant_valid_until && isUtc(row.grant_valid_until)
@@ -3149,9 +3579,17 @@ export class BoundedActions {
       const row = await this.actionRow(db, labId, actionId, true);
       if (!row) return null;
       if (row.capability !== 'bill.hold' && row.capability !== 'bill.batch_hold') return null;
-      if (row.status !== 'executed' && row.status !== 'partial') return null;
       if (!Value.Check(ActionView, row.view)) throw new Error('invalid_action_view');
       const view = row.view;
+      const edited = this.editedConflictTarget(view);
+      if (row.status === 'needs_investigation') {
+        // Only an unresolved edited conflict on a requested target is eligible;
+        // a cleared result or a peer-edited conflict is never processed again.
+        if (!edited || !edited.isTarget) return null;
+        if (view.recheck.edited_recheck?.outcome === 'not_held') return null;
+      } else if (row.status !== 'executed' && row.status !== 'partial') {
+        return null;
+      }
       const grantRow = row.candidate_grant_id
         ? await this.grantRow(db, labId, row.candidate_grant_id) : undefined;
       const atMs = Date.parse(at);
@@ -3162,6 +3600,32 @@ export class BoundedActions {
       if (!dueByClock && !expiryUnchecked) return null;
       const trigger: RecheckWorkerTrigger = dueByClock && expiryUnchecked
         ? 'due_and_grant_expired' : (dueByClock ? 'due' : 'grant_expired');
+      if (edited) {
+        // Targeted read-only recheck for an unresolved edited-hold conflict: read
+        // only the exact conflict invoice, keep the original conflict and
+        // history, advance only next_at, record an immutable run receipt and
+        // send no new owner notification.
+        const read = await this.readEditedInvoiceFresh(edited.invoiceName);
+        const nextAt = new Date(atMs + RECHECK_INTERVAL_MS).toISOString();
+        const evaluated = evaluateEditedRecheck({
+          labId, orgId: edited.orgId, invoiceName: edited.invoiceName,
+          workflow: this.workflow, conflict: edited.conflict, checkedAt: at, read,
+        });
+        const saved = this.nextView(row, {
+          recheck: this.targetedRecheckRecord(view, evaluated, nextAt),
+        });
+        await this.saveLocked(db, row, saved);
+        const runId = randomUUID();
+        await db.query(`
+          INSERT INTO p08_recheck_runs(lab_id,run_id,action_id,trigger,result,notification_id,recorded_at)
+          VALUES ($1,$2,$3,$4,$5::jsonb,NULL,$6)`, [
+          labId, runId, row.action_id, trigger, JSON.stringify(saved), saved.updated_at,
+        ]);
+        return {
+          run_id: runId, action_id: row.action_id, case_id: row.case_id, trigger,
+          notification_id: null, view: saved,
+        };
+      }
       const confirmed = view.targets.filter(isConfirmedTarget);
       if (confirmed.length === 0) return null;
       const read = await this.readRecheckFresh(view);

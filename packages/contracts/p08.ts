@@ -421,6 +421,32 @@ export const RecheckConflict = Type.Object({
 }, Closed);
 export type RecheckConflict = Static<typeof RecheckConflict>;
 
+// A targeted read-only recheck for an unresolved edited-hold conflict. It records
+// only what a fresh native read of the exact conflict invoice showed in the same
+// lab, organization and site. It never replaces the original conflict, changes
+// the action status or infers who lifted the hold; a replacement hold still
+// requires the normal evidence and authority checks.
+export const EditedRecheck = Type.Object({
+  checked_at: Time,
+  outcome: Type.Union([
+    Type.Literal('not_held'),
+    Type.Literal('still_held'),
+    Type.Literal('paid'),
+    Type.Literal('stale'),
+    Type.Literal('mismatched'),
+    Type.Literal('missing'),
+  ]),
+  lab_id: Id,
+  org_id: Id,
+  invoice_name: InvoiceName,
+  // Copied directly from the fresh native observation, whose observed_at uses
+  // the P03 six-digit UTC form; null when no native readback is available.
+  observed_at: Type.Union([P03Time, Type.Null()]),
+  readback: Type.Union([InvoiceObservation, Type.Null()]),
+  detail: ShortDetail,
+}, Closed);
+export type EditedRecheck = Static<typeof EditedRecheck>;
+
 export const RecheckRecord = Type.Object({
   next_at: Time,
   last_result: Type.Union([
@@ -438,6 +464,9 @@ export const RecheckRecord = Type.Object({
   unknown_since: Type.Union([Time, Type.Null()]),
   unknown_until: Type.Union([Time, Type.Null()]),
   conflict: Type.Union([RecheckConflict, Type.Null()]),
+  // Optional so stored views written before targeted edited-hold rechecks still
+  // validate. New records carry it only after a targeted recheck ran.
+  edited_recheck: Type.Optional(Type.Union([EditedRecheck, Type.Null()])),
 }, Closed);
 export type RecheckRecord = Static<typeof RecheckRecord>;
 

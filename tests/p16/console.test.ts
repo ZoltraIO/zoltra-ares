@@ -20,6 +20,8 @@ const words = {
   whenAgo: (at: string) => at, formatTime: (at: string) => at, agoText: () => '1h ago',
   plainText: (text: string) => text, capitalize: (text: string) => text,
 };
+// The later check of an invoice that was edited under a hold, and what it needs.
+const EDITED = ['editedCheck', 'editedCleared', 'editedOpen', 'editedRead', 'editedFound', 'editedSaid'];
 const between = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
 const sourceWords = () => vm.runInNewContext(`${between('const SOURCE_WORDS = {', '// Why the last try')}${between('const FAILURE_WORDS = {', '// Four separate facts')}({ SOURCE_WORDS, FAILURE_WORDS })`) as object;
 const NOW = Date.parse('2026-12-24T12:00:00Z');
@@ -99,7 +101,7 @@ test('the newest read of an invoice is used, whichever of its cases stored it', 
 test('the newest ERP read and later hold checks are told apart, and a missing or unread one is never called none', () => {
   const read = { name: 'PI-1' };
   const run = (kind: string, recheck: object, { at = 'T10', invoice = null, unread = false, latest = true, first = 'PI-1', done = 1 }: { at?: string; invoice?: object | null; unread?: boolean; latest?: boolean; first?: string; done?: number } = {}) => {
-    const { stillUnknown } = take(['checkedInstead', 'holdChecks', 'holdDoubt', 'stillUnknown'], { Date: { parse: (text: string) => (text ? Number(text.slice(1)) : NaN) }, formatTime: (text: string) => text,
+    const { stillUnknown } = take(['checkedInstead', 'holdChecks', 'holdDoubt', 'customerTold', 'stillUnknown'], { Date: { parse: (text: string) => (text ? Number(text.slice(1)) : NaN) }, formatTime: (text: string) => text,
       aboutInvoice: () => true, holdNames: () => [first], conflictIsAboutPeer: () => false, holdGone: () => false, repliesOf: () => [] });
     const action = { action_id: 'a1', impact: { recorded_at: 'T09' }, recheck };
     const entry = { org_id: 'o', native_invoice_id: 'PI-1', payment: { state: 'linked' }, work_items: Array.from({ length: done }, () => ({ kind: 'invoice.recheck', action_id: 'a1', status: 'completed' })), recheck: { independent: { invoice } } };
@@ -133,7 +135,7 @@ test('a prepared brief keeps every required fact inside the limits, marks what i
   const check = (n: number, summary: string) => ({ next_check_owner_label: `Owner${n}`, next_check: { summary, due_at: `D${n}` } });
   const item = { case_id: 'case-main-1', finding_id: 'top', evidence_refs: ['obs', 'added'] };
   const at = '2026-12-23T13:25:00.123456Z';
-  const build = (findings: object[] | null, checks: object[] | null, change: object = {}, simulated: boolean | null = false, waiting: object[] = []) => (take(['clip', 'fitField', 'leadFindings', 'findingLines', 'doubtLines', 'recordedLines', 'recheckLine', 'preparedBrief'], {
+  const build = (findings: object[] | null, checks: object[] | null, change: object = {}, simulated: boolean | null = false, waiting: object[] = []) => (take(['clip', 'fitField', 'leadFindings', 'findingLines', 'doubtLines', 'recordedLines', 'recheckLine', 'preparedBrief', 'isHold', 'holdNames', ...EDITED], {
     ...words, ...consts, serverNow: () => 0, handoffForm: { ctx: { cases: ['open cases'] } }, withUnread: (all: object[], cases: string[]) => [...all, ...cases], currentFindings: () => findings, recordedChecks: () => checks, recordedOwner: (entry: { next_check_owner_label: string }) => entry.next_check_owner_label,
     waitingRequests: () => waiting, readWords: () => 'Not on hold', boxTime: (text: string) => text, isSimulated: () => simulated,
     briefOf: (_item: object, _obligation: object, all: unknown[]) => (assert.equal(all[1], 'open cases'), { recorded: '', question: 'Was it intended?', stake: 'Stake.', wait: 'Waiting cost.', checked: ['ARES: two checks.', `Zoltra, T0: ${long('said')}`], unknown: ['Why it changed.'], recommend: 'Hold is waiting for your decision.', amounts: { textContent: 'Amounts warning.' },
@@ -161,7 +163,7 @@ test('a prepared brief keeps every required fact inside the limits, marks what i
 
 test('a missed ARES check is called overdue, a coming one scheduled, and one ARES will run is never called unscheduled', () => {
   const now = Date.parse('2026-12-26T10:00:00Z');
-  const { recheckLine } = take(['recheckLine'], { serverNow: () => now, formatTime: (text: string) => text });
+  const { recheckLine } = take(['recheckLine', 'isHold', 'holdNames', ...EDITED], { serverNow: () => now, formatTime: (text: string) => text });
   const line = (kind: string, next_at: string | null, status = 'executed') => recheckLine!({ kind, action: { status, recheck: { next_at } } });
   const past = '2026-12-26T09:59:59Z', coming = '2026-12-26T10:00:01Z', none = 'No ARES check is scheduled.';
   for (const kind of ['held', 'overdue', 'unknown', 'unchecked']) {
@@ -226,7 +228,7 @@ test('a receipt counts only when it matches, and new facts never replace what a 
 
 test('a newer hold on the invoice is only called a hold while its own case confirms it', () => {
   const lost = (change: object = {}) => ({ kind: 'lapsed', conflict: { current_readback: { name: 'PI-1', on_hold: false, ...change } } });
-  const of = (theirs: object) => (take(['newerHold'], { protectionOf: () => theirs }).newerHold!({ caseId: 'b' }, 'PI-1', [{ case_id: 'b' }]) as { state: string; label: string });
+  const of = (theirs: object) => (take(['newerHold', ...EDITED], { protectionOf: () => theirs }).newerHold!({ caseId: 'b' }, 'PI-1', [{ case_id: 'b' }]) as { state: string; label: string });
   assert.deepEqual([of({ kind: 'held' }).state, of({ kind: 'held' }).label], ['held', 'Newer hold']);
   assert.deepEqual([of(lost()).state, of(lost()).label], ['lapsed', 'Not on hold']);
   assert.equal(of({ kind: 'released' }).state, 'released');
@@ -297,7 +299,7 @@ test('the spoken count is said once and never left behind when the count changes
 test('only an invoice event, or stored invoice work, brings invoice facts into a brief', () => {
   const opened = source.slice(source.indexOf('const OPENED_BY = {'), source.indexOf('// Whether invoice and ERP facts apply'));
   const { OPENED_BY } = vm.runInNewContext(`${opened}({ OPENED_BY })`) as { OPENED_BY: object };
-  const brief = take(['aboutInvoice', 'recordedWords', 'atStake', 'ifYouWait', 'stillUnknown'], {
+  const brief = take(['aboutInvoice', 'recordedWords', 'atStake', 'ifYouWait', 'customerTold', 'stillUnknown'], {
     ...words, OPENED_BY, RECORDED_FACTS: 8, formatAmount: () => '', outstanding: () => '', repliesOf: () => [], replySummary: () => '', NOT_LOADED: 'Not loaded.',
   });
   const of = (operation: string | null, change: object = {}) => ({ org_id: 'o', native_invoice_id: 'X-1', actions: [], payment: { state: 'unlinked' }, observation: operation === null ? null : { record: { operation, result: 'completed', actor: 'svc', occurred_at: 'T0', facts: { client_id: 'c-1' } } }, ...change });
@@ -324,7 +326,7 @@ test('only an invoice event, or stored invoice work, brings invoice facts into a
 
 test('Standing authority shows an invoice target only for invoice work or a grant that names it', () => {
   const text = (node: unknown): string => (Array.isArray(node) ? node.map(text).join(' ') : typeof node === 'string' ? node : '');
-  const page = take(['caseAuthority', 'businessEffect'], {
+  const page = take(['caseAuthority', 'businessEffect', 'grantsNaming', 'byName', 'memberName'], {
     el: (_tag: string, props: { text?: string } | null, ...children: unknown[]) => [props?.text ?? '', ...children], section: (...parts: unknown[]) => parts,
     targetRef: () => 'o:ap:X-1', state: {}, formatTime: () => 'T1', grantState: (grant: { live: boolean }) => ({ live: grant.live, label: 'Eligible', note: '' }),
     CANT_TELL: "ARES can't tell.",
@@ -498,7 +500,7 @@ test('a hold request is confirmed only by a stored request that matches everythi
   type View = Record<string, unknown> & { request: Record<string, unknown> };
   const item = { case_id: 'case-1', revision: 3, scope: { org_id: 'org-a', native_invoice_id: 'PI-1' } };
   const approval = { evidence: { invoice_revision: 'rev-1' } };
-  const run = async (batch: boolean, answer: (sent: Sent, stored: (change?: object, request?: object) => View) => { reply: object; history?: View[] }) => {
+  const run = async (answer: (sent: Sent, stored: (change?: object, request?: object) => View) => { reply: object; history?: View[] }) => {
     const cleared: string[] = []; const said: string[] = []; const ids: unknown[] = [];
     let history: View[] = [];
     const api = async (path: string, options?: { body: Sent }) => {
@@ -512,64 +514,68 @@ test('a hold request is confirmed only by a stored request that matches everythi
     };
     let next = 0;
     const fields = vm.runInNewContext(`${between('const REQUEST_FIELDS = [', 'const sentRequests')}REQUEST_FIELDS`) as string[];
-    const { requestHold, requestWiderHold } = take(['requestHold', 'requestWiderHold', 'sendRequest', 'requestRecorded', 'requestSaid', 'plainText', 'storedActions', 'send', 'changeFailed', 'wasRefused', 'errorMessage', 'afterRef'], { ...words,
-      ERRORS: { case_not_open: 'Not open.' }, REQUEST_FIELDS: fields, sentRequests: new Map(), state: { me: { principal_id: 'me' } }, api, requestId: () => `r-${next += 1}`,
+    const { requestHold } = take(['requestHold', 'sendRequest', 'requestRecorded', 'requestSaid', 'reasonWords', 'plainText', 'storedActions', 'send', 'changeFailed', 'wasRefused', 'errorMessage', 'afterRef', 'holdEffect', 'holdCost'], { ...words,
+      HOLD_UNDO: 'Finance releases.', ERRORS: { case_not_open: 'Not open.', hold_already_exists: (vm.runInNewContext(`${between('const ERRORS = {', 'function el(')}ERRORS`) as Record<string, string>).hold_already_exists }, REQUEST_FIELDS: fields, sentRequests: new Map(), state: { me: { principal_id: 'me' } }, api, requestId: () => `r-${next += 1}`,
       setNotice: (text: string | null) => { if (text) said.push(text); }, clearDraft: (_draft: object, text: string) => cleared.push(text), rerender: async () => {} });
-    const press = () => (batch ? requestWiderHold!(item, approval, 'PI-2', 'rev-2', 'NEW') : requestHold!(item, approval, 'NEW')) as Promise<void>;
+    const press = () => requestHold!(item, approval, 'NEW') as Promise<void>;
     await press();
     return { cleared, said, ids, press };
   };
   const ok = (data: unknown) => ({ ok: true, status: 200, data });
-  for (const batch of [false, true]) {
-    const all = batch ? ['PI-2', 'NEW', 'rev-2'] : ['NEW'];
-    const label = batch ? 'Batch hold' : 'Hold';
-    const good = await run(batch, (_sent, stored) => ({ reply: ok(stored()) }));
-    assert.deepEqual([good.cleared, good.said], [all, [`${label} requested. Another lab member must approve it.`]]);
-    // An older hold on this case, or anything else that differs from what was sent.
-    const wrong: Array<[string, object, object]> = [
-      ['older declined hold', { status: 'declined' }, { peer_ref: 'org-a:ap:OLD', recheck_at: '2026-01-01T00:00:00.000Z' }],
-      ['peer', {}, { peer_ref: 'org-a:ap:OLD' }], ['check time', {}, { recheck_at: '2026-01-01T00:00:00.000Z' }], ['target', {}, { target_ref: 'org-a:ap:PI-9' }],
-      ['names', {}, { target_names: batch ? ['PI-1', 'PI-9'] : ['PI-9'] }], ['fewer names', {}, { target_names: [] }], ['more names', {}, { target_names: ['PI-1', 'PI-2', 'PI-3'] }],
-      ['revision', {}, { target_revisions: batch ? [{ invoice_name: 'PI-1', expected_revision: 'rev-1' }, { invoice_name: 'PI-2', expected_revision: 'old' }] : [{ invoice_name: 'PI-1', expected_revision: 'old' }] }],
-      ['first revision', {}, { expected_target_revision: 'old' }], ['case revision', {}, { expected_case_revision: 2 }], ['purpose', {}, { purpose: 'Other.' }],
-      ['capability', {}, { capability: 'bill.release' }], ['person', { requested: { by: 'b' } }, {}], ['case', { case_id: 'case-2' }, {}], ['no action', { action_id: '' }, {}], ['no status', { status: undefined }, {}],
-    ];
-    for (const [name, change, request] of wrong) {
-      const got = await run(batch, (_sent, stored) => ({ reply: ok(stored(change, request)), history: [stored(change, request)] }));
-      assert.deepEqual(got.cleared, [], `${label}: ${name}`);
-      assert.match(got.said[0]!, /didn't confirm this/, `${label}: ${name}`);
-    }
-    for (const reply of [ok(null), ok('<html>'), ok({}), { ok: false, status: 503, data: null }]) {
-      const none = await run(batch, () => ({ reply }));
-      assert.deepEqual(none.cleared, []);
-      await none.press();
-      assert.equal(none.ids[0], none.ids[1], 'the same request keeps its ID');
-      const found = await run(batch, (_sent, stored) => ({ reply, history: [stored({ action_id: 'act-0', status: 'declined' }, { peer_ref: 'org-a:ap:OLD' }), stored()] }));
-      assert.deepEqual([found.cleared, found.said], [all, [`${label} requested. Another lab member must approve it.`]]);
-    }
-    const refused = await run(batch, (_sent, stored) => ({ reply: { ok: false, status: 409, data: { error: 'case_not_open' } }, history: [stored()] }));
-    assert.deepEqual([refused.cleared, refused.said], [[], ['Not open.']]);
-    // No approval was asked for in any of these, and the notice never says a grant allows the hold.
-    const refusal = (code: string) => ({ status: 'refused', reason: code, refused: { at: '2026-01-01T00:00:00.000Z', code, detail: null }, authorization: null, decision: { state: 'not_required' } });
-    const recorded: Array<[object, string]> = [
-      [refusal('grant_revoked'), `${label} request recorded. Its status is refused. Reason: grant revoked. Check Response for details.`],
-      [refusal('grant_expired'), `${label} request recorded. Its status is refused. Reason: grant expired. Check Response for details.`],
-      [{ status: 'refused', reason: null, refused: null, decision: { state: 'not_required' } }, `${label} request recorded. Its status is refused. The reason isn't recorded. Check Response for details.`],
-      [{ status: 'dispatching', reason: 'effect_queued', refused: null, decision: { state: 'not_required' } }, `${label} request recorded. Its status is dispatching. Check Response for details.`],
-      [{}, `${label} requested. Another lab member must approve it.`],
-    ];
-    for (const [change, notice] of recorded) {
-      const replied = await run(batch, (_sent, stored) => ({ reply: ok(stored(change)) }));
-      const found = await run(batch, (_sent, stored) => ({ reply: ok(null), history: [stored(change)] }));
-      assert.deepEqual([replied.cleared, replied.said], [all, [notice]]);
-      assert.deepEqual([found.cleared, found.said], [all, [notice]]);
-    }
+  const all = ['NEW'];
+  const label = 'Hold';
+  const good = await run((_sent, stored) => ({ reply: ok(stored()) }));
+  assert.deepEqual([good.cleared, good.said], [all, [`${label} requested. Another lab member must approve it.`]]);
+  // An older hold on this case, or anything else that differs from what was sent.
+  const wrong: Array<[string, object, object]> = [
+    ['older declined hold', { status: 'declined' }, { peer_ref: 'org-a:ap:OLD', recheck_at: '2026-01-01T00:00:00.000Z' }],
+    ['peer', {}, { peer_ref: 'org-a:ap:OLD' }], ['check time', {}, { recheck_at: '2026-01-01T00:00:00.000Z' }], ['target', {}, { target_ref: 'org-a:ap:PI-9' }],
+    ['names', {}, { target_names: ['PI-9'] }], ['fewer names', {}, { target_names: [] }], ['more names', {}, { target_names: ['PI-1', 'PI-2', 'PI-3'] }],
+    ['revision', {}, { target_revisions: [{ invoice_name: 'PI-1', expected_revision: 'old' }] }],
+    ['first revision', {}, { expected_target_revision: 'old' }], ['case revision', {}, { expected_case_revision: 2 }], ['purpose', {}, { purpose: 'Other.' }],
+    ['capability', {}, { capability: 'bill.release' }], ['person', { requested: { by: 'b' } }, {}], ['case', { case_id: 'case-2' }, {}], ['no action', { action_id: '' }, {}], ['no status', { status: undefined }, {}],
+  ];
+  for (const [name, change, request] of wrong) {
+    const got = await run((_sent, stored) => ({ reply: ok(stored(change, request)), history: [stored(change, request)] }));
+    assert.deepEqual(got.cleared, [], `${label}: ${name}`);
+    assert.match(got.said[0]!, /didn't confirm this/, `${label}: ${name}`);
+  }
+  for (const reply of [ok(null), ok('<html>'), ok({}), { ok: false, status: 503, data: null }]) {
+    const none = await run(() => ({ reply }));
+    assert.deepEqual(none.cleared, []);
+    await none.press();
+    assert.equal(none.ids[0], none.ids[1], 'the same request keeps its ID');
+    const found = await run((_sent, stored) => ({ reply, history: [stored({ action_id: 'act-0', status: 'declined' }, { peer_ref: 'org-a:ap:OLD' }), stored()] }));
+    assert.deepEqual([found.cleared, found.said], [all, [`${label} requested. Another lab member must approve it.`]]);
+  }
+  const refused = await run((_sent, stored) => ({ reply: { ok: false, status: 409, data: { error: 'case_not_open' } }, history: [stored()] }));
+  assert.deepEqual([refused.cleared, refused.said], [[], ['Not open.']]);
+  // Someone else's request got there first. Nothing of this one is stored, the text stays, and nobody is told the invoice is on hold.
+  const second = await run(() => ({ reply: { ok: false, status: 409, data: { error: 'hold_already_exists' } } }));
+  assert.deepEqual(second.cleared, []);
+  assert.match(second.said[0]!, /Another hold request already covers this invoice, so this one wasn't recorded\. That doesn't mean the invoice is on hold\. What you typed is kept\./);
+  // Trying the same thing again keeps its ID, so the server can still store it once the other request is out of the way.
+  await second.press(); assert.equal(second.ids[0], second.ids[1]);
+  // No approval was asked for in any of these, and the notice never says a grant allows the hold.
+  const refusal = (code: string) => ({ status: 'refused', reason: code, refused: { at: '2026-01-01T00:00:00.000Z', code, detail: null }, authorization: null, decision: { state: 'not_required' } });
+  const recorded: Array<[object, string]> = [
+    [refusal('grant_revoked'), `${label} request recorded. Its status is refused. Reason: grant revoked. Check Response for details.`],
+    [refusal('grant_expired'), `${label} request recorded. Its status is refused. Reason: grant expired. Check Response for details.`],
+    [{ status: 'refused', reason: null, refused: null, decision: { state: 'not_required' } }, `${label} request recorded. Its status is refused. The reason isn't recorded. Check Response for details.`],
+    [{ status: 'dispatching', reason: 'effect_queued', refused: null, decision: { state: 'not_required' } }, `${label} request recorded. Its status is dispatching. Check Response for details.`],
+    [{}, `${label} requested. Another lab member must approve it.`],
+  ];
+  for (const [change, notice] of recorded) {
+    const replied = await run((_sent, stored) => ({ reply: ok(stored(change)) }));
+    const found = await run((_sent, stored) => ({ reply: ok(null), history: [stored(change)] }));
+    assert.deepEqual([replied.cleared, replied.said], [all, [notice]]);
+    assert.deepEqual([found.cleared, found.said], [all, [notice]]);
   }
 });
 
 test('advice after a refusal follows the stored reason', () => {
   const EVIDENCE_REFUSALS = vm.runInNewContext(`${between('const EVIDENCE_REFUSALS = [', '// Every grant check')}EVIDENCE_REFUSALS`) as string[];
-  const { nextDecisionText } = take(['nextDecisionText', 'refusalStep', 'plainText'], { ...words, EVIDENCE_REFUSALS });
+  const { nextDecisionText } = take(['nextDecisionText', 'refusalStep', 'plainText', 'isBatch'], { ...words, EVIDENCE_REFUSALS, NO_BATCH: 'No batches.' });
   const advice = (reason?: string | null, state = 'not_required') => nextDecisionText!({ decision: { state }, effect: { status: 'refused', reason } });
   for (const code of ['grant_revoked', 'grant_expired', 'grant_missing', 'grant_stale', 'grant_invalid', 'grant_not_yet_valid', 'grant_scope_mismatch', 'grant_limit_exceeded']) {
     assert.equal(advice(code), `The action was refused. Reason: ${code.replaceAll('_', ' ')}. Check Authority for what is allowed now.`);
@@ -577,6 +583,7 @@ test('advice after a refusal follows the stored reason', () => {
   for (const code of ['approval_evidence_missing', 'approval_evidence_invalid', 'approval_target_mismatch', 'approval_revision_mismatch', 'approval_mismatch_missing', 'target_revision_stale', 'source_unhealthy', 'protected_label', 'ambiguous_owner']) {
     assert.equal(advice(code, 'approved'), `The action was refused. Reason: ${code.replaceAll('_', ' ')}. Check the evidence against the current invoice.`);
   }
+  assert.match(String(advice('connector_scope_unavailable', 'approved')), /No batches\.$/);
   // The reason is known, but it is about neither the grant nor the evidence.
   for (const code of ['case_paused', 'native_denied', 'credential_unavailable', 'approval_class_mismatch', 'authorization_missing', 'never_seen_before']) {
     assert.equal(advice(code), `The action was refused. Reason: ${code.replaceAll('_', ' ')}. Check that before you choose the next step.`);
@@ -585,7 +592,7 @@ test('advice after a refusal follows the stored reason', () => {
 });
 
 test('a next check is due only for a hold that took effect', () => {
-  const { recheckTiming } = take(['recheckTiming'], words);
+  const { recheckTiming } = take(['recheckTiming', 'isHold', 'holdNames', ...EDITED], words);
   const at = (status: string, outcome: string | null, capability = 'bill.hold') => recheckTiming!({ status, request: { capability }, targets: outcome ? [{ outcome, after: {} }] : [] }, '16:00');
   assert.deepEqual([at('executed', 'held'), at('partial', 'held_from_readback', 'bill.batch_hold')], ['Next due 16:00', 'Next due 16:00']);
   for (const status of ['awaiting_decision', 'requested', 'dispatching']) assert.equal(at(status, null), 'Proposed for 16:00, only if the hold takes effect');
@@ -594,7 +601,7 @@ test('a next check is due only for a hold that took effect', () => {
 });
 
 test('a request says who asked, its exact scope, cost and undo, and marks what is missing', () => {
-  const { requestFacts } = take(['requestFacts', 'memberName', 'afterRef', 'recheckTiming'], { ...words, state: { me: { principal_id: 'me' }, caseMembers: null } });
+  const { requestFacts } = take(['requestFacts', 'memberName', 'afterRef', 'recheckTiming', 'isHold', 'holdNames', ...EDITED], { ...words, state: { me: { principal_id: 'me' }, caseMembers: null } });
   const facts = (action: object) => Object.fromEntries(requestFacts!(action) as unknown as Array<[string, string]>);
   const full = facts({ reason: 'outside_standing_grant', requested: { by: 'b', kind: 'member', at: '09:00' }, recheck: { next_at: '12:30', last_checked_at: null },
     request: { purpose: 'Payee differs.', expected_effect: 'Hold one.', impact: 'Late payment.', undo: 'Finance releases.', peer_ref: 'org-a:ap:PI-2', target_names: ['PI-1'], target_revisions: [{ invoice_name: 'PI-1', expected_revision: '08:00' }] } });
@@ -605,4 +612,256 @@ test('a request says who asked, its exact scope, cost and undo, and marks what i
   assert.equal(full['Next check'], 'No check is scheduled', 'no status, no promise');
   const bare = facts({});
   for (const key of ['Asked by', 'Applies only to', 'Why', 'What it does', 'Cost', 'How to undo it', 'Must not change', 'Authority']) assert.equal(bare[key], 'Not recorded', key);
+});
+
+const PI = 'PI-1';
+const invoiceRead = (change: object = {}) => ({ name: PI, on_hold: false, is_paid: false, outstanding_amount: 240, supplier: 'Vendor', bill_no: 'B-1', modified_at: '2026-12-24T01:00:00.000000Z', observed_at: '2026-12-24T02:00:00.000Z', ...change });
+const holdAction = (id: string, status: string, change: object = {}) => ({ action_id: id, status, case_id: 'case-1', created_at: '2026-12-24T01:30:00.000Z', requested: { at: '2026-12-24T01:30:00.000Z', by: 'b' }, recheck: {}, targets: [],
+  request: { capability: 'bill.hold', target_names: [PI], target_revisions: [{ invoice_name: PI, expected_revision: '2026-12-24T01:00:00.000000Z' }] }, ...change });
+const placed = (change: object = {}) => holdAction('act-held', 'executed', { targets: [{ invoice_name: PI, outcome: 'held', completed_at: '2026-12-24T03:00:00.000Z', after: invoiceRead({ on_hold: true, modified_at: '2026-12-24T03:00:00.000000Z' }) }], recheck: { last_result: 'held' }, ...change });
+const lost = () => placed({ action_id: 'act-lost', status: 'needs_investigation', recheck: { last_result: 'conflict', conflict: { kind: 'released_by_finance', appeared_at: '2026-12-24T04:00:00.000000Z', observed_at: '2026-12-24T04:30:00.000Z', current_readback: invoiceRead({ modified_at: '2026-12-24T04:00:00.000000Z' }) } } });
+const onCase = (actions: object[], change: object = {}) => ({ case_id: 'case-1', org_id: 'org-a', native_invoice_id: PI, actions, work_items: [], owner_notifications: [], ...change });
+const evidenceFor = (revision: string, change: object = {}, entry: object = {}) => ({ approval_ref: 'ap-1', org_id: 'org-a', recorded_at: '2026-12-24T05:00:00.000Z', decision: { kind: 'attest_source_readback' },
+  evidence: { invoice_name: PI, invoice_revision: revision, invoice_class: 'supplier_invoice', approved_payee: 'Other', approved_bill_no: 'B-1', source_health: 'healthy', protected_label: false, owner_ambiguous: false, ...change }, ...entry });
+const FIRST = '2026-12-24T01:00:00.000000Z'; const AFTER_LOSS = '2026-12-24T04:00:00.000000Z';
+const holdRules = () => take([...EDITED, 'holdOffer', 'holdDoubts', 'holdRoute', 'holdsOn', 'holdFreed', 'holdFoundText', 'evidenceGap', 'grantsNaming', 'latestInvoiceApproval', 'laterApproval', 'latestInvoiceRead', 'erpReads', 'foundChanges', 'protectionOf', 'newerHold', 'lossFoundElsewhere', 'explainedBy', 'releaseOf',
+  'laterChange', 'targetOf', 'tookEffect', 'wasReleased', 'resultUnknown', 'isHold', 'isRelease', 'holdNames', 'requestedAt', 'checkedInstead', 'followsRelease', 'isBatch', 'memberName', 'byName', 'grantState', 'outstanding'], { ...words, whenAgo: (at: string) => at, serverNow: () => NOW, outstandingOf: () => '',
+  ...(vm.runInNewContext(`${between('const HELD = [', 'function holdNames')}${between('const CONFLICT_TEXT = {', '// ERP revision times')}${between('const GRANT_STATES = {', '// The newest answer from the server')}${between('const GRANT_OVER = {', 'function holdRoute')}${between('const NO_BATCH', '// What approving')}({ HELD, RELEASED, IN_PROGRESS_MS, NO_EFFECT, CONFLICT_TEXT, GRANT_STATES, GRANT_ANSWER_MS, GRANT_OVER, NO_BATCH })`, { ...words }) as object),
+  targetRef: () => `org-a:ap:${PI}`, state: { me: { principal_id: 'me' }, caseMembers: [{ principal_id: 'b', display_name: 'Dara' }] } });
+const caseItem = { case_id: 'case-1', scope: { org_id: 'org-a', native_invoice_id: PI } };
+type Offer = { stops: Array<{ text: string; caseId?: string }>; grantStop: string; grant: { grant_id: string } | null; key: string };
+
+test('a single hold is offered only when the server would take it, and never beside another one', () => {
+  const { holdOffer } = holdRules();
+  const none = { grants: [], pauses: { global: null, cases: [] }, checked_at: '2026-12-24T11:00:00Z' };
+  const offer = (all: object[] | null, approvals: object[] | null = [evidenceFor(FIRST)], read: object | null = none) => holdOffer!(caseItem, all, approvals, read) as unknown as Offer;
+  const why = (...args: Parameters<typeof offer>) => { const got = offer(...args); return [...got.stops.map((entry) => entry.text), got.grantStop].filter(Boolean).join(' | '); };
+  assert.equal(why([onCase([])]), '');
+  // A refused, declined or lost hold does not use up the next one.
+  for (const status of ['refused', 'declined']) assert.equal(why([onCase([holdAction('act-1', status)])]), '', status);
+  assert.equal(why([onCase([lost()])], [evidenceFor(AFTER_LOSS)]), '');
+  // Waiting, unsettled and working holds do, from any case and inside a batch.
+  assert.match(why([onCase([holdAction('act-1', 'awaiting_decision')])]), /already waiting for a decision\. Dara asked/);
+  for (const status of ['requested', 'dispatching', 'unknown']) assert.match(why([onCase([holdAction('act-1', status)])]), /result isn't known/, status);
+  assert.match(why([onCase([placed()])]), /placed a hold.*nothing shows that it was lifted/);
+  const batch = holdAction('act-1', 'awaiting_decision', { request: { capability: 'bill.batch_hold', target_names: ['PI-7', PI] } });
+  const elsewhere = offer([onCase([]), onCase([batch], { case_id: 'case-2', native_invoice_id: 'PI-7' })]);
+  assert.deepEqual(elsewhere.stops.map((entry) => entry.caseId), ['case-2']);
+  assert.equal(why([onCase([]), onCase([placed()], { case_id: 'case-2', org_id: 'org-b' })]), '', 'another organization');
+  // An invoice changed after the hold may still be on hold.
+  const edited = lost(); (edited as unknown as { recheck: { conflict: { kind: string; current_readback: object } } }).recheck.conflict.kind = 'edited';
+  (edited as unknown as { recheck: { conflict: { current_readback: object } } }).recheck.conflict.current_readback = invoiceRead({ on_hold: true, modified_at: AFTER_LOSS });
+  assert.match(why([onCase([edited])], [evidenceFor(AFTER_LOSS)]), /nothing shows that it was lifted/);
+  // Off hold is not enough. The server frees an invoice only when Finance took this hold off, or a confirmed release names it.
+  for (const kind of ['edited', 'paid']) {
+    const off = lost(); (off as unknown as { recheck: { conflict: { kind: string } } }).recheck.conflict.kind = kind;
+    const said = why([onCase([off])], [evidenceFor(AFTER_LOSS)]);
+    assert.match(said, /still counts the hold on PI-1.*refuses new hold requests/, kind); assert.doesNotMatch(said, /nothing shows that it was lifted/, kind);
+  }
+  const freed = (change: object = {}, request: object = {}) => holdAction('act-free', 'executed', { created_at: '2026-12-24T04:00:00.000Z', updated_at: '2026-12-24T04:00:00.000Z', requested: { at: '2026-12-24T04:00:00.000Z', by: 'b' }, release: { confirmed: true },
+    targets: [{ invoice_name: PI, outcome: 'released', completed_at: '2026-12-24T04:00:00.000Z', after: invoiceRead({ modified_at: AFTER_LOSS }) }], request: { capability: 'bill.release', hold_action_id: 'act-held', target_names: [PI], ...request }, ...change });
+  assert.equal(why([onCase([placed(), freed()])], [evidenceFor(AFTER_LOSS)]), '');
+  assert.match(why([onCase([placed(), freed({ release: { confirmed: false } })])], [evidenceFor(AFTER_LOSS)]), /still counts the hold/);
+  assert.match(why([onCase([placed(), freed({}, { hold_action_id: 'act-other' })])], [evidenceFor(AFTER_LOSS)]), /still counts the hold|nothing shows that it was lifted/);
+  // Evidence.
+  assert.match(why([onCase([lost()])]), /out of date.*01:00.*04:00.*New evidence/);
+  for (const [change, text] of [[{ source_health: 'degraded' }, /not healthy/], [{ protected_label: true }, /protected/], [{ owner_ambiguous: true }, /owns/], [{ approved_payee: 'Vendor' }, /matches the invoice/]] as Array<[object, RegExp]>) {
+    assert.match(why([onCase([lost()])], [evidenceFor(AFTER_LOSS, change)]), text);
+  }
+  // The approval recorded last counts, even if it is for an older version. One nobody decided never does.
+  const older = evidenceFor(FIRST, {}, { approval_ref: 'ap-2', recorded_at: '2026-12-24T06:00:00.000Z' });
+  assert.match(why([onCase([lost()])], [evidenceFor(AFTER_LOSS), older]), /out of date/);
+  assert.equal(why([onCase([lost()])], [evidenceFor(AFTER_LOSS), { ...older, decision: null }]), '');
+  // What couldn't be read is never treated as clear.
+  assert.match(why(null), /couldn't be loaded/); assert.match(why([onCase([])], null), /couldn't be loaded/); assert.match(why([onCase([])], undefined, null), /couldn't be loaded/);
+});
+
+test('the newest grant that names the invoice decides, even after it ended', () => {
+  const { holdOffer } = holdRules();
+  const grant = (id: string, state: string, updated: string, change: object = {}) => ({ grant_id: id, revision: 1, action: 'bill.hold', org_id: 'org-a', status: 'active', invoice_class: 'supplier_invoice', allowed_targets: [`org-a:ap:${PI}`], limit: { max_amount: 5000, currency: 'USD' },
+    updated_at: updated, valid_from: '2026-12-23T00:00:00Z', valid_until: '2026-12-25T00:00:00Z', effective_state: state, effective_until: state === 'eligible' ? '2026-12-25T00:00:00Z' : null, ...change });
+  const offer = (grants: object[], pauses: object = { global: null, cases: [] }, actions: object[] = []) => holdOffer!(caseItem, [onCase(actions)], [evidenceFor(FIRST)], { grants, pauses, checked_at: '2026-12-24T11:00:00Z' }) as unknown as Offer;
+  const live = grant('g-live', 'eligible', '2026-12-23T01:00:00Z');
+  assert.deepEqual([offer([live]).grantStop, offer([live]).grant!.grant_id], ['', 'g-live']);
+  for (const [state, text] of [['expired', /ended/], ['revoked', /was revoked/], ['not_yet_valid', /doesn't start until/], ['scope_restricted', /can't confirm/], ['new-word', /can't confirm/]] as Array<[string, RegExp]>) {
+    const got = offer([live, grant('g-new', state, '2026-12-23T02:00:00Z')]);
+    assert.match(got.grantStop, text); assert.match(got.grantStop, /g-new.*refuse it, without asking a person/);
+    assert.equal(got.stops.length, 0, 'the evidence is not blamed');
+  }
+  assert.equal(offer([live, grant('g-old', 'expired', '2026-12-22T00:00:00Z')]).grantStop, '');
+  for (const change of [{ allowed_targets: ['org-a:ap:PI-10'] }, { org_id: 'org-b' }, { action: 'bill.other' }]) assert.equal(offer([grant('g', 'expired', '2026-12-23T02:00:00Z', change)]).grant, null);
+  assert.match(offer([grant('g', 'eligible', '2026-12-23T02:00:00Z', { limit: { max_amount: 100, currency: 'USD' } })], undefined, [lost()]).grantStop, /up to 100 USD/);
+  assert.match(offer([grant('g', 'eligible', '2026-12-23T02:00:00Z', { invoice_class: 'credit_note' })]).grantStop, /credit note|credit_note/);
+  // A pause stops a hold that goes through a grant. It doesn't stop one a person approves.
+  const lab = { global: { paused_by: 'b', paused_at: 'P1' }, cases: [] };
+  assert.match(offer([live], lab).grantStop, /The lab was paused by Dara P1/); assert.equal(offer([], lab).grantStop, '');
+  assert.match(offer([live], { global: null, cases: [{ case_id: 'case-1', paused_by: 'me', paused_at: 'P1' }] }).grantStop, /This case was paused by you/);
+  assert.equal(offer([live], { global: null, cases: [{ case_id: 'case-2', paused_by: 'b', paused_at: 'P1' }] }).grantStop, '');
+  // The key changes with anything the person was shown, so an old form isn't sent.
+  assert.equal(new Set([offer([]).key, offer([live]).key, offer([{ ...live, revision: 2 }]).key]).size, 3);
+});
+
+test('a waiting hold says what approving it would run into', () => {
+  const { holdDoubts } = holdRules();
+  const mine = holdAction('act-1', 'awaiting_decision');
+  const doubts = (all: object[], approvals: object[] | null = [evidenceFor(FIRST)], action: object = mine) => (holdDoubts!(action, caseItem, all, approvals) as unknown as string[]).join(' | ');
+  assert.equal(doubts([onCase([mine])]), '');
+  assert.match(doubts([onCase([mine])], [evidenceFor(AFTER_LOSS)]), /now for the version changed.*refuse this hold if it were approved now/);
+  assert.match(doubts([onCase([lost(), mine])]), /out of date.*refuse/);
+  assert.match(doubts([onCase([mine, holdAction('act-2', 'awaiting_decision')])]), /Another request to hold PI-1/);
+  assert.match(doubts([onCase([placed(), mine])]), /nothing shows that it was lifted/);
+  assert.match(doubts([onCase([mine])], [evidenceFor(FIRST)], { ...mine, request: { ...mine.request, capability: 'bill.batch_hold' } }), /one invoice at a time.*can't be approved.*Decline it/);
+  assert.equal(doubts([onCase([mine])], [], { ...mine, request: { ...mine.request, capability: 'bill.release' } }), '');
+});
+
+test('a refusal keeps who paused and when, apart from whether anything is paused now', () => {
+  const { pauseWords } = take(['pauseWords', 'byName', 'memberName'], { ...words, state: { me: { principal_id: 'me' }, caseMembers: [{ principal_id: 'b', display_name: 'Maya' }] } });
+  const refused = (code: string, detail: string | null = 'Paused at 2026-12-23T02:19:29.978Z by b; no autonomous write was sent.') => ({ case_id: 'case-1', refused: { code, detail } });
+  const say = (action: object, pauses: object | null) => String(pauseWords!(action, pauses));
+  const lab = (at: string) => ({ global: { paused_by: 'me', paused_at: at }, cases: [] });
+  assert.equal(say(refused('global_paused'), { global: null, cases: [] }), "The lab was paused by Maya 2026-12-23T02:19:29.978Z. The lab isn't paused now.");
+  assert.match(say(refused('global_paused'), lab('2026-12-23T02:19:29.978Z')), /That pause is still on/);
+  assert.match(say(refused('global_paused'), lab('P2')), /was paused by Maya .* paused again now, by you P2/);
+  assert.match(say(refused('global_paused'), null), /couldn't be read/);
+  assert.match(say(refused('case_paused'), lab('P2')), /This case isn't paused now/);
+  assert.match(say(refused('global_paused', null), { global: null, cases: [] }), /Who paused it isn't recorded/);
+  assert.equal(say(refused('grant_expired'), { global: null, cases: [] }), ''); assert.equal(say({}, null), '');
+});
+
+test('approving a batch hold sends nothing, declining one does, and a single hold can be approved', async () => {
+  const batch = { action_id: 'act-1', case_id: 'case-1', revision: 1, request: { capability: 'bill.batch_hold' } };
+  const single = { ...batch, action_id: 'act-2', request: { capability: 'bill.hold' } };
+  const run = async (action: object, decision: string) => {
+    const sent: string[] = []; const said: string[] = [];
+    const { decideAction } = take(['decideAction', 'isBatch'], { NO_BATCH: 'No batches.', ERRORS: {}, sentDecisions: new Map(), requestId: () => 'r-1', decisionRecorded: () => true, decisionSaid: () => ({ saved: true, text: 'Saved.' }),
+      send: async (_path: string, body: { decision: string }) => { sent.push(body.decision); return { ok: true }; }, storedActions: async () => [], clearDraft: () => {}, rerender: async () => {}, setNotice: (text: string | null) => { if (text) said.push(text); } });
+    await (decideAction!(action, decision, 'Because.') as unknown as Promise<void>);
+    return [sent, said];
+  };
+  assert.deepEqual(await run(batch, 'approve'), [[], ['No batches. Nothing was sent.']]);
+  assert.deepEqual(await run(batch, 'decline'), [['decline'], ['Saved.']]);
+  assert.deepEqual(await run(single, 'approve'), [['approve'], ['Saved.']]);
+  // Nothing on the page builds a batch request.
+  assert.doesNotMatch(source, /capability: 'bill\.batch_hold'/);
+});
+
+test('a waiting batch points its own requester to Decline, a single hold still goes to someone else', () => {
+  const see = (canWrite: boolean, by: string, capability: string) => {
+    const page = take(['waitingRequests', 'waitingForMe', 'waitingDecision', 'waitingWords', 'needOf', 'nextStep', 'questionOf', 'isBatch', 'actionLabel'], {
+      state: { me: { principal_id: 'me', can_write: canWrite } }, REQUEST_ASKS: { 'bill.hold': 'Hold?', 'bill.batch_hold': 'Decline?' }, lapseStep: () => 'Lapsed.' });
+    const obligation = { actions: [{ status: 'awaiting_decision', requested: { by }, request: { capability } }] };
+    const need = page.needOf!(obligation, { kind: 'none' }) as { text: string } | null;
+    const step = (kind: string) => String(page.nextStep!({ status: 'open' }, obligation, { kind }));
+    return { need: need && need.text, step: step('none'), lapsed: step('lapsed'), ask: (page.questionOf!({}, obligation, { kind: 'none' }) as string[])[0] };
+  };
+  const decline = "Batch hold can't run. Decline it with a reason.";
+  for (const by of ['me', 'b']) assert.deepEqual(see(true, by, 'bill.batch_hold'), { need: decline, step: decline, lapsed: `Lapsed. ${decline}`, ask: 'Decline?' }, by);
+  assert.deepEqual(see(true, 'me', 'bill.hold'), { need: null, step: 'Invoice hold is waiting for another lab member.', lapsed: 'Lapsed. Invoice hold is also waiting for another lab member.', ask: 'Invoice hold is waiting for another lab member. Who can decide it?' });
+  assert.equal(see(true, 'b', 'bill.hold').need, 'Invoice hold is waiting for your decision.');
+  // A viewer has nothing to act on, and is told who does.
+  assert.equal(see(false, 'b', 'bill.hold').need, null);
+  const viewer = see(false, 'b', 'bill.batch_hold');
+  assert.equal(viewer.need, null); assert.match(viewer.step, /An operator or owner can decline it/); assert.doesNotMatch(viewer.ask, /Decline\?/);
+});
+
+const EDIT_AT = '2026-12-24T04:00:00.000000Z';
+const FINDING = { kind: 'edited', appeared_at: EDIT_AT, observed_at: '2026-12-24T04:30:00.000Z', previous_readback: invoiceRead({ on_hold: true }), current_readback: invoiceRead({ site_id: 'org-a', on_hold: true, bill_no: 'B-2', modified_at: EDIT_AT }) };
+const freshRead = (change: object = {}) => invoiceRead({ site_id: 'org-a', modified_at: '2026-12-24T06:00:00.000000Z', observed_at: '2026-12-24T07:00:00.000000Z', ...change });
+const laterCheck = (outcome: string, change: object = {}) => ({ checked_at: '2026-12-24T07:00:01.000Z', outcome, lab_id: 'copperline', org_id: 'org-a', invoice_name: PI, observed_at: '2026-12-24T07:00:00.000000Z', readback: freshRead(), detail: `Server detail for ${outcome}.`, ...change });
+const editedHold = (check: object | null, change: object = {}, conflict: object = FINDING) => placed({ action_id: 'act-edited', lab_id: 'copperline', status: 'needs_investigation', reason: 'edited',
+  recheck: { last_result: 'conflict', last_checked_at: '2026-12-24T04:30:00.000Z', next_at: '2026-12-24T07:30:00.000Z', conflict, ...(check ? { edited_recheck: check } : {}) },
+  request: { capability: 'bill.hold', target_ref: `org-a:ap:${PI}`, target_names: [PI], target_revisions: [{ invoice_name: PI, expected_revision: FIRST }] }, ...change });
+
+test('an edited hold is freed only by a complete, matching off-hold check, and the latest result wins', () => {
+  const { holdOffer, protectionOf, latestInvoiceRead } = holdRules();
+  const none = { grants: [], pauses: { global: null, cases: [] }, checked_at: '2026-12-24T11:00:00Z' };
+  const why = (hold: object, revision = '2026-12-24T06:00:00.000000Z') => (holdOffer!(caseItem, [onCase([hold])], [evidenceFor(revision)], none) as unknown as Offer).stops.map((entry) => entry.text).join(' | ');
+  assert.equal(why(editedHold(laterCheck('not_held'))), '');
+  // Off hold does not waive the evidence rule.
+  assert.match(why(editedHold(laterCheck('not_held')), FIRST), /out of date/);
+  assert.match(why(editedHold(null)), /nothing shows that it was lifted/);
+  const blocked: Array<[string, object, RegExp]> = [['still_held', { readback: freshRead({ on_hold: true }) }, /still on hold/], ['paid', { readback: freshRead({ is_paid: true }) }, /paid.*can't stop a payment/],
+    ['stale', {}, /no newer than the change/], ['mismatched', {}, /doesn't match an invoice ARES can hold/], ['missing', { readback: null, observed_at: null }, /couldn't read the invoice/]];
+  for (const [outcome, change, said] of blocked) {
+    const text = why(editedHold(laterCheck(outcome, change)));
+    assert.match(text, said, outcome); assert.match(text, /still counts the hold on PI-1/, outcome); assert.ok(text.includes(`Server detail for ${outcome}.`), outcome);
+  }
+  // Every part of the proof is needed.
+  for (const change of [{ lab_id: 'other' }, { org_id: 'org-b' }, { observed_at: null }, { readback: null }, { readback: freshRead({ on_hold: true }) }, { readback: freshRead({ name: 'PI-9' }) }, { readback: freshRead({ site_id: 'org-b' }) }, { invoice_name: 'PI-9' }]) {
+    assert.notEqual(why(editedHold(laterCheck('not_held', change))), '', JSON.stringify(change));
+  }
+  for (const change of [{ reason: 'paid' }, { status: 'executed' }]) assert.notEqual(why(editedHold(laterCheck('not_held'), change)), '', JSON.stringify(change));
+  // A changed peer never frees the held invoice.
+  assert.notEqual(why(editedHold(laterCheck('not_held', { invoice_name: 'PI-PEER' }), {}, { ...FINDING, current_readback: freshRead({ name: 'PI-PEER' }) })), '');
+  // The first finding stays, and the newer read is the one that speaks for the invoice.
+  const all = [onCase([editedHold(laterCheck('not_held'))])];
+  const now = protectionOf!(all[0], all) as unknown as { kind: string; at: string; conflict: { observed_at: string }; check: { outcome: string } };
+  assert.deepEqual([now.kind, now.at, now.conflict.observed_at, now.check.outcome], ['lapsed', FINDING.observed_at, FINDING.observed_at, 'not_held']);
+  assert.equal((latestInvoiceRead!(all[0], all) as unknown as { at: string }).at, '2026-12-24T07:00:00.000000Z');
+  // A stale read never speaks for it.
+  const old = [onCase([editedHold(laterCheck('stale'))])];
+  assert.equal((latestInvoiceRead!(old[0], old) as unknown as { at: string }).at, FINDING.observed_at);
+});
+
+test('an edited invoice is read again until a check finds it off hold, and each later run is told apart from the first finding', () => {
+  const { recheckTiming, recheckLine, editedRun } = take(['recheckTiming', 'recheckLine', 'editedRun', 'isHold', 'holdNames', ...EDITED], { ...words, serverNow: () => NOW });
+  const time = (hold: object) => recheckTiming!(hold, '07:30');
+  for (const check of [null, laterCheck('still_held'), laterCheck('missing', { readback: null }), laterCheck('paid')]) assert.equal(time(editedHold(check)), 'Next due 07:30');
+  assert.equal(time(editedHold(laterCheck('not_held'))), 'No check is scheduled');
+  assert.equal(time(editedHold(null, {}, { ...FINDING, current_readback: freshRead({ name: 'PI-PEER' }) })), 'No check is scheduled', 'a changed peer is not read again');
+  assert.match(String(recheckLine!({ kind: 'lapsed', action: editedHold(null) })), /overdue/);
+  assert.equal(recheckLine!({ kind: 'lapsed', action: editedHold(laterCheck('not_held')) }), 'No ARES check is scheduled.');
+  const run = (change: object) => editedRun!({ action_id: 'act-edited', outcome: 'conflict', checked_at: FINDING.observed_at, recorded_at: '2026-12-24T05:00:00.000Z', notification_id: null, ...change }, editedHold(null));
+  assert.equal(run({}), true);
+  assert.equal(run({ notification_id: 'n-1' }), false, 'the run that found the change');
+  assert.equal(run({ recorded_at: FINDING.observed_at }), false);
+  assert.equal(run({ outcome: 'held', checked_at: '2026-12-24T04:00:00.000Z' }), false, 'an ordinary check');
+});
+
+test('a reply refused before it began is not sent, and an unknown one is never called unsent', () => {
+  const { replyState } = take(['replyState'], words);
+  const of = (reply: object) => replyState!({ ticket_id: 777, outcome: null, detail: null, reply_article: null, verified: false, ...reply }) as unknown as { label: string; text: string };
+  assert.deepEqual({ ...of({ status: 'refused' }) }, { label: 'Not sent', tone: 'danger', text: 'Refused before it began; nothing was sent.' });
+  assert.deepEqual([of({ status: 'completed', outcome: 'refused', detail: 'ticket_unavailable' }).label, of({ status: 'completed', outcome: 'refused', detail: 'ticket_unavailable' }).text], ['Not sent', 'Refused (ticket_unavailable).']);
+  assert.equal(of({ status: 'queued' }).label, 'Queued');
+  for (const status of ['claimed', 'begun']) assert.equal(of({ status }).label, 'In progress', status);
+  for (const reply of [{ status: 'completed' }, { status: 'completed', outcome: 'unknown', detail: 'reply_result_unknown' }]) { assert.equal(of(reply).label, 'Result unknown'); assert.match(of(reply).text, /may have been sent, so check ticket 777/); }
+});
+
+test('a reply found on the ticket is a known fact whatever was refused before it, and only settles its own request', () => {
+  const page = take(['repliesOf', 'replyState', 'laterFound', 'customerTold', 'replySummary', 'stillUnknown', 'checkedSoFar'], { ...words, aboutInvoice: () => false });
+  const row = (change: object) => ({ action_id: 'act-1', ticket_id: 777, outcome: null, detail: null, reply_article: null, verified: false, ...change });
+  const refused = row({ status: 'refused' }), late = row({ status: 'completed', outcome: 'refused', detail: 'reply_rejected' }), lost = row({ status: 'completed', outcome: 'unknown' });
+  const sent = row({ status: 'completed', outcome: 'replied', reply_article: { id: 1, internal: false }, verified: true });
+  // The old single-reply field stays on the first try, so it must not be read.
+  const on = (replies: object[] | null) => ({ replies, response: { status: 'refused', verified: false }, defender_findings: [] });
+  const known = (replies: object[] | null) => (page.checkedSoFar!({}, on(replies), { action: null, kind: 'none' }, null) as unknown as string[]).filter((line) => line.startsWith('Customer:'));
+  const open = (replies: object[] | null) => (page.stillUnknown!(on(replies), { kind: 'none' }, null, []) as unknown as string[]).filter((line) => /customer/.test(line));
+  const both = (replies: object[] | null) => [[...known(replies)], [...open(replies)]];
+  assert.deepEqual(both([sent]), [['Customer: 1 reply found on the ticket.'], []]);
+  assert.deepEqual(both([refused, sent]), [["Customer: 1 reply found on the ticket. 1 earlier try wasn't sent."], []]);
+  assert.deepEqual(both([refused, refused, sent].map((entry) => ({ ...entry }))), [["Customer: 1 reply found on the ticket. 2 earlier tries weren't sent."], []]);
+  assert.deepEqual(both([refused]), [[], ["Whether anyone else updated the customer. ARES's reply wasn't sent."]]);
+  assert.deepEqual(both([refused, late]), [[], ["Whether anyone else updated the customer. ARES's replies weren't sent."]]);
+  assert.deepEqual(both([lost]), [[], ['What the customer was told. Replies: 1 result unknown.']]);
+  assert.deepEqual(both([refused, row({ status: 'queued' })]), [[], ['What the customer was told. Replies: 1 not sent, 1 queued.']]);
+  // An unknown result stays open beside a verified one, even for the same request.
+  assert.deepEqual(both([lost, sent]), [['Customer: 1 reply found on the ticket.'], ['What else the customer was told. Other replies: 1 result unknown.']]);
+  // Another request's reply, or one sent before the refusal, settles nothing.
+  for (const replies of [[{ ...refused, action_id: 'act-2' }, sent], [sent, refused]]) assert.deepEqual(both(replies), [['Customer: 1 reply found on the ticket.'], ['What else the customer was told. Other replies: 1 not sent.']]);
+  assert.deepEqual(both([]), [[], []]);
+  assert.deepEqual(both(null), [[], ["What the customer was told. The replies couldn't be read."]]);
+});
+
+test('a hold stopped before it began says so, and only that refusal does', () => {
+  const NEVER_BEGAN = vm.runInNewContext(`${between('const NEVER_BEGAN = ', 'function reasonWords')}NEVER_BEGAN`) as string;
+  const { refusalStep, stoppedHold, reasonWords } = take(['refusalStep', 'stoppedHold', 'neverBegan', 'reasonWords', 'isHold', 'requestedAt'], { ...words, NEVER_BEGAN, EVIDENCE_REFUSALS: [], NO_BATCH: '' });
+  assert.match(String(refusalStep!('authority_changed')), /changed after this hold was approved, so ARES stopped it before it began\. Nothing was sent to the ERP\./);
+  assert.doesNotMatch(String(refusalStep!('native_denied')), /Nothing was sent/);
+  assert.deepEqual([reasonWords!('authority_changed'), reasonWords!('native_denied')], ['approval evidence changed before it began', 'native_denied']);
+  const stopped = holdAction('act-1', 'refused', { reason: 'authority_changed', refused: { code: 'authority_changed' } });
+  const found = (actions: object[]) => (stoppedHold!(onCase(actions)) as unknown as { action_id: string } | null)?.action_id ?? null;
+  assert.equal(found([stopped]), 'act-1');
+  assert.equal(found([holdAction('act-1', 'refused', { reason: 'native_denied', refused: { code: 'native_denied' } })]), null);
+  assert.equal(found([stopped, holdAction('act-2', 'awaiting_decision', { requested: { at: '2026-12-24T02:30:00.000Z', by: 'b' } })]), null, 'a newer request took its place');
 });

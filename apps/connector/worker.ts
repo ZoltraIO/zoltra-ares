@@ -1,7 +1,8 @@
 import { Value } from '@sinclair/typebox/value';
 import {
-  ConnectorReceipt, type ConnectorWork, type HoldReceipt, type InvoiceHoldWork,
-  type InvoiceRecheckWork, type RecheckReceipt, type ReplyReceipt, type TicketReplyWork,
+  ConnectorReceipt, type ConnectorWork, type EditedRecheckReceipt, type HoldReceipt,
+  type InvoiceEditedRecheckWork, type InvoiceHoldWork, type InvoiceRecheckWork,
+  type RecheckReceipt, type ReplyReceipt, type TicketReplyWork,
 } from '../../packages/contracts/connector-work.js';
 import { eligibleHold, heldInvoice, payableKeep, sameInvoiceContent } from '../../packages/p03/hold.js';
 import type { NativeAdapter, StoredArticle } from './native.js';
@@ -144,6 +145,41 @@ async function handleRecheck(
   };
 }
 
+// Targeted read-only recheck for an unresolved edited-hold conflict. It reads
+// only the exact conflict invoice with the billing credential and never reads a
+// peer or sends a native write.
+async function handleEditedRecheck(
+  native: NativeAdapter, stateDirectory: string, work: InvoiceEditedRecheckWork,
+): Promise<EditedRecheckReceipt> {
+  const erpConfig = native.erpConfig;
+  const prior = await readWorkIntent(stateDirectory, work.work_id);
+  if (prior) {
+    if (prior.kind !== 'invoice.edited_recheck' || prior.attempt_id !== work.attempt_id ||
+        prior.invoice_name !== work.invoice_name) {
+      throw new Error('work_intent_conflict');
+    }
+  } else {
+    await writeWorkIntent(stateDirectory, {
+      v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id,
+      kind: 'invoice.edited_recheck', invoice_name: work.invoice_name, started_at: nowReceipt(),
+    });
+  }
+  let reader: string | null = null;
+  try { reader = await native.erp.loggedUser(erpConfig.billing_credential); } catch { reader = null; }
+  const invoice = reader === null
+    ? null : await native.erp.readOptionalInvoice(erpConfig.billing_credential, work.invoice_name);
+  let outcome: 'checked' | 'unavailable' = 'unavailable';
+  let detail: string | null = null;
+  if (reader === null) detail = 'reader_unavailable';
+  else if (reader !== erpConfig.billing_user_id) detail = 'reader_mismatch';
+  else if (!invoice) detail = 'read_failed';
+  else { outcome = 'checked'; detail = null; }
+  return {
+    v: '1.0', work_id: work.work_id, attempt_id: work.attempt_id, kind: 'invoice.edited_recheck',
+    outcome, detail, reader_user_id: reader, invoice, finished_at: nowReceipt(),
+  };
+}
+
 async function handleReply(
   native: NativeAdapter, stateDirectory: string, work: TicketReplyWork,
 ): Promise<ReplyReceipt> {
@@ -248,6 +284,7 @@ export async function processWork(
   let receipt: ConnectorReceipt;
   if (work.kind === 'invoice.hold') receipt = await handleHold(native, stateDirectory, work);
   else if (work.kind === 'invoice.recheck') receipt = await handleRecheck(native, stateDirectory, work);
+  else if (work.kind === 'invoice.edited_recheck') receipt = await handleEditedRecheck(native, stateDirectory, work);
   else receipt = await handleReply(native, stateDirectory, work);
   if (!Value.Check(ConnectorReceipt, receipt)) throw new Error('invalid_work_receipt');
   await writeWorkReceipt(stateDirectory, receipt);

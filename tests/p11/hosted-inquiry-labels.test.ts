@@ -9,7 +9,7 @@ import { connector, disposableLab } from '../../apps/api/synthetic.js';
 import { SourceRecord } from '../../packages/contracts/v1.js';
 import {
   InquiriesRead, InquirySynthesisView, InquiryView,
-  type InquirySynthesisView as ContractInquirySynthesis,
+  type InquiryQuestionView, type InquirySynthesisView as ContractInquirySynthesis,
   type InquiryView as ContractInquiry,
 } from '../../packages/contracts/p06.js';
 import { Inquiries } from '../../packages/p06/inquiries.js';
@@ -20,11 +20,15 @@ const SESSION_SECRET = 'hosted-inquiry-labels-test-session-secret-at-least-thirt
 type Hosted = Awaited<ReturnType<typeof createHostedApp>>;
 type Injected = Awaited<ReturnType<Hosted['inject']>>;
 type HostedLabelSource = 'profile' | 'fallback';
+type HostedQuestion = InquiryQuestionView & {
+  answer_recorded_at: string | null; answer_source: 'zoltra' | 'ares' | null;
+};
 type HostedSynthesis = ContractInquirySynthesis & {
   recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
 };
-type HostedInquiry = Omit<ContractInquiry, 'synthesis'> & {
+type HostedInquiry = Omit<ContractInquiry, 'synthesis' | 'questions'> & {
   recorded_by_label: string; recorded_by_label_source: HostedLabelSource;
+  questions: HostedQuestion[];
   synthesis: HostedSynthesis | null;
 };
 type HostedInquiriesRead = Omit<InquiriesRead, 'inquiries'> & {
@@ -92,20 +96,28 @@ function disputeRecord(nativeId: string, invoiceId: string): SourceRecord {
   };
 }
 
+function contractQuestion(question: HostedQuestion): InquiryQuestionView {
+  const {
+    answer_recorded_at: _answerRecordedAt, answer_source: _answerSource, ...contract
+  } = question;
+  return contract;
+}
+
 function contractInquiries(read: HostedInquiriesRead): InquiriesRead {
   return {
     v: read.v, case_id: read.case_id,
     inquiries: read.inquiries.map((inquiry) => {
       const {
         recorded_by_label: _inquiryLabel, recorded_by_label_source: _inquirySource,
-        synthesis, ...contract
+        synthesis, questions, ...contract
       } = inquiry;
-      if (!synthesis) return { ...contract, synthesis: null };
+      const contractQuestions = questions.map(contractQuestion);
+      if (!synthesis) return { ...contract, questions: contractQuestions, synthesis: null };
       const {
         recorded_by_label: _synthesisLabel, recorded_by_label_source: _synthesisSource,
         ...contractSynthesis
       } = synthesis;
-      return { ...contract, synthesis: contractSynthesis };
+      return { ...contract, questions: contractQuestions, synthesis: contractSynthesis };
     }),
   };
 }
@@ -249,7 +261,7 @@ test('P16C hosted inquiry labels: exact recorded authors carry display labels wi
       assert.equal(inquiry.recorded_by, authorMe.principal_id);
       assert.equal(inquiry.recorded_at, created.recorded_at);
       assert.equal(inquiry.status, 'synthesized');
-      assert.deepEqual(inquiry.questions, created.questions);
+      assert.deepEqual(inquiry.questions.map(contractQuestion), created.questions);
       assert.equal(inquiry.recorded_by_label, 'Ava A');
       assert.equal(inquiry.recorded_by_label_source, 'profile');
       assert.ok(inquiry.synthesis);

@@ -1165,6 +1165,32 @@ function recordedRecheckRun(
   return { checked_at: view.recheck.last_checked_at, outcome: view.recheck.last_result };
 }
 
+function inquiryAnswerKey(inquiryId: string, questionId: string): string {
+  return JSON.stringify([inquiryId, questionId]);
+}
+
+// Accepted inquiry answers keep the stored result row's own recorded time. The
+// row is scoped to the exact lab and case; no question, inquiry or synthesis
+// time is substituted. Result rows carry no producer/source and no exact linked
+// turn receipt, so whether Zoltra or ARES wrote accepted answers stays unknown
+// instead of being inferred from text, turn matches or lab defaults. Each
+// missing fact stays unknown independently.
+async function acceptedInquiryAnswerTimes(
+  pool: Pool, labId: string, caseId: string,
+): Promise<Map<string, string>> {
+  const { rows } = await pool.query<{
+    inquiry_id: string; question_id: string; recorded_at: Date;
+  }>(`
+    SELECT r.inquiry_id, r.question_id, r.recorded_at
+    FROM p06_inquiry_question_results r
+    JOIN p06_inquiries i ON i.lab_id=r.lab_id AND i.inquiry_id=r.inquiry_id
+    WHERE r.lab_id=$1 AND i.case_id::text=$2 AND r.status='completed'`,
+  [labId, caseId]);
+  return new Map(rows.map((row) => [
+    inquiryAnswerKey(row.inquiry_id, row.question_id), row.recorded_at.toISOString(),
+  ]));
+}
+
 export async function createHostedApp(options: HostedAppOptions) {
   const labId = options.labId ?? HOSTED_LAB;
   const nowMs = options.nowMs ?? (() => Date.now());
@@ -2573,6 +2599,11 @@ export async function createHostedApp(options: HostedAppOptions) {
   // is returned. recorded_by_label_source is "profile" when the label came from
   // saved profile data and "fallback" when it is the generic stand-in, derived
   // from that same lookup rather than by comparing label text.
+  // Each hosted question also exposes answer_recorded_at from its own accepted
+  // result row and answer_source, which stays null because the stored result
+  // row or an exact linked receipt never proves whether Zoltra or ARES wrote it.
+  // Pending and rejected questions keep both answer fields null; rejection keeps
+  // its own existing recorded_at.
   app.get<{ Params: { id: string } }>('/api/v1/cases/:id/inquiries', async (req, reply) => {
     const actor = await requireActor(req, reply);
     if (!actor) return;
@@ -2600,6 +2631,7 @@ export async function createHostedApp(options: HostedAppOptions) {
     for (const [id, entry] of Object.entries(resolved)) labels[id] = entry.label;
     const authorLabel = (principalId: string): ResolvedMemberLabel =>
       resolved[principalId] ?? { label: fallbackMemberLabel(principalId), source: 'fallback' };
+    const answerTimes = await acceptedInquiryAnswerTimes(options.pool, actor.labId, req.params.id);
     return reply.send({
       ...body,
       labels,
@@ -2618,6 +2650,13 @@ export async function createHostedApp(options: HostedAppOptions) {
           : null;
         return {
           ...inquiry,
+          questions: inquiry.questions.map((question) => ({
+            ...question,
+            answer_recorded_at: question.status === 'completed' && question.result
+              ? answerTimes.get(inquiryAnswerKey(inquiry.inquiry_id, question.question_id)) ?? null
+              : null,
+            answer_source: null,
+          })),
           recorded_by_label: recordedBy.label,
           recorded_by_label_source: recordedBy.source,
           ...(synthesis ? { synthesis } : {}),

@@ -4860,7 +4860,9 @@ function drawFindings() {
   const view = document.getElementById('view');
   const typing = typingPlace(view);
   holdPlace(() => {
+    const reselect = keepSelections(spot);
     spot.replaceChildren(...findingSections(ctx));
+    reselect();
     if (typing.key) restoreFocus(view, typing);
   });
 }
@@ -8906,7 +8908,9 @@ function drawHandoffForm(focus) {
   if (!spot || !state.me) return;
   const view = document.getElementById('view');
   const typing = typingPlace(view);
+  const reselect = keepSelections(spot);
   spot.replaceChildren(handoffFormNode());
+  reselect();
   if (!focus || !showField(focus, 'nearest')) restoreFocus(view, typing);
 }
 
@@ -10221,6 +10225,20 @@ function typingPlace(view) {
   return { key, caret };
 }
 
+// A text box remembers its selection while another control has the keyboard, but the
+// box drawn in its place doesn't. This hands each selection on without moving focus.
+// A box whose text changed is left alone, because the same positions would mark other words.
+function keepSelections(root) {
+  const saved = [...root.querySelectorAll('textarea, input')].filter((node) => typeof node.selectionStart === 'number' && focusKey(node))
+    .map((node) => ({ key: focusKey(node), value: node.value, range: [node.selectionStart, node.selectionEnd, node.selectionDirection] }));
+  return () => {
+    for (const { key, value, range } of saved) {
+      const node = root.querySelector(key);
+      if (node && node.value === value && (node.selectionStart !== range[0] || node.selectionEnd !== range[1])) node.setSelectionRange(...range);
+    }
+  };
+}
+
 function restoreFocus(view, { key, caret }) {
   const node = key ? view.querySelector(key) : null;
   if (!node) return false;
@@ -10299,7 +10317,9 @@ async function rerender() {
     const y = again ? 0 : same && !newSearch && !recovering ? window.scrollY : here.y || 0;
     const listY = again ? 0 : same && !newSearch && !recovering && list && here.listY !== 0 ? list.scrollTop : here.listY || 0;
     const mark = same && route.name === 'case' ? readingMark(view) : null;
+    const reselect = same ? keepSelections(view) : null;
     view.replaceChildren(node.node || node);
+    if (reselect) reselect();
     showSwitching(null);
     dropResult('search');
     if (newSearch && !hasResults()) setNotice(null);
@@ -10403,6 +10423,11 @@ async function boot() {
     if (event.code === 'Space') spaceHeld = false;
   });
   window.addEventListener('blur', () => { spaceHeld = false; });
+  // Tabbing into a text box scrolls only until some of it is on screen, which can leave the
+  // selected words behind the tabs. This brings the box out, using the offset the page already sets.
+  document.addEventListener('keyup', (event) => {
+    if (event.key === 'Tab' && event.target instanceof Element && event.target.matches('#view :is(textarea, input)')) event.target.scrollIntoView({ block: 'nearest' });
+  });
   document.getElementById('refresh').addEventListener('click', refreshAll);
   document.getElementById('pause-toggle').addEventListener('click', () => { togglePause(document.getElementById('pause-panel').hidden); });
   document.getElementById('menu').addEventListener('click', () => { openMenu(!document.getElementById('app').classList.contains('menu-open')); });

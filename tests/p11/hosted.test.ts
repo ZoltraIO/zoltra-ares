@@ -147,6 +147,18 @@ test('P11 hosted console and API: real accounts, roles, labels and anonymous iso
         assert.equal(explorer.statusCode, 200);
         assert.equal(explorer.headers['set-cookie'], undefined);
         assert.match(String(explorer.headers['content-security-policy']), /connect-src 'none'/);
+        // Every file the explorer page loads is served here and copied into the hosted image.
+        const image = await readFile(new URL('../../deploy/p11/Dockerfile.hosted', STATIC_DIR), 'utf8');
+        const loaded = [...explorer.body.matchAll(/(?:src|href)="([\w-]+\.(?:js|css))"/g)].map((match) => match[1]!);
+        assert.deepEqual(loaded, ['styles.css', 'snapshot.js', 'delegated-case.js', 'app.js']);
+        for (const file of loaded) {
+          const asset = await hosted.inject({ method: 'GET', url: `/${file}` });
+          assert.equal(asset.statusCode, 200, file);
+          assert.equal(asset.body, await readFile(new URL(file, STATIC_DIR), 'utf8'), file);
+          assert.equal(asset.headers['set-cookie'], undefined, file);
+          assert.match(String(asset.headers['content-security-policy']), /connect-src 'none'/, file);
+          assert.ok(image.includes(` apps/explorer/${file} `), `${file} in the hosted image`);
+        }
         const showcase = await hosted.inject({ method: 'GET', url: '/showcase' });
         assert.equal(showcase.statusCode, 200);
         const committed = await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8');
@@ -166,7 +178,7 @@ test('P11 hosted console and API: real accounts, roles, labels and anonymous iso
         for (const [method, url] of [
           ['POST', '/explore'], ['PUT', '/explore'], ['DELETE', '/explore/'], ['POST', '/explore/'],
           ['POST', '/'], ['DELETE', '/shift'], ['POST', '/console.js'], ['POST', '/showcase'],
-          ['POST', '/snapshot.js'],
+          ['POST', '/snapshot.js'], ['POST', '/delegated-case.js'],
         ] as const) {
           const denied = await hosted.inject({ method, url, payload: { x: 1 } });
           assert.equal(denied.statusCode, 405, `${method} ${url}`);

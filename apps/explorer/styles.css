@@ -189,3 +189,59 @@ blockquote {
   h1 { font-size: 22px; line-height: 28px; }
   .facts > div { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 8px 0; }
 }
+
+/* One delegated hold, on the public page and the private candidate page.
+   The human example uses none of these classes. */
+.page.delegated { max-width: 1180px; }
+.delegated section { scroll-margin-top: 16px; }
+
+.now {
+  padding: 14px 16px; border: 1px solid var(--caution); border-radius: 6px; background: var(--surface);
+}
+.now p + p { margin-top: 4px; color: var(--second); }
+
+.chain { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.chain > li { margin-top: 0; }
+.chain li {
+  padding: 14px 16px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface);
+}
+.chain h2 { color: var(--muted); font: 600 12px/16px var(--body); }
+.chain .who { margin-top: 6px; font: 700 16px/22px var(--display); overflow-wrap: anywhere; }
+.chain .kind { color: var(--second); font-size: 13px; line-height: 18px; }
+.chain .what { margin-top: 8px; font-size: 13px; line-height: 19px; }
+.chain time { display: block; margin-top: 8px; color: var(--second); }
+
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.pair .card { min-width: 0; }
+.pair .facts > div { grid-template-columns: 130px minmax(0, 1fr); }
+
+/* Header row on wide screens, labelled blocks on narrow ones. */
+.grid { width: 100%; border-collapse: collapse; }
+.grid th, .grid td {
+  padding: 9px 12px 9px 0; border-bottom: 1px solid var(--rule);
+  text-align: left; vertical-align: top; overflow-wrap: anywhere;
+}
+.grid thead th { color: var(--muted); font: 600 12px/16px var(--body); }
+.grid tbody th { width: 180px; color: var(--second); font: 600 13px/18px var(--body); }
+.delegated .block > * + h3 { margin-top: 24px; }
+.missing { color: var(--caution); }
+.limits { padding-left: 24px; list-style: decimal; }
+.limits li { padding-left: 4px; overflow-wrap: anywhere; }
+.limits li + li { margin-top: 6px; }
+.limits li::marker { color: var(--muted); }
+.grid .missing, .chain .missing { display: block; margin-top: 4px; font-size: 13px; line-height: 18px; }
+
+@media (max-width: 1040px) {
+  .chain { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .now a { display: inline-flex; align-items: center; min-height: 44px; }
+  .chain, .pair { grid-template-columns: minmax(0, 1fr); }
+  .grid thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .grid, .grid tbody, .grid tr, .grid th, .grid td { display: block; width: auto; }
+  .grid tr { padding: 10px 0; border-bottom: 1px solid var(--rule); }
+  .grid tbody th, .grid td { width: auto; padding: 2px 0; border: 0; }
+  .grid td[data-label]::before {
+    content: attr(data-label) ": "; color: var(--muted); font: 400 13px/18px var(--body);
+  }
+}

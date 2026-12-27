@@ -6,7 +6,7 @@ This is the separate, read-only example of one completed synthetic case. It serv
 | --- | --- |
 | `GET /explore` | The explorer page. It also opens at `/`. |
 | `GET /showcase` | The same frozen case bundle as JSON. No live query, arbitrary ID, raw private evidence or model calls. |
-| `GET /styles.css`, `/app.js`, `/snapshot.js` | The page's own static files. |
+| `GET /styles.css`, `/app.js`, `/delegated-case.js`, `/snapshot.js` | The page's own static files. |
 
 Only those paths exist. `GET /explore/` redirects to `/explore` with 308 and the same headers, with no cookie. Every other path returns 404, a malformed request target returns 400, and every method other than `GET` or `HEAD` returns 405, including on `/explore/`. The page loads only its own script and stylesheet files and sends no requests of its own. Its Content-Security-Policy defaults to same-origin, allowing only its own script and stylesheet, and blocks connections, forms, frames, images, fonts, media and workers. There is no form and no write control.
 
@@ -32,9 +32,20 @@ The rail routes are `#/explore`, `#/evidence`, `#/finding`, `#/actions` and `#/h
 
 All text is inserted as DOM text nodes, never as markup. Long identifiers wrap instead of hiding behind an ellipsis. No score appears anywhere.
 
-## Unapproved frozen export candidate (offline allowlist only)
+## Unapproved frozen export candidate (local page only)
 
-`bundle.ts` and `delegated-candidate-validation.ts` also have an offline builder and validator for a separate, unapproved frozen export candidate (`unapproved_frozen_export_candidate`). No candidate file is included in this repository, and the public explorer page, `snapshot.json`, `snapshot.js`, the server and the hosted image do not reference or serve it. Its header stays `approval_status: 'not_approved'`, `publication_allowed: false`, `read_only: true` and `gate_status: 'OPEN'`; the builder refuses approval, publication or other gate claims, and a candidate file must rebuild identically from its own facts. A public swap needs publication approval.
+`bundle.ts` and `delegated-candidate-validation.ts` also have an offline builder and validator for a separate, unapproved frozen export candidate (`unapproved_frozen_export_candidate`). No candidate file is included in this repository. The public explorer page, `snapshot.json`, `snapshot.js`, the public server and the hosted service do not show or serve one, and the hosted image leaves out the candidate page and its script. Its header stays `approval_status: 'not_approved'`, `publication_allowed: false`, `read_only: true` and `gate_status: 'OPEN'`; the builder refuses approval, publication or other gate claims, and a candidate file must rebuild identically from its own facts. A public swap needs publication approval.
+
+`candidate-serve.ts` shows one candidate file on this computer only:
+
+```sh
+npm run build
+node dist/apps/explorer/candidate-serve.js --bundle <file outside this repository> --port <free-loopback-port>
+```
+
+Open `http://127.0.0.1:<port>/candidate`. No sign-in is needed. The server rebuilds the file with the builder's own rules and won't start if anything differs, if the file is another kind such as the public example or an approved export, if it is inside this repository, or if the port is 3101 or 3102. The page checks the kind again before drawing anything. It is read only and sends no requests of its own.
+
+The page keeps the agent's hold apart from any earlier hold on the case: who allowed each, what the billing reader checked, how each ended, and what isn't recorded. It also lists every limit and source hash in the file. `delegated-case.js` draws these facts for this page and for an approved export on the public page.
 
 ## Approved delegated export (approval-gated public path)
 
@@ -50,7 +61,7 @@ All text is inserted as DOM text nodes, never as markup. Long identifiers wrap i
 }
 ```
 
-The approved bundle keeps every candidate fact section and limits 2–8 unchanged. Only the header (`kind: 'approved_frozen_delegated_export'`, `label: 'Approved frozen, redacted delegated case'`, `approval_status: 'approved'`, `publication_allowed: true`, `read_only: true`, `gate_status: 'APPROVED_FOR_PUBLICATION'`), `provenance` (`source_candidate_sha256`, `builder: 'delegated-approved-export-v1'`, `publication_approval: 'approved'`), a top-level `approval` record and limit 1 change. The serializer writes `snapshot.json` and `snapshot.js` with the same `window.ARES_EXPLORER_SNAPSHOT` global as the public example; the page renderer still needs approved-kind support before any swap.
+The approved bundle keeps every candidate fact section and limits 2–8 unchanged. Only the header (`kind: 'approved_frozen_delegated_export'`, `label: 'Approved frozen, redacted delegated case'`, `approval_status: 'approved'`, `publication_allowed: true`, `read_only: true`, `gate_status: 'APPROVED_FOR_PUBLICATION'`), `provenance` (`source_candidate_sha256`, `builder: 'delegated-approved-export-v1'`, `publication_approval: 'approved'`), a top-level `approval` record and limit 1 change. The serializer writes `snapshot.json` and `snapshot.js` with the same `window.ARES_EXPLORER_SNAPSHOT` global as the public example.
 
 Run it only after publication approval exists:
 
@@ -59,7 +70,9 @@ npm run build
 node dist/apps/explorer/export.js --approved --candidate <file outside this repository> --approval <file outside this repository> [--out <directory>] [--live-tokens <file outside this repository>]
 ```
 
-A missing approval record, a decision other than `approved`, a different `candidate_sha256`, an `approved_at` that is not a real UTC timestamp or predates the candidate export, a reformatted or non-canonical candidate, a candidate that does not rebuild from its own facts, or a candidate, approval or live-token list inside this repository stops the export before either snapshot file is written. Refusals name a generic reason and never echo a matched private token. The optional live-token file has one private token per line and is checked the same way as the candidate's live-token list. The repository's committed `snapshot.json` and `snapshot.js` stay the approved human example until a real approved export is published; no candidate artifact or approval record is included here. The current public page and candidate page still need a reviewed change before they can render the approved kind.
+A missing approval record, a decision other than `approved`, a different `candidate_sha256`, an `approved_at` that is not a real UTC timestamp or predates the candidate export, a reformatted or non-canonical candidate, a candidate that does not rebuild from its own facts, or a candidate, approval or live-token list inside this repository stops the export before either snapshot file is written. Refusals name a generic reason and never echo a matched private token. The optional live-token file has one private token per line and is checked the same way as the candidate's live-token list. The repository's committed `snapshot.json` and `snapshot.js` stay the approved human example until a real approved export is published; no candidate artifact or approval record is included here.
+
+The public page can draw an approved export, on one page with links to each section. It first checks the header, the approval record and its time. Then it puts the candidate's original header text back, hashes the result and compares it with the approved SHA-256. A changed, missing or added fact, an unapproved candidate or an approval for another file shows "This case did not load" and nothing from the file. The check needs a browser with Web Crypto, which means HTTPS or a loopback address. It shows that the file matches its approval record. It can't show who wrote that record, so the review before publishing still matters. `/showcase` returns `snapshot.json` as it is, without this check.
 
 ## Limits
 

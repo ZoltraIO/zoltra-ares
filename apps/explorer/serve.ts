@@ -32,6 +32,7 @@ const ROUTES: Record<string, Asset> = {
   '/explore': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/styles.css': { file: 'styles.css', type: 'text/css; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+  '/delegated-case.js': { file: 'delegated-case.js', type: 'text/javascript; charset=utf-8' },
   '/snapshot.js': { file: 'snapshot.js', type: 'text/javascript; charset=utf-8' },
   '/showcase': { file: 'snapshot.json', type: 'application/json; charset=utf-8' },
 };

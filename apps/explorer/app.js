@@ -1,5 +1,6 @@
 // Frozen explorer renderer. Reads one static exported snapshot and draws it with
-// DOM text nodes only. It makes no requests, sets no cookies, has no form and
+// DOM text nodes only. It draws the approved human example or an approved delegated
+// export, and nothing else. It makes no requests, sets no cookies, has no form and
 // offers no write control.
 (function () {
   'use strict';
@@ -393,13 +394,54 @@
     }
   }
 
+  function refuse(reason) {
+    frozenBar.replaceChildren(el('strong', null, 'Case unavailable.'),
+      el('span', null, 'The demo data could not be loaded.'));
+    tabsBox.replaceChildren();
+    foot.replaceChildren();
+    main.replaceChildren(el('div', { class: 'page' },
+      el('h1', null, 'This case did not load'),
+      el('p', { class: 'lead' }, reason)));
+  }
+
+  // The label alone isn't enough: a delegated file relabelled as the example has other parts.
+  function isHumanExample() {
+    return Boolean(bundle && bundle.frozen && bundle.frozen.kind === 'approved_frozen_case' &&
+      bundle.case && bundle.evidence && bundle.finding && Array.isArray(bundle.actions) &&
+      bundle.handoff && bundle.outcome);
+  }
+
+  // Nothing from the file is drawn until its approval matches its exact contents.
+  async function renderDelegated() {
+    const shared = window.ARES_DELEGATED_CASE;
+    try {
+      if (!shared || !await shared.isApproved(bundle)) throw new Error('not approved');
+      const { approval, frozen, provenance } = bundle;
+      const page = shared.draw(bundle, 'export', [
+        ['Approved by', approval.approved_by],
+        ['Approved at', shared.when(approval.approved_at)],
+        ['Approved file SHA-256', mono(approval.candidate_sha256)],
+        ['Source file SHA-256', [mono(provenance.source_candidate_sha256), '. This page rebuilt that file from this export and the hash matched']],
+        ['Built by', mono(provenance.builder)],
+      ]);
+      frozenBar.replaceChildren(el('strong', null, `${frozen.label}.`),
+        el('span', null, 'Exported ', mono(frozen.exported_date)),
+        el('span', null, 'Read only'),
+        el('span', null, 'Approved for publication ', shared.when(approval.approved_at), ` by ${approval.approved_by}`));
+      tabsBox.replaceChildren(...shared.links());
+      foot.replaceChildren(el('p', null, 'Names and IDs are redacted.'));
+      document.title = 'Delegated hold · ARES demo case';
+      main.replaceChildren(page);
+    } catch {
+      refuse('The case file is damaged or does not match its publication approval. Nothing from it is shown.');
+      return;
+    }
+    shared.followLinks();
+  }
+
   function render() {
-    if (!bundle || typeof bundle !== 'object' || !bundle.frozen || !bundle.case) {
-      frozenBar.replaceChildren(el('strong', null, 'Case unavailable.'),
-        el('span', null, 'The demo data could not be loaded.'));
-      main.replaceChildren(el('div', { class: 'page' },
-        el('h1', null, 'This case did not load'),
-        el('p', { class: 'lead' }, 'The case file is missing or unreadable.')));
+    if (!isHumanExample()) {
+      refuse('The case file is missing, unreadable or not approved for publication.');
       return;
     }
     if (!frozenBar.childElementCount) {
@@ -420,6 +462,11 @@
   function renderFooter() {
     foot.replaceChildren(
       el('p', null, 'Demo data from a synthetic invoice case. Names and IDs are redacted.'));
+  }
+
+  if (bundle && bundle.frozen && bundle.frozen.kind === 'approved_frozen_delegated_export') {
+    void renderDelegated();
+    return;
   }
 
   // A followed link starts at the top of its page. Back keeps the reader's place.

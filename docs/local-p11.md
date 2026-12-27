@@ -43,7 +43,7 @@ Open `http://127.0.0.1:4317/explore`. The server binds `127.0.0.1` only and refu
 | --- | --- |
 | `/`, `/explore` | The explorer page |
 | `/explore/` | Redirects (308) to `/explore` for `GET` and `HEAD` |
-| `/styles.css`, `/app.js`, `/snapshot.js` | The page's own static files |
+| `/styles.css`, `/app.js`, `/delegated-case.js`, `/snapshot.js` | The page's own static files |
 | `/showcase` | The frozen case bundle as JSON |
 
 Every other path returns 404, a malformed request target returns 400, other methods return 405 (including on `/explore/`), and no response sets a cookie. The Content-Security-Policy defaults to same-origin, allowing only the page's own script and stylesheet, and blocks connections, forms, frames, images, fonts, media and workers. The same committed snapshot and static files are served at `https://ares.zoltra.io/explore` and `https://ares.zoltra.io/showcase` by the hosted service; see [Hosted P11 deployment](#hosted-p11-deployment).

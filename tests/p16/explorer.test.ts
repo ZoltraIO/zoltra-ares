@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import { test } from 'node:test';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { createContext, runInContext } from 'node:vm';
+import { createCandidateServer, loadExportCandidate } from '../../apps/explorer/candidate-serve.js';
 import {
   assertDelegatedExportCandidateClean, assertExplorerBundleClean, buildDelegatedExportCandidateBundle,
   checkDelegatedExportCandidate,
@@ -1284,6 +1287,14 @@ test('P16 delegated export candidate: stays off the public explorer and carries 
   }
   assert.doesNotMatch(await text('tests/p11/explorer.test.ts'),
     /unapproved_frozen_export_candidate|ARES_FROZEN_EXPORT_CANDIDATE|DelegatedExportCandidate/);
+  for (const path of ['apps/api/hosted.ts', 'apps/api/hosted-serve.ts', 'apps/explorer/serve.ts',
+    'apps/explorer/index.html', 'apps/explorer/app.js', 'deploy/p11/Dockerfile.hosted']) {
+    assert.doesNotMatch(await text(path), /candidate(?:-page|-serve|-data)?\.(?:html|css|js|ts)/, path);
+  }
+  const page = await text('apps/explorer/delegated-case.js') + await text('apps/explorer/candidate-page.js') +
+    await text('apps/explorer/candidate.html') + await text('apps/explorer/app.js');
+  assert.doesNotMatch(page, /ACC-PINV|INV-SYN|20\d\d-\d\d-\d\d|[0-9a-f]{40}/, 'facts come only from the supplied file');
+  assert.doesNotMatch(page, /fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|localStorage|document\.cookie|innerHTML|<form|<button/);
   assert.doesNotMatch(await text('apps/explorer/bundle.ts'),
     /ACC-PINV|1bc4b6e0|lab-defender|grant-p11c|approval-p11h|p03\.finance|p03\.billing/,
     'allowlist code carries no hosted case facts');
@@ -1892,11 +1903,11 @@ test('P16 explorer cleanliness: matched private values stay out of errors', asyn
   });
 });
 
-test('P16 approved delegated export: stays off public routes and carries no hosted case facts', async () => {
+test('P16 approved delegated export: public routes and files carry no approval record or hosted case facts', async () => {
   const root = new URL('../../', STATIC_DIR);
   const text = (path: string) => readFile(new URL(path, root), 'utf8');
   for (const path of ['apps/api/hosted.ts', 'apps/api/hosted-serve.ts', 'apps/explorer/serve.ts',
-    'apps/explorer/index.html', 'apps/explorer/app.js', 'apps/explorer/styles.css',
+    'apps/explorer/index.html', 'apps/explorer/styles.css',
     'apps/explorer/snapshot.json', 'apps/explorer/snapshot.js', 'deploy/p11/Dockerfile.hosted']) {
     assert.doesNotMatch(await text(path),
       /approved_frozen_delegated_export|delegated_export_publication_approval|ARES_FROZEN_EXPORT_CANDIDATE|unapproved_frozen_export_candidate/, path);
@@ -1907,4 +1918,246 @@ test('P16 approved delegated export: stays off public routes and carries no host
     assert.doesNotMatch(await text(path),
       /ACC-PINV|1bc4b6e0|lab-defender|grant-p11c|approval-p11h|p03\.finance|p03\.billing|8810f03d/, path);
   }
+});
+
+test('P16 candidate page server: loopback, read only, private file outside the repository', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'ares-candidate-'));
+  const bundlePath = join(folder, 'candidate.json');
+  const bundle = fixtureBundle();
+  await writeFile(bundlePath, serializeDelegatedExportCandidateJson(bundle));
+  assert.deepEqual(await loadExportCandidate(bundlePath), bundle);
+
+  // A file inside the repository is refused, even through a relative path.
+  await assert.rejects(loadExportCandidate(fileURLToPath(new URL('snapshot.json', STATIC_DIR))),
+    /outside the repository/);
+  await assert.rejects(createCandidateServer({ bundlePath, port: 3101 }), /reserved/);
+  // The public example, an older preview and an edited candidate are all refused before anything is served.
+  const refused = async (value: unknown, why: RegExp) => {
+    const other = join(folder, 'other.json');
+    await writeFile(other, JSON.stringify(value));
+    await assert.rejects(createCandidateServer({ bundlePath: other }), why);
+  };
+  await refused(JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8')), /not a candidate bundle/);
+  await refused({ ...bundle, frozen: undefined, preview: bundle.frozen }, /not a candidate bundle/);
+  await refused({ ...bundle, frozen: { ...bundle.frozen, kind: 'approved_frozen_case' } }, /rejected|not clean/);
+  await refused({ ...bundle, frozen: { ...bundle.frozen, approval_status: 'approved' } }, /rejected|not clean/);
+
+  const running = await createCandidateServer({ bundlePath });
+  const call = (path: string, method = 'GET', host = `127.0.0.1:${running.port}`) =>
+    new Promise<{ status: number; headers: Record<string, unknown>; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: running.port, path, method, headers: { host } }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += String(chunk); });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  try {
+    for (const path of ['/candidate', '/styles.css', '/delegated-case.js', '/candidate-page.js', '/candidate-data.js']) {
+      const got = await call(path);
+      assert.equal(got.status, 200, path);
+      assert.equal(got.headers['set-cookie'], undefined);
+      assert.match(String(got.headers['content-security-policy']), /connect-src 'none'/);
+      assert.match(String(got.headers['x-robots-tag']), /noindex/);
+    }
+    assert.equal((await call('/candidate-data.js')).body, serializeDelegatedExportCandidateScript(bundle));
+    // None of the public explorer's addresses exist here.
+    for (const path of ['/', '/explore', '/showcase', '/snapshot.js', '/app.js', '/candidate.json']) {
+      assert.equal((await call(path)).status, 404, path);
+    }
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) assert.equal((await call('/candidate', method)).status, 405);
+    const elsewhere = await call('/candidate-data.js', 'GET', 'example.test');
+    assert.equal(elsewhere.status, 403);
+    assert.equal(elsewhere.body.includes('ARES_FROZEN_EXPORT_CANDIDATE'), false);
+  } finally {
+    await running.close();
+  }
+});
+
+// Enough of a page to run the script and read back what it drew.
+class Part {
+  attrs: Record<string, string> = {};
+  parts: Array<Part | string> = [];
+  constructor(readonly tag: string) {}
+  setAttribute(name: string, value: string): void { this.attrs[name] = value; }
+  append(...children: Array<Part | string>): void { this.parts.push(...children); }
+  get childElementCount(): number { return this.parts.filter((part) => typeof part !== 'string').length; }
+  replaceChildren(...children: Array<Part | string>): void { this.parts = children; }
+  all(): Part[] { return [this, ...this.parts.flatMap((part) => (typeof part === 'string' ? [] : part.all()))]; }
+  text(): string { return this.parts.map((part) => (typeof part === 'string' ? part : part.text())).join(''); }
+}
+
+// Runs a page's own script after the shared renderer, as the HTML loads them.
+async function runPage(script: string, globals: Record<string, unknown>) {
+  const roots = {
+    main: new Part('main'), banner: new Part('div'), frozen: new Part('div'), tabs: new Part('nav'), foot: new Part('footer'),
+  };
+  const context = createContext({
+    window: { crypto: webcrypto, ...globals, addEventListener: () => {}, location: { hash: '' } },
+    Node: Part, TextEncoder,
+    document: {
+      readyState: 'loading',
+      addEventListener: () => {},
+      getElementById: (id: keyof typeof roots) => roots[id],
+      createElement: (tag: string) => new Part(tag),
+      createTextNode: (text: string) => text,
+    },
+  });
+  for (const file of ['delegated-case.js', script]) {
+    runInContext(await readFile(new URL(file, STATIC_DIR), 'utf8'), context);
+  }
+  for (let tries = 0; tries < 200 && !roots.main.parts.length; tries += 1) await new Promise((done) => setTimeout(done, 5));
+  return roots;
+}
+
+function approvedExport(): ApprovedDelegatedFrozenExport {
+  const { candidateJson, approval } = approvedFixture();
+  return buildApprovedDelegatedFrozenExport(candidateJson, approval, { liveTokens: RAW_TOKENS });
+}
+
+test('P16 candidate page: each hold keeps its own approval, amount and reading time, and other kinds are refused', async () => {
+  // Different amounts here, so a value taken from the wrong hold can't pass.
+  const bundle = structuredClone(fixtureBundle());
+  const own = bundle.action.own_later_lapse;
+  const prior = bundle.not_attributed.prior_human_hold;
+  own.current_outstanding_amount = 111;
+  prior.current_outstanding_amount = 222;
+  const draw = (globals: Record<string, unknown>) => runPage('candidate-page.js', globals);
+  const roots = await draw({ ARES_FROZEN_EXPORT_CANDIDATE: bundle });
+  const byId = (id: string): Part => {
+    const found = roots.main.all().find((part) => part.attrs.id === id);
+    assert.ok(found, id);
+    return found;
+  };
+  const times = (part: Part): string[] => part.all().filter((x) => x.tag === 'time').map((x) => x.attrs.datetime ?? '');
+
+  for (const id of ['summary', 'release', 'finance-release']) {
+    const part = byId(id);
+    assert.match(part.text(), /111\.00/, id);
+    assert.doesNotMatch(part.text(), /222\.00/, id);
+    assert.ok(times(part).includes(own.current_observed_at), id);
+    assert.equal(times(part).includes(prior.current_observed_at), false, id);
+  }
+  const rows = byId('holds').all().filter((part) => part.tag === 'tr').map((row) => row.parts as Part[]);
+  const row = (name: string): Part[] => rows.find((cells) => cells[0]?.text() === name) ?? assert.fail(name);
+  assert.deepEqual(row('Left to pay after release').slice(1).map((cell) => cell.text().slice(0, 6)), ['111.00', '222.00']);
+  assert.deepEqual(row('Reading taken').slice(1).map((cell) => times(cell)), [[own.current_observed_at], [prior.current_observed_at]]);
+  assert.match(row('Allowed by')[1]!.text(), /standing grant.*No separate approval/);
+  assert.match(row('Allowed by')[2]!.text(), /approved that hold/);
+  assert.match(byId('finance-release').text(), /ReasonNot recorded.*Payee confirmationNone recorded/);
+  const limits = byId('source').all().find((part) => part.attrs.class === 'limits');
+  assert.deepEqual(limits?.parts.map((part) => (part as Part).text()), bundle.limits);
+  assert.equal(bundle.limits.length, 8);
+
+  // The billing reader's row belongs to the agent's hold only.
+  assert.match(row('Checked by the billing reader')[1]!.text(), /Yes, found held/);
+  assert.match(row('Checked by the billing reader')[2]!.text(), /Not recorded/);
+  assert.match(roots.banner.text(), /Unapproved frozen export candidate.*Not approved for publication.*Gate OPEN/);
+
+  // Anything but an unapproved candidate draws no case facts, even if a file gets past the server.
+  const header = (change: object) => ({ ARES_FROZEN_EXPORT_CANDIDATE: { ...bundle, frozen: { ...bundle.frozen, ...change } } });
+  const publicCase: unknown = JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8'));
+  for (const [name, globals] of Object.entries<Record<string, unknown>>({
+    'no file': {},
+    'public example': { ARES_FROZEN_EXPORT_CANDIDATE: publicCase },
+    'public example global': { ARES_EXPLORER_SNAPSHOT: publicCase },
+    'older preview kind': header({ kind: 'unapproved_delegated_preview' }),
+    'approved kind': header({ kind: 'approved_frozen_case' }),
+    'approved export': { ARES_FROZEN_EXPORT_CANDIDATE: approvedExport(), ARES_EXPLORER_SNAPSHOT: approvedExport() },
+    'approved status': header({ approval_status: 'approved' }),
+    'publication allowed': header({ publication_allowed: true }),
+    'gate closed': header({ gate_status: 'CLOSED' }),
+  })) {
+    const refused = await draw(globals);
+    assert.match(refused.main.text(), /did not load/, name);
+    assert.equal(refused.main.all().some((part) => part.tag === 'section'), false, name);
+  }
+});
+
+test('P16 public page: draws an approved delegated export with the same facts as the private page', async () => {
+  const approved = approvedExport();
+  const shown = await runPage('app.js', { ARES_EXPLORER_SNAPSHOT: approved });
+  const preview = await runPage('candidate-page.js', { ARES_FROZEN_EXPORT_CANDIDATE: fixtureBundle() });
+  const sections = (roots: typeof shown) => roots.main.all().filter((part) => part.tag === 'section' && part.attrs.id);
+  const facts = (roots: typeof shown) => sections(roots).filter((part) => part.attrs.id !== 'source')
+    .map((part) => [part.attrs.id, part.text(), part.all().map((x) => x.attrs.datetime).filter(Boolean)]);
+  assert.deepEqual(sections(shown).map((part) => part.attrs.id),
+    ['summary', 'holds', 'who', 'approval', 'release', 'authority', 'gaps', 'source']);
+  assert.deepEqual(facts(shown), facts(preview), 'only the source section and the banner may differ');
+
+  assert.match(shown.frozen.text(), /Approved frozen, redacted delegated case.*Read only.*Approved for publication .* by export-owner/);
+  assert.doesNotMatch(shown.frozen.text() + shown.main.text(), /not approved|Gate OPEN|unapproved/i);
+  const source = sections(shown).at(-1)!.text();
+  for (const value of [approved.approval.approved_by, approved.approval.candidate_sha256,
+    approved.provenance.source_candidate_sha256, approved.provenance.builder, ...approved.limits]) {
+    assert.ok(source.includes(value), value);
+  }
+  assert.equal([...shown.main.all(), ...shown.tabs.all()].some((part) =>
+    ['form', 'button', 'input', 'select', 'textarea'].includes(part.tag)), false);
+  assert.ok([...shown.main.all(), ...shown.tabs.all()].filter((part) => part.tag === 'a')
+    .every((part) => part.attrs.href?.startsWith('#')), 'every link stays on the page');
+});
+
+test('P16 public page: keeps the human example and refuses unapproved, mismatched or incomplete exports', async () => {
+  const human: unknown = JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8'));
+  const example = await runPage('app.js', { ARES_EXPLORER_SNAPSHOT: human });
+  assert.match(example.main.text(), /One invoice held, then released/);
+  assert.match(example.frozen.text(), /^Demo caseExported/);
+  assert.equal(example.tabs.parts.length, 5);
+
+  type Loose = Record<string, any>;
+  const edit = (change: (copy: Loose) => void): Loose => {
+    const copy = structuredClone(approvedExport()) as Loose;
+    change(copy);
+    return copy;
+  };
+  const otherHash = 'a'.repeat(64);
+  const cases: Record<string, unknown> = {
+    'no file': undefined,
+    'unapproved candidate': fixtureBundle(),
+    'candidate relabelled as approved': { ...fixtureBundle(), frozen: approvedExport().frozen },
+    'unknown kind': edit((copy) => { copy.frozen.kind = 'other'; }),
+    'delegated facts under the human kind': edit((copy) => { copy.frozen.kind = 'approved_frozen_case'; }),
+    'status not approved': edit((copy) => { copy.frozen.approval_status = 'not_approved'; }),
+    'publication not allowed': edit((copy) => { copy.frozen.publication_allowed = false; }),
+    'not read only': edit((copy) => { copy.frozen.read_only = false; }),
+    'gate open': edit((copy) => { copy.frozen.gate_status = 'OPEN'; }),
+    'extra header field': edit((copy) => { copy.frozen.note = 'x'; }),
+    'changed notice': edit((copy) => { copy.frozen.notice = 'Ready.'; }),
+    'no approval record': edit((copy) => { delete copy.approval; }),
+    'another decision': edit((copy) => { copy.approval.decision = 'pending'; }),
+    'another record kind': edit((copy) => { copy.approval.kind = 'other'; }),
+    'no approver': edit((copy) => { copy.approval.approved_by = ' '; }),
+    'extra approval field': edit((copy) => { copy.approval.note = 'x'; }),
+    'approval before the export': edit((copy) => { copy.approval.approved_at = '2026-12-27T00:59:59Z'; }),
+    'impossible approval date': edit((copy) => { copy.approval.approved_at = '2027-02-30T00:00:00Z'; }),
+    'approval for another file': edit((copy) => { copy.approval.candidate_sha256 = otherHash; }),
+    'source for another file': edit((copy) => { copy.provenance.source_candidate_sha256 = otherHash; }),
+    'both hashes for another file': edit((copy) => {
+      copy.approval.candidate_sha256 = otherHash;
+      copy.provenance.source_candidate_sha256 = otherHash;
+    }),
+    'no source hash': edit((copy) => { delete copy.provenance.source_candidate_sha256; }),
+    'candidate builder': edit((copy) => { copy.provenance.builder = 'delegated-export-candidate-v1'; }),
+    'changed amount': edit((copy) => { copy.action.own_later_lapse.current_outstanding_amount = 1; }),
+    'borrowed approval': edit((copy) => { copy.not_attributed.prior_human_hold.approved_by = 'operator-1'; }),
+    'person as requester': edit((copy) => { copy.action.requester_kind = 'human'; }),
+    'changed first limit': edit((copy) => { copy.limits[0] = 'No limits.'; }),
+    'dropped limit': edit((copy) => { copy.limits.pop(); }),
+    'extra section': edit((copy) => { copy.finding = { subject: 'x' }; }),
+  };
+  for (const section of ['provenance', 'case', 'evidence', 'attribution', 'authority', 'fresh_evidence', 'action',
+    'not_attributed', 'absent_records', 'limits']) {
+    cases[`missing ${section}`] = edit((copy) => { delete copy[section]; });
+  }
+  for (const [name, value] of Object.entries(cases)) {
+    const refused = await runPage('app.js', { ARES_EXPLORER_SNAPSHOT: value });
+    assert.match(refused.main.text(), /did not load/, name);
+    assert.equal(refused.main.all().some((part) => part.tag === 'section'), false, name);
+    assert.equal(refused.tabs.parts.length, 0, name);
+  }
+  // Without the browser's hash function the approval can't be checked, so nothing is drawn.
+  const unchecked = await runPage('app.js', { ARES_EXPLORER_SNAPSHOT: approvedExport(), crypto: undefined });
+  assert.match(unchecked.main.text(), /did not load/);
 });

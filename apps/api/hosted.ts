@@ -4003,10 +4003,12 @@ export async function createHostedApp(options: HostedAppOptions) {
   });
   const explorerStyles = staticAsset(EXPLORER_DIR, 'styles.css', 'text/css; charset=utf-8', EXPLORER_CSP, 'explorer-styles');
   const explorerJs = staticAsset(EXPLORER_DIR, 'app.js', 'text/javascript; charset=utf-8', EXPLORER_CSP, 'explorer-js');
+  const explorerDelegatedJs = staticAsset(EXPLORER_DIR, 'delegated-case.js', 'text/javascript; charset=utf-8', EXPLORER_CSP, 'explorer-delegated-js');
   const explorerSnapshotJs = staticAsset(EXPLORER_DIR, 'snapshot.js', 'text/javascript; charset=utf-8', EXPLORER_CSP, 'explorer-snapshot-js');
   const showcase = staticAsset(EXPLORER_DIR, 'snapshot.json', 'application/json; charset=utf-8', EXPLORER_CSP, 'showcase');
   staticRoute('/styles.css', explorerStyles);
   staticRoute('/app.js', explorerJs);
+  staticRoute('/delegated-case.js', explorerDelegatedJs);
   staticRoute('/snapshot.js', explorerSnapshotJs);
   staticRoute('/showcase', showcase);
 

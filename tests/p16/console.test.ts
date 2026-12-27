@@ -296,6 +296,29 @@ test('the spoken count is said once and never left behind when the count changes
   assert.deepEqual(paint({ items: [] }), ['No new items', '']);
 });
 
+test('a failed check keeps its count and its warning in separate parts, so a phone can show the warning whole', () => {
+  type Part = { props: { class: string; text: string } };
+  const parts: Part[] = [];
+  const nodes: Record<string, object> = {};
+  const node = () => ({ textContent: '', title: '', hidden: true, classList: { toggle() {} }, setAttribute() {}, replaceChildren(...given: Part[]) { parts.splice(0, parts.length, ...given); } });
+  const arrivals = { items: [{ need: { rank: 1 } }], said: new Set<string>(), failed: 'check' as string | null, gap: null, open: true };
+  let label = "2 need you, can't check";
+  const { paintArrivals } = take(['paintArrivals'], {
+    state: { arrivals }, document: { getElementById: (id: string) => (nodes[id] ||= id === 'arrivals' ? node() : { ...node(), replaceChildren() {}, contains: () => false }) },
+    paintInterval() {}, paintStatus() {}, carriedOver: () => [], unseenKeys: () => [], arrivalsLabel: () => label, arrivalsPanel: () => [],
+    el: (tag: string, props: Part['props']) => ({ tag, props, textContent: '', childNodes: [] }),
+  });
+  paintArrivals!();
+  assert.deepEqual(parts.map((each) => [each.props.class, each.props.text]), [['arrivals-count', '2 need you, '], ['arrivals-cant', "can't check"]]);
+  assert.equal((nodes.arrivals as { title: string }).title, "2 need you, can't check (F8)");
+  // Any other label is one piece, even with a comma in it.
+  for (const [failed, words] of [['check', "Can't check new items"], ['session', 'Your session ended'], [null, '1 new, 2 older unseen, 1 needs you']] as const) {
+    parts.length = 0; arrivals.failed = failed; label = words; paintArrivals!();
+    assert.equal(parts.length, 0);
+    assert.equal((nodes.arrivals as { textContent: string }).textContent, words);
+  }
+});
+
 test('only an invoice event, or stored invoice work, brings invoice facts into a brief', () => {
   const opened = source.slice(source.indexOf('const OPENED_BY = {'), source.indexOf('// Whether invoice and ERP facts apply'));
   const { OPENED_BY } = vm.runInNewContext(`${opened}({ OPENED_BY })`) as { OPENED_BY: object };

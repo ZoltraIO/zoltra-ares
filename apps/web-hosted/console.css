@@ -97,7 +97,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 #pause-toggle.paused { border-color: var(--caution); color: var(--caution); }
 .pop { position: absolute; top: 48px; right: 20px; width: min(420px, calc(100vw - 24px)); }
 .pop .section { border-color: var(--edge); background: var(--raised); }
-.strip { position: sticky; top: 52px; z-index: 30; display: flex; align-items: center; gap: 12px; height: 32px; padding: 0 20px; border-bottom: 1px solid var(--rule); background: var(--ground); color: var(--muted); font-size: 12px; line-height: 16px; }
+/* Above an open conversation (40) and inspector (35), so the new-items panel is never behind them. */
+.strip { position: sticky; top: 52px; z-index: 41; display: flex; align-items: center; gap: 12px; height: 32px; padding: 0 20px; border-bottom: 1px solid var(--rule); background: var(--ground); color: var(--muted); font-size: 12px; line-height: 16px; }
 .strip-facts { flex: 1; min-width: 0; display: flex; gap: 16px; overflow: hidden; white-space: nowrap; }
 .strip-facts > * { flex: none; }
 .strip-facts > .strip-contact { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -862,6 +863,9 @@ h1:focus, h2:focus { outline: none; }
   /* The count is never cut. The new-items button gives up the room. */
   .strip-facts { flex: none; }
   .arrivals { flex: 0 1 auto; min-width: 0; max-width: 190px; margin-left: auto; }
+  .arrivals-count { display: none; }
+  .arrivals-cant { display: inline-block; }
+  .arrivals-cant::first-letter { text-transform: uppercase; }
   .arrivals-panel { right: 12px; }
   .arrivals-panel .button { min-height: 44px; }
   .kv { grid-template-columns: 1fr; }

@@ -3993,6 +3993,9 @@ function paintArrivals() {
   const label = arrivalsLabel();
   const needing = arrivals.items.filter((entry) => entry.need);
   button.textContent = label;
+  // A phone has no room for both halves. The strip beside it already has the count.
+  const [count, cant] = arrivals.failed ? label.split(', ') : [];
+  if (cant) button.replaceChildren(el('span', { class: 'arrivals-count', text: `${count}, ` }), el('span', { class: 'arrivals-cant', text: cant }));
   button.title = `${label} (F8)`;
   button.classList.toggle('some', (needing.length > 0 || arrivals.items.length > carriedOver().length || Boolean(arrivals.gap)) && !arrivals.failed);
   button.classList.toggle('lapsed', needing.some((entry) => entry.need.rank === 0) && !arrivals.failed);

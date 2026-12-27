@@ -8,7 +8,7 @@ const state = {
   renderToken: 0,
   serverOffset: 0,
   lastHash: '',
-  arrivals: { seen: new Set(), floor: null, shownFloor: null, visit: null, holding: false, handoffFailed: false, blocked: false, verify: false, asks: 0, askUsed: 0, data: null, gap: null, items: [], checkedAt: null, failed: null, run: null, open: false, opening: null, said: new Set(), overlayCaret: null },
+  arrivals: { seen: new Set(), floor: null, shownFloor: null, visit: null, holding: false, handoffFailed: false, blocked: false, verify: false, asks: 0, askUsed: 0, behind: 0, data: null, gap: null, items: [], checkedAt: null, failed: null, run: null, open: false, opening: null, said: new Set(), overlayCaret: null },
   shiftRecords: null,
   queue: null,
   queueWidth: 576,
@@ -157,6 +157,9 @@ function changeFailed(result, fallback, check) {
   return wasRefused(result) ? errorMessage(result, fallback) : `ARES didn't confirm this, so it may have been saved. ${check}`;
 }
 
+// These can change who needs what, so the counts are read again at once and not on the next timer.
+const MOVES_COUNTS = /^\/api\/v1\/(?:cases|actions|findings)(?:\/|$)/;
+
 async function api(path, options = {}) {
   const headers = { accept: 'application/json' };
   let body;
@@ -173,6 +176,7 @@ async function api(path, options = {}) {
     body,
     signal: options.signal,
   });
+  if (options.method === 'POST' && MOVES_COUNTS.test(path)) setTimeout(recount, 0);
   const served = Date.parse(response.headers.get('date') || '');
   if (Number.isFinite(served)) state.serverOffset = served - Date.now();
   let data = null;
@@ -1900,7 +1904,7 @@ function paintStatus() {
     const lapsed = needing.filter(({ need }) => need.rank === 0).length;
     const free = obligations.filter((entry) => entry.case_status === 'open' && entry.owner === 'admin' && !isSimulated(entry)).length;
     const late = obligations.filter((entry) => protectionOf(entry, obligations).kind === 'overdue').length;
-    nodes.push(link('strip-needs', '#/queue?view=needs', `${needsCount(needing.length, obligations)} ${needing.length === 1 && !unreadIn(obligations) ? 'needs' : 'need'} you`, needing.length ? 'danger' : unreadIn(obligations) ? 'warn' : ''));
+    nodes.push(link('strip-needs', '#/queue?view=needs', needsWords(needing.length, unreadIn(obligations), obligations), state.arrivals.failed ? 'warn' : needing.length ? 'danger' : unreadIn(obligations) ? 'warn' : ''));
     if (lapsed) nodes.push(el('span', { text: `${lapsed} lapsed` }));
     nodes.push(link('strip-unassigned', '#/queue?view=unassigned', `${free} unassigned`));
     if (late) nodes.push(link('strip-late', '#/actions', `${late} ${late === 1 ? 'check' : 'checks'} late`, 'warn'));
@@ -3586,6 +3590,37 @@ function markSeen(entries) {
   paintArrivals();
 }
 
+// A check already on its way may have been answered before the change, so it is dropped.
+function recount() {
+  const { arrivals } = state;
+  if (arrivals.run) { arrivals.run.control.abort(); arrivals.run = null; }
+  void checkArrivals();
+}
+
+// Refresh reads the counts as well as the page. The counts are asked for first, so
+// the page being loaded keeps its own newer list.
+function refreshAll() {
+  const { arrivals } = state;
+  state.status.at = null;
+  recount();
+  const asked = arrivals.asks;
+  // The page can finish first. Until the counts answer, the old ones say so.
+  setTimeout(() => {
+    if (!arrivals.run || arrivals.askUsed >= asked) return;
+    arrivals.behind = asked;
+    paintStatus();
+  }, 400);
+  void rerender();
+}
+
+// The count in the strip. An old one never reads as the current one.
+function needsWords(count, unread, obligations) {
+  const { arrivals } = state;
+  const words = `${needsCount(count, obligations)} ${count === 1 && !unread ? 'needs' : 'need'} you`;
+  if (arrivals.failed) return `At ${new Date(arrivals.checkedAt).toISOString().slice(11, 16)} UTC: ${words}`;
+  return arrivals.behind > arrivals.askUsed ? `${words}, checking` : words;
+}
+
 async function checkArrivals() {
   const { arrivals } = state;
   if (!state.me || !arrivals.visit) return;
@@ -3607,6 +3642,8 @@ async function checkArrivals() {
   const data = result && result.ok ? result.data : null;
   if (!data || !Array.isArray(data.obligations) || !Array.isArray(data.unclaimed)) {
     arrivals.run = null;
+    // Shift can answer a later question first. This older failure says nothing about that.
+    if (run.ask.nth < arrivals.askUsed && !(result && result.status === 401)) return;
     // A page answer asked for before this failure can't undo it.
     arrivals.askUsed = Math.max(arrivals.askUsed, run.ask.nth);
     arrivals.failed = result && result.status === 401 ? 'session' : 'check';
@@ -6577,7 +6614,10 @@ async function takeOverCase(caseId, revision, reason) {
   // Without a usable reply, the case and its history say who owns it and why.
   const read = result.ok || wasRefused(result) ? null : await api(path).catch(() => null);
   if (!result.ok && !(read && read.ok && takeoverRecorded(read.data, caseId, body))) {
-    setNotice(changeFailed(result, 'The case could not be taken over.', "Check the case's owner before you try again. Your reason is kept."), 'error');
+    // The page below is read again here, so telling the reader to reload would send them in a circle.
+    const moved = result.data && result.data.error === 'case_revision_conflict';
+    setNotice(moved ? "This case changed while you were writing, so you haven't taken it over. The latest version is below. Check it, select Keep my text, then take over the case."
+      : changeFailed(result, 'The case could not be taken over.', "Check the case's owner before you try again. Your reason is kept."), 'error');
     await rerender();
     return;
   }
@@ -8784,7 +8824,13 @@ function handoffBrief(handoff, nameOf, spot, open = null) {
     el('div', { class: 'handoff-notes' }, linkedText(handoff.notes, handoff.open_cases || [], spot)),
     el('p', { class: 'handoff-part', text: 'Case briefs' }), node,
     el('p', { class: 'handoff-part', text: 'Next checks' }), savedChecks(handoff, nameOf),
-    decisions.length ? el('p', { class: 'row-line', text: `Decisions waiting when this was sent: ${decisions.map((item) => `${actionLabel({ request: { capability: item.capability } })} ${item.action_id}`).join(', ')}.` }) : null,
+    decisions.length ? el('div', { class: 'handoff-waiting' }, el('p', { class: 'handoff-part', text: 'Decisions waiting when this was sent' }),
+      el('ul', {}, decisions.map((item) => {
+        const found = (handoff.open_cases || []).find((other) => other.case_id === item.case_id);
+        const about = found ? `${found.native_invoice_id}, case ${item.case_id.slice(0, 8)}` : `case ${item.case_id.slice(0, 8)}`;
+        return el('li', {}, el('a', { id: `${spot}-waiting-${item.action_id}`, class: 'state-link', dataset: { decision: item.action_id }, href: caseHash(item.case_id, { tab: 'timeline', at: `event-asked-${item.action_id}` }),
+          text: `${actionLabel({ request: { capability: item.capability } })} on ${about}, requested ${formatTime(item.requested_at)}` }));
+      }))) : null,
     pauses.global || (pauses.cases || []).length ? el('p', { class: 'row-line', text: `Pauses when this was sent: ${pauses.global ? 'all automated work' : 'no lab-wide pause'}. Paused cases: ${(pauses.cases || []).map((item) => item.case_id.slice(0, 8)).join(', ') || 'none'}.` }) : null);
 }
 
@@ -10357,7 +10403,7 @@ async function boot() {
     if (event.code === 'Space') spaceHeld = false;
   });
   window.addEventListener('blur', () => { spaceHeld = false; });
-  document.getElementById('refresh').addEventListener('click', () => { state.status.at = null; void rerender(); });
+  document.getElementById('refresh').addEventListener('click', refreshAll);
   document.getElementById('pause-toggle').addEventListener('click', () => { togglePause(document.getElementById('pause-panel').hidden); });
   document.getElementById('menu').addEventListener('click', () => { openMenu(!document.getElementById('app').classList.contains('menu-open')); });
   document.getElementById('top-search').addEventListener('submit', (event) => {

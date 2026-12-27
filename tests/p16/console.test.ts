@@ -958,3 +958,92 @@ test('a case tab says Draft only while unsent text is kept for that case', () =>
   kept.set('case-1', []);
   assert.deepEqual(shown(), []);
 });
+
+test('a change to a case, action or finding reads the counts again at once, dropping an older check', async () => {
+  const rule = vm.runInNewContext(`${between('const MOVES_COUNTS = ', '\n')};MOVES_COUNTS`) as RegExp;
+  const run = async (path: string, method?: string) => {
+    let counted = 0;
+    const { api } = take(['api'], { MOVES_COUNTS: rule, recount: () => { counted += 1; }, setTimeout: (go: () => void) => { go(); }, state: {}, Date, Number, JSON,
+      fetch: async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}) }) });
+    await api!(path, method ? { method, body: {} } : {});
+    return counted;
+  };
+  for (const path of ['/api/v1/cases', '/api/v1/cases/c-1/takeover', '/api/v1/actions/a-1/decisions', '/api/v1/findings/f-1/corrections']) assert.equal(await run(path, 'POST'), 1, path);
+  assert.equal(await run('/api/v1/cases/c-1'), 0, 'reading a case never starts another check');
+  for (const path of ['/api/v1/handoffs', '/api/v1/views', '/api/v1/casesx']) assert.equal(await run(path, 'POST'), 0, path);
+
+  let dropped = 0;
+  const arrivals = { run: { control: { abort: () => { dropped += 1; } } } as object | null };
+  const seen: Array<object | null> = [];
+  const { recount } = take(['recount'], { state: { arrivals }, checkArrivals: async () => { seen.push(arrivals.run); } });
+  recount!();
+  assert.deepEqual([dropped, seen], [1, [null]]);
+  recount!();
+  assert.equal(dropped, 1);
+});
+
+test('Refresh reads the counts, a late older answer never replaces them, and an old count says it is old', async () => {
+  type Reply = { ok: boolean; status: number; data: unknown };
+  type Arrivals = { run: object | null; asks: number; askUsed: number; behind: number; failed: string | null; checkedAt: number; data: { obligations: unknown[] } | null; visit: object; seen: Set<string> };
+  const answer = (count: number): Reply => ({ ok: true, status: 200, data: { obligations: Array(count).fill({}), unclaimed: [], cases: [] } });
+  const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+  const page = () => {
+    const sent: Array<{ reply: (reply: Reply) => void; lost: () => void; signal: AbortSignal }> = [];
+    const timers: Array<() => void> = [];
+    const order: string[] = [];
+    const arrivals: Arrivals = { run: null, asks: 0, askUsed: 0, behind: 0, failed: null, checkedAt: NOW, data: { obligations: [{}] }, visit: { handoffAt: null }, seen: new Set() };
+    const state = { me: { principal_id: 'me' }, arrivals, renderToken: 0, status: { at: 1 as number | null } };
+    const idle = () => {};
+    const console_ = take(['refreshAll', 'recount', 'checkArrivals', 'takeNews', 'nextAsk', 'needsWords'], {
+      state, performance, AbortController, ARRIVALS_EVERY_MS: 30000, document: { visibilityState: 'hidden' }, serverNow: () => NOW + 60000,
+      // Aborting is not relied on here, so an answer that still arrives has to be refused by its order.
+      api: (_path: string, { signal }: { signal: AbortSignal }) => { order.push('counts'); return new Promise((reply, lost) => { sent.push({ reply: reply as never, lost: () => { lost(new Error('no answer')); }, signal }); }); },
+      rerender: async () => { order.push('page'); state.renderToken += 1; }, setTimeout: (go: () => void) => { timers.push(go); },
+      seenOwner: () => 'me', unsureWho: () => false, samePerson: async () => true, startVisit: idle, endVisit: idle, readHandoff: idle, setFloor: idle, noteRecords: idle,
+      storeSeen: idle, noteActive: idle, listNews: idle, moveFloor: idle, updatePageInPlace: () => { order.push('in place'); }, withUnread: idle, paintArrivals: idle, paintStatus: idle,
+      needsCount: (count: number) => String(count),
+    });
+    const strip = () => console_.needsWords!(arrivals.data!.obligations.length, 0, []) as unknown as string;
+    return { sent, timers, order, arrivals, state, strip, ...console_ } as typeof console_ & { sent: typeof sent; timers: typeof timers; order: string[]; arrivals: Arrivals; state: typeof state; strip: () => string };
+  };
+
+  // A background check is out when Refresh is pressed. Its older answer comes back last.
+  let at = page();
+  void at.checkArrivals!(); at.refreshAll!();
+  assert.deepEqual([at.order, at.sent.length, at.sent[0]!.signal.aborted, at.state.status.at], [['counts', 'counts', 'page'], 2, true, null]);
+  at.sent[1]!.reply(answer(2)); await settle();
+  assert.equal(at.strip(), '2 need you');
+  at.sent[0]!.reply(answer(1)); await settle();
+  assert.equal(at.strip(), '2 need you', 'the older answer is not used');
+  assert.equal(at.order.includes('in place'), false, 'the page being loaded keeps its own list');
+
+  // The same with two presses, and with the older one failing instead.
+  at = page(); at.refreshAll!(); at.refreshAll!();
+  at.sent[1]!.reply(answer(3)); await settle(); at.sent[0]!.lost(); await settle();
+  assert.deepEqual([at.strip(), at.arrivals.failed], ['3 need you', null]);
+
+  // Shift asks for its own page after the count. If that answers first, a later failure of the older check changes nothing.
+  at = page(); at.refreshAll!(); const later = at.nextAsk!(); at.takeNews!(answer(4).data, later);
+  at.sent[0]!.reply({ ok: false, status: 503, data: null }); await settle();
+  assert.deepEqual([at.strip(), at.arrivals.failed, at.arrivals.run], ['4 need you', null, null]);
+  // An ended session still does.
+  at = page(); at.refreshAll!(); at.takeNews!(answer(4).data, at.nextAsk!()); at.sent[0]!.reply({ ok: false, status: 401, data: null }); await settle();
+  assert.equal(at.arrivals.failed, 'session');
+
+  // A failed check keeps the last count but dates it. The next good one clears that.
+  for (const fail of [(x: ReturnType<typeof page>) => { x.sent[0]!.lost(); }, (x: ReturnType<typeof page>) => { x.sent[0]!.reply({ ok: false, status: 503, data: null }); }]) {
+    at = page(); at.refreshAll!(); fail(at); await settle();
+    assert.equal(at.strip(), 'At 12:00 UTC: 1 needs you');
+    at.refreshAll!(); at.sent[1]!.reply(answer(2)); await settle();
+    assert.equal(at.strip(), '2 need you');
+  }
+
+  // A slow check says it is still checking, but only while it is.
+  at = page(); at.refreshAll!(); at.timers[0]!();
+  assert.equal(at.strip(), '1 needs you, checking');
+  at.sent[0]!.reply(answer(2)); await settle();
+  assert.equal(at.strip(), '2 need you');
+  at = page(); at.refreshAll!(); at.sent[0]!.reply(answer(2)); await settle(); at.timers[0]!();
+  assert.equal(at.strip(), '2 need you');
+  assert.match(source, /getElementById\('refresh'\)\.addEventListener\('click', refreshAll\)/);
+});

@@ -711,6 +711,8 @@ h1:focus, h2:focus { outline: none; }
 #handoff-notes { min-height: 110px; }
 .handoff-part { margin-top: 10px; color: var(--second); font-size: 12px; font-weight: 600; line-height: 16px; }
 .handoff-brief > .handoff-part:first-child { margin-top: 0; }
+.handoff-waiting ul { margin: 0; padding: 0; list-style: none; }
+.handoff-waiting li { margin-top: 4px; overflow-wrap: anywhere; }
 .exact, .check-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .exact .state-link { margin: 0; }
 .handoff-cases { display: flex; flex-direction: column; gap: 14px; margin-top: 6px; }
@@ -806,6 +808,7 @@ h1:focus, h2:focus { outline: none; }
   .event summary { padding: 13px 0; }
   .finding-form .state-link, .handoff-check .state-link, .handoff-case .state-link { display: inline-flex; align-items: center; min-height: 44px; }
   .handoff-briefs > summary, .handoff-edit > summary { min-height: 44px; padding: 12px 0; }
+  .handoff-waiting a { display: inline-block; min-height: 44px; padding: 12px 0; }
   .handoff-tick { min-height: 44px; align-items: center; }
 }
 @media (max-width: 959px) {
@@ -856,7 +859,9 @@ h1:focus, h2:focus { outline: none; }
   .strip { gap: 8px; padding: 0 12px; }
   .strip-facts > :not(:first-child), .strip-state { display: none; }
   .strip-button { min-height: 28px; }
-  .arrivals { max-width: 190px; }
+  /* The count is never cut. The new-items button gives up the room. */
+  .strip-facts { flex: none; }
+  .arrivals { flex: 0 1 auto; min-width: 0; max-width: 190px; margin-left: auto; }
   .arrivals-panel { right: 12px; }
   .arrivals-panel .button { min-height: 44px; }
   .kv { grid-template-columns: 1fr; }

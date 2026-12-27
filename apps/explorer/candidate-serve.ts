@@ -36,7 +36,7 @@ export async function createCandidateServer(options: {
   const routes = new Map([
     ['/candidate', await asset('candidate.html', 'text/html; charset=utf-8')],
     ['/styles.css', await asset('styles.css', 'text/css; charset=utf-8')],
-    ['/delegated-case.js', await asset('delegated-case.js', 'text/javascript; charset=utf-8')],
+    ['/app.js', await asset('app.js', 'text/javascript; charset=utf-8')],
     ['/candidate-page.js', await asset('candidate-page.js', 'text/javascript; charset=utf-8')],
     ['/candidate-data.js', { type: 'text/javascript; charset=utf-8', body: serializeDelegatedExportCandidateScript(bundle) }],
   ]);

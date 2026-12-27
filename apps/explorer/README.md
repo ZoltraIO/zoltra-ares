@@ -6,7 +6,7 @@ This is the separate, read-only example of one completed synthetic case. It serv
 | --- | --- |
 | `GET /explore` | The explorer page. It also opens at `/`. |
 | `GET /showcase` | The same frozen case bundle as JSON. No live query, arbitrary ID, raw private evidence or model calls. |
-| `GET /styles.css`, `/app.js`, `/delegated-case.js`, `/snapshot.js` | The page's own static files. |
+| `GET /styles.css`, `/app.js`, `/snapshot.js` | The page's own static files. |
 
 Only those paths exist. `GET /explore/` redirects to `/explore` with 308 and the same headers, with no cookie. Every other path returns 404, a malformed request target returns 400, and every method other than `GET` or `HEAD` returns 405, including on `/explore/`. The page loads only its own script and stylesheet files and sends no requests of its own. Its Content-Security-Policy defaults to same-origin, allowing only its own script and stylesheet, and blocks connections, forms, frames, images, fonts, media and workers. There is no form and no write control.
 
@@ -45,7 +45,7 @@ node dist/apps/explorer/candidate-serve.js --bundle <file outside this repositor
 
 Open `http://127.0.0.1:<port>/candidate`. No sign-in is needed. The server rebuilds the file with the builder's own rules and won't start if anything differs, if the file is another kind such as the public example or an approved export, if it is inside this repository, or if the port is 3101 or 3102. The page checks the kind again before drawing anything. It is read only and sends no requests of its own.
 
-The page keeps the agent's hold apart from any earlier hold on the case: who allowed each, what the billing reader checked, how each ended, and what isn't recorded. It also lists every limit and source hash in the file. `delegated-case.js` draws these facts for this page and for an approved export on the public page.
+The page keeps the agent's hold apart from any earlier hold on the case: who allowed each, what the billing reader checked, how each ended, and what isn't recorded. It also lists every limit and source hash in the file. `app.js` draws these facts for this page and for an approved export on the public page. Here it only supplies that renderer; the public page's own part doesn't run.
 
 ## Approved delegated export (approval-gated public path)
 

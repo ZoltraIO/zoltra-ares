@@ -256,7 +256,7 @@ test('P11 anonymous frozen explorer: redacted export, read-only static UI and se
       assert.equal((await get('/showcase?case_id=PI-WIDE-0001&lab=copperline')).status, 200);
 
       for (const [path, type] of [
-        ['/styles.css', /^text\/css/], ['/app.js', /^text\/javascript/], ['/delegated-case.js', /^text\/javascript/], ['/snapshot.js', /^text\/javascript/],
+        ['/styles.css', /^text\/css/], ['/app.js', /^text\/javascript/], ['/snapshot.js', /^text\/javascript/],
       ] as const) {
         const asset = await get(path);
         assert.equal(asset.status, 200, path);

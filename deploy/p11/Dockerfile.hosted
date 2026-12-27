@@ -25,7 +25,7 @@ COPY --chmod=0644 packages/core/001-manual.sql packages/core/002-connector.sql p
 COPY --chmod=0644 config/p10-freshness.json ./config/
 COPY --chmod=0644 apps/web-hosted/index.html apps/web-hosted/console.css apps/web-hosted/console.js ./apps/web-hosted/
 COPY --chmod=0644 apps/web-hosted/fonts/OFL.txt apps/web-hosted/fonts/hanken-grotesk.woff2 apps/web-hosted/fonts/inter.woff2 apps/web-hosted/fonts/jetbrains-mono.woff2 ./apps/web-hosted/fonts/
-COPY --chmod=0644 apps/explorer/index.html apps/explorer/styles.css apps/explorer/app.js apps/explorer/delegated-case.js apps/explorer/snapshot.js apps/explorer/snapshot.json ./apps/explorer/
+COPY --chmod=0644 apps/explorer/index.html apps/explorer/styles.css apps/explorer/app.js apps/explorer/snapshot.js apps/explorer/snapshot.json ./apps/explorer/
 # The build context root is a private scratch directory; make every copied
 # file and directory readable and traversable by the unprivileged runtime user.
 RUN chmod -R a+rX /opt/ares

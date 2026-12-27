@@ -150,7 +150,7 @@ test('P11 hosted console and API: real accounts, roles, labels and anonymous iso
         // Every file the explorer page loads is served here and copied into the hosted image.
         const image = await readFile(new URL('../../deploy/p11/Dockerfile.hosted', STATIC_DIR), 'utf8');
         const loaded = [...explorer.body.matchAll(/(?:src|href)="([\w-]+\.(?:js|css))"/g)].map((match) => match[1]!);
-        assert.deepEqual(loaded, ['styles.css', 'snapshot.js', 'delegated-case.js', 'app.js']);
+        assert.deepEqual(loaded, ['styles.css', 'snapshot.js', 'app.js']);
         for (const file of loaded) {
           const asset = await hosted.inject({ method: 'GET', url: `/${file}` });
           assert.equal(asset.statusCode, 200, file);
@@ -178,7 +178,7 @@ test('P11 hosted console and API: real accounts, roles, labels and anonymous iso
         for (const [method, url] of [
           ['POST', '/explore'], ['PUT', '/explore'], ['DELETE', '/explore/'], ['POST', '/explore/'],
           ['POST', '/'], ['DELETE', '/shift'], ['POST', '/console.js'], ['POST', '/showcase'],
-          ['POST', '/snapshot.js'], ['POST', '/delegated-case.js'],
+          ['POST', '/snapshot.js'],
         ] as const) {
           const denied = await hosted.inject({ method, url, payload: { x: 1 } });
           assert.equal(denied.statusCode, 405, `${method} ${url}`);

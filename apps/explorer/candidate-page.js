@@ -1,5 +1,6 @@
 // Unapproved export candidate page. Checks that the supplied file is still an
-// unapproved candidate, then draws it with the shared delegated-case renderer.
+// unapproved candidate, then draws it with the renderer app.js shares
+// with the public page.
 (function () {
   'use strict';
 

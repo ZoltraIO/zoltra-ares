@@ -1281,18 +1281,23 @@ test('P16 delegated export candidate: stays off the public explorer and carries 
   const root = new URL('../../', STATIC_DIR);
   const text = (path: string) => readFile(new URL(path, root), 'utf8');
   for (const path of ['apps/api/hosted.ts', 'apps/api/hosted-serve.ts', 'apps/explorer/serve.ts',
-    'apps/explorer/index.html', 'apps/explorer/app.js', 'apps/explorer/export.ts', 'deploy/p11/Dockerfile.hosted']) {
+    'apps/explorer/index.html', 'apps/explorer/export.ts', 'deploy/p11/Dockerfile.hosted']) {
     assert.doesNotMatch(await text(path),
       /unapproved_frozen_export_candidate|ARES_FROZEN_EXPORT_CANDIDATE|DelegatedExportCandidate/, path);
   }
+  // app.js names the candidate kind once, to restore the approved file's original text before hashing it.
+  const publicScript = await text('apps/explorer/app.js');
+  assert.doesNotMatch(publicScript, /ARES_FROZEN_EXPORT_CANDIDATE|DelegatedExportCandidate/);
+  assert.equal(publicScript.split('unapproved_frozen_export_candidate').length, 2);
+  assert.match(publicScript, /const ORIGINAL_HEADER = \{\s+kind: 'unapproved_frozen_export_candidate'/);
   assert.doesNotMatch(await text('tests/p11/explorer.test.ts'),
     /unapproved_frozen_export_candidate|ARES_FROZEN_EXPORT_CANDIDATE|DelegatedExportCandidate/);
   for (const path of ['apps/api/hosted.ts', 'apps/api/hosted-serve.ts', 'apps/explorer/serve.ts',
     'apps/explorer/index.html', 'apps/explorer/app.js', 'deploy/p11/Dockerfile.hosted']) {
     assert.doesNotMatch(await text(path), /candidate(?:-page|-serve|-data)?\.(?:html|css|js|ts)/, path);
   }
-  const page = await text('apps/explorer/delegated-case.js') + await text('apps/explorer/candidate-page.js') +
-    await text('apps/explorer/candidate.html') + await text('apps/explorer/app.js');
+  const page = await text('apps/explorer/candidate-page.js') + await text('apps/explorer/candidate.html') +
+    await text('apps/explorer/app.js');
   assert.doesNotMatch(page, /ACC-PINV|INV-SYN|20\d\d-\d\d-\d\d|[0-9a-f]{40}/, 'facts come only from the supplied file');
   assert.doesNotMatch(page, /fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|localStorage|document\.cookie|innerHTML|<form|<button/);
   assert.doesNotMatch(await text('apps/explorer/bundle.ts'),
@@ -1954,7 +1959,7 @@ test('P16 candidate page server: loopback, read only, private file outside the r
       req.end();
     });
   try {
-    for (const path of ['/candidate', '/styles.css', '/delegated-case.js', '/candidate-page.js', '/candidate-data.js']) {
+    for (const path of ['/candidate', '/styles.css', '/app.js', '/candidate-page.js', '/candidate-data.js']) {
       const got = await call(path);
       assert.equal(got.status, 200, path);
       assert.equal(got.headers['set-cookie'], undefined);
@@ -1962,8 +1967,8 @@ test('P16 candidate page server: loopback, read only, private file outside the r
       assert.match(String(got.headers['x-robots-tag']), /noindex/);
     }
     assert.equal((await call('/candidate-data.js')).body, serializeDelegatedExportCandidateScript(bundle));
-    // None of the public explorer's addresses exist here.
-    for (const path of ['/', '/explore', '/showcase', '/snapshot.js', '/app.js', '/candidate.json']) {
+    // None of the public explorer's pages or data exist here.
+    for (const path of ['/', '/explore', '/showcase', '/snapshot.js', '/candidate.json']) {
       assert.equal((await call(path)).status, 404, path);
     }
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) assert.equal((await call('/candidate', method)).status, 405);
@@ -1988,23 +1993,28 @@ class Part {
   text(): string { return this.parts.map((part) => (typeof part === 'string' ? part : part.text())).join(''); }
 }
 
-// Runs a page's own script after the shared renderer, as the HTML loads them.
-async function runPage(script: string, globals: Record<string, unknown>) {
+// Runs the scripts a page's HTML loads, with the parts that page has. app.js is the public
+// page on its own, and only the shared renderer on the private one.
+async function runPage(script: 'app.js' | 'candidate-page.js', globals: Record<string, unknown>) {
   const roots = {
     main: new Part('main'), banner: new Part('div'), frozen: new Part('div'), tabs: new Part('nav'), foot: new Part('footer'),
   };
+  const html = await readFile(new URL(script === 'app.js' ? 'index.html' : 'candidate.html', STATIC_DIR), 'utf8');
+  const files = [...html.matchAll(/<script src="([\w-]+\.js)"/g)].map((match) => match[1]!)
+    .filter((file) => file !== 'snapshot.js' && file !== 'candidate-data.js');
+  assert.equal(files.at(-1), script);
   const context = createContext({
     window: { crypto: webcrypto, ...globals, addEventListener: () => {}, location: { hash: '' } },
     Node: Part, TextEncoder,
     document: {
       readyState: 'loading',
       addEventListener: () => {},
-      getElementById: (id: keyof typeof roots) => roots[id],
+      getElementById: (id: keyof typeof roots) => (html.includes(`id="${id}"`) ? roots[id] : null),
       createElement: (tag: string) => new Part(tag),
       createTextNode: (text: string) => text,
     },
   });
-  for (const file of ['delegated-case.js', script]) {
+  for (const file of files) {
     runInContext(await readFile(new URL(file, STATIC_DIR), 'utf8'), context);
   }
   for (let tries = 0; tries < 200 && !roots.main.parts.length; tries += 1) await new Promise((done) => setTimeout(done, 5));

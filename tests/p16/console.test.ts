@@ -101,7 +101,7 @@ test('the newest read of an invoice is used, whichever of its cases stored it', 
 test('the newest ERP read and later hold checks are told apart, and a missing or unread one is never called none', () => {
   const read = { name: 'PI-1' };
   const run = (kind: string, recheck: object, { at = 'T10', invoice = null, unread = false, latest = true, first = 'PI-1', done = 1 }: { at?: string; invoice?: object | null; unread?: boolean; latest?: boolean; first?: string; done?: number } = {}) => {
-    const { stillUnknown } = take(['checkedInstead', 'holdChecks', 'holdDoubt', 'customerTold', 'stillUnknown'], { Date: { parse: (text: string) => (text ? Number(text.slice(1)) : NaN) }, formatTime: (text: string) => text,
+    const { stillUnknown } = take(['checkedInstead', 'holdChecks', 'holdDoubt', 'customerTold', 'standingFindings', 'stillUnknown'], { Date: { parse: (text: string) => (text ? Number(text.slice(1)) : NaN) }, formatTime: (text: string) => text,
       aboutInvoice: () => true, holdNames: () => [first], conflictIsAboutPeer: () => false, holdGone: () => false, repliesOf: () => [] });
     const action = { action_id: 'a1', impact: { recorded_at: 'T09' }, recheck };
     const entry = { org_id: 'o', native_invoice_id: 'PI-1', payment: { state: 'linked' }, work_items: Array.from({ length: done }, () => ({ kind: 'invoice.recheck', action_id: 'a1', status: 'completed' })), recheck: { independent: { invoice } } };
@@ -322,7 +322,7 @@ test('a failed check keeps its count and its warning in separate parts, so a pho
 test('only an invoice event, or stored invoice work, brings invoice facts into a brief', () => {
   const opened = source.slice(source.indexOf('const OPENED_BY = {'), source.indexOf('// Whether invoice and ERP facts apply'));
   const { OPENED_BY } = vm.runInNewContext(`${opened}({ OPENED_BY })`) as { OPENED_BY: object };
-  const brief = take(['aboutInvoice', 'recordedWords', 'atStake', 'ifYouWait', 'customerTold', 'stillUnknown'], {
+  const brief = take(['aboutInvoice', 'recordedWords', 'atStake', 'ifYouWait', 'customerTold', 'standingFindings', 'stillUnknown'], {
     ...words, OPENED_BY, RECORDED_FACTS: 8, formatAmount: () => '', outstanding: () => '', repliesOf: () => [], replySummary: () => '', NOT_LOADED: 'Not loaded.',
   });
   const of = (operation: string | null, change: object = {}) => ({ org_id: 'o', native_invoice_id: 'X-1', actions: [], payment: { state: 'unlinked' }, observation: operation === null ? null : { record: { operation, result: 'completed', actor: 'svc', occurred_at: 'T0', facts: { client_id: 'c-1' } } }, ...change });
@@ -423,7 +423,7 @@ test('case links come only from the entry with the exact record reference, and a
   const kase = (case_id: string) => ({ case_id, status: 'open', scope: { org_id: 'o', source: 'billing', native_invoice_id: 'PI-1' }, evidence_refs: ['other'], owner_display_name: 'Ann' });
   const page = (list: unknown) => ({ observation_case_links: list });
   let asked = '', answer: unknown = { ok: true, data: page([]) };
-  const { linksIn, readLinks, caseLabel } = take(['linksIn', 'readLinks', 'caseLabel', 'casesForRecord', 'sameItem'], { URLSearchParams, Map, Date, api: async (path: string) => { asked = path; if (answer === null) throw new Error('lost'); return answer; } });
+  const { linksIn, readLinks, caseLabel } = take(['linksIn', 'readLinks', 'caseLabel', 'casesForRecord', 'sameItem'], { onlyCorrected: () => false, URLSearchParams, Map, Date, api: async (path: string) => { asked = path; if (answer === null) throw new Error('lost'); return answer; } });
   const good = { ref: 'ref-1', opened_from: [], cited_by: [kase('a'), kase('b')] };
   assert.deepEqual([...(linksIn!(page([good])) as Map<string, unknown>).keys()], ['ref-1']);
   for (const bad of [undefined, null, {}, page(null), page([null]), page([{ ref: 'ref-1', opened_from: [] }]), page([{ ...good, cited_by: [{}] }])]) assert.equal((linksIn!(bad) as Map<string, unknown>).size, 0);
@@ -839,7 +839,7 @@ test('approving a batch hold sends nothing, declining one does, and a single hol
 
 test('a waiting batch points its own requester to Decline, a single hold still goes to someone else', () => {
   const see = (canWrite: boolean, by: string, capability: string) => {
-    const page = take(['waitingRequests', 'waitingForMe', 'waitingDecision', 'waitingWords', 'needOf', 'nextStep', 'questionOf', 'isBatch', 'actionLabel'], {
+    const page = take(['waitingRequests', 'waitingForMe', 'waitingDecision', 'waitingWords', 'needOf', 'standingFindings', 'nextStep', 'questionOf', 'isBatch', 'actionLabel'], {
       state: { me: { principal_id: 'me', can_write: canWrite } }, REQUEST_ASKS: { 'bill.hold': 'Hold?', 'bill.batch_hold': 'Decline?' }, lapseStep: () => 'Lapsed.' });
     const obligation = { actions: [{ status: 'awaiting_decision', requested: { by }, request: { capability } }] };
     const need = page.needOf!(obligation, { kind: 'none' }) as { text: string } | null;
@@ -921,7 +921,7 @@ test('a reply refused before it began is not sent, and an unknown one is never c
 });
 
 test('a reply found on the ticket is a known fact whatever was refused before it, and only settles its own request', () => {
-  const page = take(['repliesOf', 'replyState', 'laterFound', 'customerTold', 'toldBefore', 'replySummary', 'stillUnknown', 'checkedSoFar'], { ...words, aboutInvoice: () => false });
+  const page = take(['repliesOf', 'replyState', 'laterFound', 'customerTold', 'toldBefore', 'replySummary', 'standingFindings', 'stillUnknown', 'checkedSoFar'], { ...words, aboutInvoice: () => false });
   const row = (change: object) => ({ action_id: 'act-1', ticket_id: 777, outcome: null, detail: null, reply_article: null, verified: false, ...change });
   const refused = row({ status: 'refused' }), late = row({ status: 'completed', outcome: 'refused', detail: 'reply_rejected' }), lost = row({ status: 'completed', outcome: 'unknown' });
   const sent = row({ status: 'completed', outcome: 'replied', reply_article: { id: 1, internal: false }, verified: true });
@@ -1187,4 +1187,57 @@ test('a selection is saved from the box focus is leaving, however it leaves', ()
   // Another selection on the page is not a place in a box.
   const other = setup(); other.document.activeElement = other.link; other.fire('selectionchange');
   assert.equal(other.timers.length, 0);
+});
+
+// ---------- What people found, how a case closed, and who cited a record ----------
+const person = (id: string, change: object = {}) => ({ finding_id: id, subject: `Subject ${id}`, severity: 'low', uncertainty: `Doubt ${id}`, authored_by: 'p-1', authored_by_label: 'Nora F', recorded_at: '2026-12-27T19:00:00Z', ...change });
+const NAMES = { routine_dispute: ['Routine dispute'], confirmed_incident: ['Confirmed incident'], benign: ['Benign'], inconclusive: ['Inconclusive'] };
+// The small arrow helpers sit between the functions, so they are taken with them.
+const arrows = (...names: string[]) => names.map((name) => { const at = source.indexOf(`const ${name} = `); assert.ok(at >= 0, name); return source.slice(at, source.indexOf(';\n', at) + 2); }).join('\n');
+const plus = (names: string[], consts: string[], globals: Record<string, unknown>) => {
+  const code = names.map((name) => { const start = source.search(new RegExp(`^function ${name}\\(`, 'm')); assert.ok(start >= 0, name); return source.slice(start, source.indexOf('\n}\n', start) + 3); }).join('\n');
+  return vm.runInNewContext(`${arrows(...consts)}\n${code}\n({ ${[...names, ...consts].join(', ')} })`, { ...globals }) as Record<string, (...args: unknown[]) => unknown>;
+};
+
+test('a finding leads the guidance only when no hold or decision is waiting, and a missing list is never none', () => {
+  const page = plus(['waitingRequests', 'waitingForMe', 'waitingDecision', 'waitingWords', 'standingFindings', 'closureOf', 'nextStep', 'questionOf', 'isBatch', 'actionLabel', 'dispositionName', 'clip'], ['resolvedAs', 'questionWhenClosed'], {
+    DISPOSITIONS: NAMES, REQUEST_ASKS: { 'bill.hold': 'Should this invoice go on hold?' }, OPENED_BY: {}, NEVER_BEGAN: '', ACTION_LABELS: {}, stoppedHold: () => false, state: { me: { can_decide: true, principal_id: 'me' } }, plainText: (text: string) => text, capitalize: (text: string) => text });
+  const open = { status: 'open' }, none = { kind: 'none' };
+  const facts = (change: object = {}) => ({ actions: [], analyst_findings: [person('old'), person('new', { recorded_at: '2026-12-27T20:00:00Z' }), person('top', { severity: 'high', recorded_at: '2026-12-27T18:00:00Z' })], finding_id: 'top', closure: null, observation: { record: { operation: 'settlement_completed' } }, ...change });
+  const ask = (item: object, entry: object, protection: object = none) => [...page.questionOf!(item, entry, protection) as string[]];
+  // The finding behind the severity comes first, then the newest.
+  assert.deepEqual([...page.standingFindings!(facts()) as Array<{ finding_id: string }>].map((each) => each.finding_id), ['top', 'new', 'old']);
+  assert.deepEqual(ask(open, facts()), ['Nora F found: Subject top. What should happen next?', 'Finding: Subject top']);
+  assert.match(page.nextStep!(open, facts(), none) as string, /what the finding means/);
+  // No finding, and a list that never arrived, both keep the old question. Only one of them is "none".
+  for (const analyst_findings of [[], undefined]) assert.match(ask(open, facts({ analyst_findings }))[0]!, /Does it need action\?$/);
+  assert.deepEqual([[...page.standingFindings!(facts({ analyst_findings: [] })) as object[]].length, page.standingFindings!(facts({ analyst_findings: undefined })), page.standingFindings!(null)], [0, null, null]);
+  // A waiting decision and a lost hold both keep the question.
+  assert.match(ask(open, facts(), { kind: 'lapsed', conflict: { kind: 'released_by_finance' } })[0]!, /^Finance released the hold/);
+  assert.match(ask(open, facts(), { kind: 'held' })[0]!, /^The hold is in place/);
+});
+
+test('a closed case says how it was closed from the stored closure, and never from its status', () => {
+  const page = plus(['closureOf', 'dispositionName'], ['resolvedAs', 'questionWhenClosed'], { DISPOSITIONS: NAMES });
+  const closure = { disposition: 'inconclusive', reason: 'No bank record.', actor_label: 'Nora F', recorded_at: 'T' };
+  const said = (item: object, entry: unknown) => page.questionWhenClosed!(item, entry);
+  assert.equal(said({ status: 'resolved' }, { closure }), 'Resolved as inconclusive.');
+  assert.equal(said({ status: 'resolved' }, { closure: null }), 'This case is resolved.');
+  // An open case shows no outcome, even beside an answer that carries one. Not read stays apart from not recorded.
+  assert.equal(page.closureOf!({ status: 'open' }, { closure }), null);
+  assert.deepEqual([page.closureOf!({ status: 'resolved' }, null), page.closureOf!({ status: 'resolved' }, {}), page.closureOf!({ status: 'resolved' }, { closure: null })], [undefined, undefined, null]);
+});
+
+test('a citation counts as current unless every finding behind it was corrected', () => {
+  const page = plus(['caseLabel', 'casesForRecord', 'sameItem'], ['citationsIn', 'onlyCorrected'], {});
+  const record = { ref: 'r', subject: {} };
+  const cited = (...lists: Array<object[] | undefined>) => (page.caseLabel!(record, [], { opened_from: [], cited_by: lists.map((citations, index) => ({ case_id: `c${index}`, citations })) }) as { under: string }).under;
+  const zoltra = { source: 'zoltra' }, standing = { source: 'analyst', standing: true }, old = { source: 'analyst', standing: false };
+  assert.equal(cited([old, standing]), 'Cited by 1 case');
+  assert.equal(cited([old, zoltra]), 'Cited by 1 case');
+  assert.equal(cited([old, old]), 'Citation corrected');
+  assert.equal(cited([old], [standing]), 'Cited by 1 case');
+  // An answer without attribution still counts as a citation. It is never dropped.
+  assert.equal(cited(undefined), 'Cited by 1 case');
+  assert.equal(cited(), '');
 });

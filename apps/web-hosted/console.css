@@ -637,6 +637,13 @@ h1:focus, h2:focus { outline: none; }
 .decide-question { margin-top: 6px; font: 700 20px/26px var(--display); overflow-wrap: anywhere; }
 .decide-facts { grid-template-columns: 108px minmax(0, 1fr); gap: 5px 12px; margin-top: 8px; }
 .decide-facts .state-link { margin: 0; }
+.finding-line + .finding-line { margin-top: 6px; }
+.citations { margin: 4px 0 0; padding: 0; list-style: none; }
+.citation { overflow-wrap: anywhere; }
+.p-list .citation { padding: 4px 0 4px 10px; border-bottom: 0; border-left: 2px solid var(--rule); }
+.citation + .citation { margin-top: 4px; }
+.citation.old, .citation.old .link { color: var(--muted); }
+.citations-rest > summary { margin-top: 4px; cursor: pointer; }
 .decide-next { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--rule); }
 .decide-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-top: 12px; }
 .section > .section-body > .decide { margin: 6px 12px 10px; background: var(--recess); }

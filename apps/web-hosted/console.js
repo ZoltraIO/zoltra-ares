@@ -1054,7 +1054,8 @@ function nextStep(item, obligation, protection) {
   }
   if (['overdue', 'unknown', 'unchecked'].includes(kind)) return "Don't rely on the hold until a new check confirms it.";
   if (isOpen && stoppedHold(obligation)) return `${NEVER_BEGAN} See Response for whether a new hold can be requested.`;
-  return isOpen ? 'Review the evidence and choose the next step.' : 'This case is resolved.';
+  if (!isOpen) return 'This case is resolved.';
+  return (standingFindings(obligation) || []).length ? 'Decide what the finding means for this case. Resolve it, hand it off or keep investigating.' : 'Review the evidence and choose the next step.';
 }
 
 function attemptText(action) {
@@ -1558,6 +1559,27 @@ function recordedWords(obligation) {
     rest > 0 ? `${rest} more ${rest === 1 ? 'detail is' : 'details are'} in the source record.` : ''].filter(Boolean).join(' ');
 }
 
+// ---------- What people found, and how a case was closed ----------
+// Both come from the same answer as the holds and decisions, and stay apart from
+// them: a finding is never a decision, and saving one changes no request.
+
+// Findings nobody has corrected. The one that sets the severity comes first, then
+// the newest. Null means they couldn't be read, which is never shown as none.
+function standingFindings(obligation) {
+  if (!obligation || !Array.isArray(obligation.analyst_findings)) return null;
+  const rank = (finding) => (finding.finding_id === obligation.finding_id ? 0 : 1);
+  return obligation.analyst_findings.slice().sort((a, b) => rank(a) - rank(b) || Date.parse(b.recorded_at) - Date.parse(a.recorded_at));
+}
+
+// The stored closure of a resolved case. Null means ARES has no record of how it was
+// closed. Undefined means that wasn't read. Neither is worked out from the status.
+function closureOf(item, obligation) {
+  if (item.status === 'open') return null;
+  return obligation ? obligation.closure : undefined;
+}
+
+const resolvedAs = (closure) => (closure ? `Resolved as ${dispositionName(closure.disposition).toLowerCase()}` : 'Resolved');
+
 // The question a person has to answer, and a short name for a list row.
 function questionOf(item, obligation, protection) {
   if (!obligation) return ["This case's protection and decisions couldn't be loaded.", 'State not loaded'];
@@ -1587,10 +1609,12 @@ function questionOf(item, obligation, protection) {
   if (kind === 'superseded') return NEWER_ASKS[protection.newerNow];
   if (kind === 'overdue') return ['The next check of this hold is late. Is it still in place?', 'Hold check is late'];
   if (kind === 'unchecked') return ['No independent check has confirmed this hold. Is it in place?', 'Hold not checked'];
-  if (item.status !== 'open') return ['This case is resolved.', 'Resolved'];
+  if (item.status !== 'open') return [questionWhenClosed(item, obligation), resolvedAs(closureOf(item, obligation))];
   if (['none', 'released'].includes(kind) && stoppedHold(obligation)) return ['An approved hold was stopped before it began. Is a hold still needed?', 'Hold stopped before it began'];
   if (kind === 'held') return ['The hold is in place. Is the question behind it settled?', 'Hold in place'];
   if (kind === 'released') return ['The hold was released through ARES. Is anything left to do?', 'Hold released'];
+  const [found] = standingFindings(obligation) || [];
+  if (found) return [`${found.authored_by_label} found: ${clip(found.subject, 90)} What should happen next?`, `Finding: ${found.subject}`];
   const { operation } = (obligation.observation && obligation.observation.record) || {};
   return OPENED_BY[operation] || [operation ? `${operation} was recorded. Does it need action?` : 'What this case was opened from is not recorded.', operation || 'Opened from a record'];
 }
@@ -1660,7 +1684,8 @@ function stillUnknown(obligation, protection, latest, all) {
   const about = aboutInvoice(obligation, latest);
   const open = [];
   if (about === null) open.push("What this case is about. ARES can't tell if it concerns an invoice.");
-  if (about === false) open.push('Whether this was expected, and what it affected. ARES has no check of that.');
+  // Once a person has recorded a finding, their own doubt is shown in its place.
+  if (about === false && !(standingFindings(obligation) || []).length) open.push('Whether this was expected, and what it affected. ARES has no check of that.');
   if (kind === 'lapsed') {
     const by = (conflict.current_readback || {}).modified_by;
     open.push(`Why the invoice changed. The ERP names ${by || 'no one'} and gives no reason.`);
@@ -1686,6 +1711,9 @@ function stillUnknown(obligation, protection, latest, all) {
   return open;
 }
 
+const FINDINGS_SHOWN = 2;
+const questionWhenClosed = (item, obligation) => { const closure = closureOf(item, obligation); return closure ? `${resolvedAs(closure)}.` : 'This case is resolved.'; };
+
 function briefOf(item, obligation, all) {
   const protection = protectionOf(obligation, all);
   const latest = latestInvoiceRead(obligation, all);
@@ -1695,14 +1723,20 @@ function briefOf(item, obligation, all) {
   const { conflict, foundBy } = protection;
   const [newest] = (obligation && Array.isArray(obligation.defender_findings) ? obligation.defender_findings : []);
   const said = newest && Array.isArray(newest.outputs) ? newest.outputs[0] : null;
+  const findings = standingFindings(obligation);
+  const closed = item.status !== 'open';
+  // Nothing about a hold or a decision is left to answer on this closed case.
+  const settled = Boolean(closed && obligation && question === questionWhenClosed(item, obligation));
   const event = protection.kind === 'lapsed' && foundBy ? `event-found-${foundBy}-${conflict.appeared_at}` : null;
   const next = protection.kind !== 'lapsed' && forMe ? { text: 'Review decision', tab: 'actions', at: `decide-${forMe.action_id}` }
     : event ? { text: 'See what changed', tab: 'timeline', at: event }
       : protection.action ? { text: 'See the hold history', tab: 'timeline', at: `event-done-${protection.action.action_id}` }
-        : { text: 'Review the evidence', tab: 'evidence', at: null };
-  return { item, obligation, protection, latest, question, short, next, recorded: recordedWords(obligation),
+        : findings && findings.length ? { text: 'Read the finding', tab: 'timeline', at: `event-finding-${findings[0].finding_id}` }
+          : { text: 'Review the evidence', tab: 'evidence', at: null };
+  return { item, obligation, protection, latest, question, short, next, findings, closed, settled, closure: closureOf(item, obligation), recorded: recordedWords(obligation),
+    doubts: (findings || []).slice(0, FINDINGS_SHOWN).map((finding) => `${finding.authored_by_label}, not sure about: ${finding.uncertainty}`),
     never: about ? 'ARES shows no ERP read of this invoice.' : 'No check of this case is recorded.',
-    tone: protection.tone || (forMe ? 'warn' : ''), label: protection.kind === 'lapsed' ? 'Protection lapsed' : forMe ? 'Decision needed' : about || !obligation ? protection.label : about === null ? 'Source not read' : 'Recorded event',
+    tone: protection.tone || (forMe ? 'warn' : ''), label: protection.kind === 'lapsed' ? 'Protection lapsed' : forMe ? 'Decision needed' : settled ? 'Resolved' : about || !obligation ? protection.label : about === null ? 'Source not read' : 'Recorded event',
     stake: atStake(item, obligation, latest), wait: ifYouWait(obligation, protection, latest),
     checked: checkedSoFar(item, obligation, protection, latest), unknown: stillUnknown(obligation, protection, latest, all),
     amounts: said ? amountNote(`${said.observed_behavior || ''} ${said.why || ''}`, obligation.observation && obligation.observation.record) : null,
@@ -1721,9 +1755,34 @@ function caseTitle(item) {
   return `${item.scope.native_invoice_id} · ${item.scope.org_id} · case ${item.case_id.slice(0, 8)}`;
 }
 
+// How a resolved case was closed, first on the page.
+function closureFacts({ closed, closure, obligation, settled }) {
+  if (!closed) return null;
+  const line = (name, ...value) => [el('dt', { text: name }), el('dd', {}, value)];
+  if (!obligation || closure === undefined) return line('Resolution', NOT_LOADED);
+  if (!closure) return line('Resolution', 'ARES has no record of how it was closed, why or by whom.');
+  return [settled ? null : line('Resolved as', dispositionName(closure.disposition)),
+    line('Reason', el('p', { class: 'clamp', title: closure.reason, text: closure.reason })),
+    line('Resolved by', `${closure.actor_label}, ${formatTime(closure.recorded_at)}`)];
+}
+
+// What people found, in their words, with who and when. Any decision that is waiting
+// keeps the question above and the first button below.
+function findingFacts({ item, obligation, findings }, spot) {
+  if (!obligation || (findings && !findings.length)) return null;
+  const name = findings && findings.length > 1 ? 'Findings' : 'Finding';
+  if (!findings) return [el('dt', { text: name }), el('dd', { text: "Unknown. Findings by people couldn't be read." })];
+  const rest = findings.length - FINDINGS_SHOWN;
+  return [el('dt', { text: name }), el('dd', { id: `${spot}-findings` }, findings.slice(0, FINDINGS_SHOWN).map((finding) => el('div', { class: 'finding-line' },
+    el('p', { class: 'clamp', title: finding.subject }, el('a', { id: `${spot}-finding-${finding.finding_id}`, class: 'link', href: caseHash(item.case_id, { tab: 'timeline', at: `event-finding-${finding.finding_id}` }), text: finding.subject })),
+    el('p', { class: 'row-sub', text: `${capitalize(plainText(finding.severity))} severity. ${finding.authored_by_label}, ${formatTime(finding.recorded_at)}` }))),
+  rest > 0 ? el('p', { class: 'row-sub', text: `${rest} more ${rest === 1 ? 'finding is' : 'findings are'} in the case timeline.` }) : null)];
+}
+
 // The decision, in the same words wherever it is shown.
 function decisionBlock(brief, { spot, heading = 'h2', actions = [], line = null }) {
-  const { item, latest, protection } = brief;
+  const { item, latest, protection, settled } = brief;
+  const unknown = [...brief.doubts.map((text) => el('p', { class: 'clamp', title: text, text })), ...brief.unknown.map((text) => el('p', { text }))];
   const elsewhere = latest && latest.caseId !== item.case_id;
   return el('section', { class: `decide ${brief.tone}`, 'aria-label': 'The decision', dataset: { case: item.case_id } },
     el('p', { class: 'decide-top' },
@@ -1734,15 +1793,18 @@ function decisionBlock(brief, { spot, heading = 'h2', actions = [], line = null 
       protection.changedAt ? el('span', { class: 'decide-age', title: formatTime(protection.changedAt), text: `Changed ${agoText(protection.changedAt)}` }) : null),
     el(heading, { id: `${spot}-question`, class: 'decide-question', text: brief.question }),
     el('dl', { class: 'facts decide-facts' },
+      closureFacts(brief),
+      findingFacts(brief, spot),
       brief.recorded ? [el('dt', { text: 'What was recorded' }), el('dd', {}, el('p', { class: 'clamp', title: brief.recorded, text: brief.recorded }))] : null,
       el('dt', { text: 'At stake' }), el('dd', { text: brief.stake }),
-      el('dt', { text: 'If you wait' }), el('dd', { text: brief.wait }),
+      // On a closed case with no ERP read, both would only say that nothing is known.
+      settled && !latest ? null : [el('dt', { text: 'If you wait' }), el('dd', { text: brief.wait }),
       el('dt', { text: 'Last checked' }), el('dd', {}, latest
         ? [`${readWords(latest.read)}. ${latest.by}, ${whenAgo(latest.at)}. `, latest.anchor ? el('a', { id: `${spot}-check`, class: 'state-link', href: caseHash(latest.caseId, { tab: 'timeline', at: latest.anchor }), text: elsewhere ? `See it on case ${latest.caseId.slice(0, 8)}` : 'See this check' }) : elsewhere ? `From case ${latest.caseId.slice(0, 8)}.` : '']
-        : brief.obligation ? `Never. ${brief.never}` : NOT_LOADED),
+        : brief.obligation ? `Never. ${brief.never}` : NOT_LOADED)],
       el('dt', { text: 'Already checked' }), el('dd', {}, brief.checked.length ? [...brief.checked.map((text) => el('p', { class: 'clamp', title: text, text })), brief.amounts] : NOT_LOADED),
-      el('dt', { text: 'Not known' }), el('dd', {}, brief.unknown.map((text) => el('p', { text })))),
-    el('p', { class: 'decide-next' }, el('strong', { text: 'Recommended' }), ` ${brief.recommend}`),
+      unknown.length ? [el('dt', { text: 'Not known' }), el('dd', {}, unknown)] : null),
+    settled ? null : el('p', { class: 'decide-next' }, el('strong', { text: 'Recommended' }), ` ${brief.recommend}`),
     actions.some(Boolean) ? el('div', { class: 'decide-actions' }, actions) : null);
 }
 
@@ -2539,7 +2601,8 @@ function shiftNeedsSection(obligations) {
       const brief = briefOf(item, obligation, obligations);
       return row([
         el('a', { id: `needs-${item.case_id}`, class: 'row-title', href: caseHash(item.case_id), text: brief.question }),
-        el('p', { class: 'row-sub', text: `${caseTitle(item)} · owner ${item.owner_display_name}${item.status === 'open' ? '' : ' · case closed'}` }),
+        el('p', { class: 'row-sub', text: `${caseTitle(item)} · owner ${item.owner_display_name}${closedWords(brief)}` }),
+        foundLine(brief),
         el('p', { class: 'row-line', text: nextStep(item, obligation, protection) }),
       ], [severityNode(item, `needs-${item.case_id}`), el('span', { class: `pill ${need.rank === 0 ? 'danger' : 'warn'}`, text: need.label })]);
     }),
@@ -2551,11 +2614,21 @@ function shiftNeedsSection(obligations) {
   return node;
 }
 
+const closedWords = ({ closed, closure }) => (!closed ? '' : closure ? ` · ${resolvedAs(closure).toLowerCase()} by ${closure.actor_label}` : ' · case closed');
+
+// One line per case, so the newest finding is seen before the case is opened.
+function foundLine({ findings, obligation }) {
+  if (!obligation || (findings && !findings.length)) return null;
+  if (!findings) return el('p', { class: 'row-line', text: "Findings by people couldn't be read." });
+  const [{ authored_by_label: by, subject, uncertainty }] = findings;
+  return el('p', { class: 'row-line clamp', title: `${subject} Not sure about: ${uncertainty}`, text: `${by} found: ${clip(subject, 160)} Not sure about: ${clip(uncertainty, 160)}` });
+}
+
 function decisionCard({ item, obligation }, all) {
   const brief = briefOf(item, obligation, all);
   const lead = brief.next.tab === 'actions';
   return decisionBlock(brief, { spot: `needs-${item.case_id}`, heading: 'h3',
-    line: el('span', { class: 'decide-id', text: `${caseTitle(item)} · owner ${item.owner_display_name}${item.status === 'open' ? '' : ' · case closed'}` }),
+    line: el('span', { class: 'decide-id', text: `${caseTitle(item)} · owner ${item.owner_display_name}${brief.closed ? ' · case closed' : ''}` }),
     actions: [
       el('a', { id: `needs-${item.case_id}`, class: 'button', href: caseHash(item.case_id, lead ? brief.next : {}), text: lead ? brief.next.text : 'Open case' }),
       lead ? el('a', { id: `needs-open-${item.case_id}`, class: 'button secondary', href: caseHash(item.case_id), text: 'Open case' })
@@ -3404,6 +3477,7 @@ const SEEN_LIMIT = 5000;
 const RECORDS_LISTED = 20;
 const VISITS_KEY = 'ares.visits.v1';
 const VISIT_KEY = 'ares.visit.v1';
+const JOINED_VISIT = 'ares.visit.joined.v1';
 const PERSON_KEY = 'ares.person.v1';
 const NEEDS_BEHIND = 'New items need you. Refresh to list them.';
 
@@ -3465,6 +3539,15 @@ function tabVisit(id) {
   } catch { return null; }
 }
 
+// The visit this tab joined because another tab already had it open. It can be
+// older than the sign-in, so the page says where it began.
+function joinedVisit(id) {
+  try {
+    if (id) sessionStorage.setItem(JOINED_VISIT, id);
+    return sessionStorage.getItem(JOINED_VISIT);
+  } catch { return null; }
+}
+
 // A visit lasts until sign-out, the end of the session, or the last tab
 // closing. Every open tab holds a shared lock, which is how a new tab knows.
 async function startVisit() {
@@ -3478,8 +3561,10 @@ async function startVisit() {
     if (navigator.locks) {
       try { open = (await navigator.locks.query()).held.some((entry) => entry.name === lock); } catch { /* Only this tab is known. */ }
     }
+    let began = false;
     const kept = changeVisits((data) => {
       if (data.visit && !data.visit.ended && (open || data.visit.id === mine)) return;
+      began = true;
       data.visit = { id: requestId(), startedAt: serverNow(), prior: data.lastActive };
       data.lastActive = serverNow();
     });
@@ -3489,6 +3574,7 @@ async function startVisit() {
     arrivals.floor = kept.floor;
     arrivals.gap = kept.gap;
     for (const key of kept.seen) arrivals.seen.add(key);
+    if (!began && kept.visit.id !== mine) joinedVisit(kept.visit.id);
     tabVisit(kept.visit.id);
     if (navigator.locks && !arrivals.holding) {
       arrivals.holding = true;
@@ -3590,14 +3676,15 @@ function intervalText() {
   if (!visit || (visit.handoffAt === undefined && !arrivals.handoffFailed)) return 'Checking when you were last here.';
   const at = (time) => formatTime(new Date(time).toISOString());
   const { prior, handoffAt } = visit;
-  const started = `This visit started ${at(visit.startedAt)}.`;
+  const where = joinedVisit() === visit.id ? ' in another ARES tab' : '';
+  const started = `This visit started ${at(visit.startedAt)}${where}.`;
   const recordsFrom = (arrivals.floor || arrivals.shownFloor || {}).records;
   const missing = arrivals.handoffFailed ? " Handoffs couldn't be checked." : '';
   if (handoffAt && handoffAt >= (prior || 0)) return `Since you acknowledged a handoff, ${at(handoffAt)}. ${started}${prior ? '' : ` It is your first in this browser.${recordsFrom ? ` It covers unclaimed records since ${formatTime(recordsFrom)}.` : ''}`}`;
   if (prior) return `Since your last visit in this browser, which ended ${at(prior)}. ${started}${missing}`;
   const floor = arrivals.floor || arrivals.shownFloor;
   const from = floor ? [floor.cases ? `cases since ${formatTime(floor.cases)}` : '', floor.records ? `unclaimed records since ${formatTime(floor.records)}` : ''].filter(Boolean).join(' and ') : '';
-  return `First visit in this browser, started ${at(visit.startedAt)}.${from ? ` It covers ${from}.` : ''}${missing}`;
+  return `First visit in this browser, started ${at(visit.startedAt)}${where}.${from ? ` It covers ${from}.` : ''}${missing}`;
 }
 
 // Unseen work from before this visit's interval began is carried over, not new.
@@ -7476,6 +7563,11 @@ async function readLinks(record) {
   return (result && result.ok && linksIn(result.data).get(record.ref)) || null;
 }
 
+// Who cited a record in one case. Null means the answer didn't say.
+const citationsIn = (item) => (Array.isArray(item.citations) && item.citations.length ? item.citations : null);
+// Every finding there that cites the record has been corrected since.
+const onlyCorrected = (item) => Boolean(citationsIn(item)) && citationsIn(item).every((entry) => entry.source === 'analyst' && entry.standing === false);
+
 function caseLabel(record, cases, links) {
   const { own: listed, related } = casesForRecord(record, cases || []);
   const own = listed.length ? listed : links ? links.opened_from : [];
@@ -7485,7 +7577,8 @@ function caseLabel(record, cases, links) {
     return { label: open ? 'Open case' : 'Resolved', tone: '', under: own.length > 1 ? `${own.length} cases` : own[0].owner_display_name };
   }
   const cited = links ? links.cited_by.length : 0;
-  return { label: 'No case', tone: '', under: cited ? `Cited by ${cited} ${cited === 1 ? 'case' : 'cases'}` : !links ? 'Cited: unknown' : related.length ? `${related.length} on this item` : '' };
+  const current = links ? links.cited_by.filter((item) => !onlyCorrected(item)).length : 0;
+  return { label: 'No case', tone: '', under: current ? `Cited by ${current} ${current === 1 ? 'case' : 'cases'}` : cited ? 'Citation corrected' : !links ? 'Cited: unknown' : related.length ? `${related.length} on this item` : '' };
 }
 
 function shortTime(iso) {
@@ -7574,12 +7667,36 @@ async function readRecord(ref, listed, tied = true) {
   } catch { return { failed: 'record' }; }
 }
 
+const CITATIONS_SHOWN = 4;
+
+// Each citation keeps its own author. A corrected finding stays listed and says so,
+// and standing findings come first.
+function citationLines(item) {
+  const list = citationsIn(item);
+  if (!list) return el('p', { class: 'row-sub', text: "Who cited it couldn't be read." });
+  const person = (entry) => entry.source === 'analyst';
+  const line = (entry) => {
+    const when = formatTime(entry.recorded_at) || 'time not recorded';
+    if (entry.source === 'zoltra') return el('li', { class: 'citation' }, el('p', {}, `Zoltra${entry.defender_label ? ` (${entry.defender_label})` : ''}, `, el('a', { id: `cite-${item.case_id}-${entry.output_id || ''}-${entry.turn_id}`, class: 'link', href: caseHash(item.case_id, { tab: 'timeline' }), text: 'in a review' }), `. ${when}`));
+    if (!person(entry)) return el('li', { class: 'citation' }, el('p', { text: `Author not recognized. ${when}` }));
+    const old = entry.standing === false;
+    return el('li', { class: `citation${old ? ' old' : ''}` },
+      el('p', { class: 'clamp', title: entry.subject }, old ? el('strong', { text: 'Corrected since. ' }) : null, el('a', { id: `cite-${item.case_id}-${entry.finding_id}`, class: 'link', href: caseHash(item.case_id, { tab: 'timeline', at: `event-finding-${entry.finding_id}` }), text: entry.subject })),
+      el('p', { class: 'row-sub', text: `${entry.authored_by_label}, ${when}. ${capitalize(plainText(entry.severity))} severity${old ? ' at the time' : ''}` }),
+      old ? null : el('p', { class: 'row-sub clamp', title: entry.uncertainty, text: `Not sure about: ${entry.uncertainty}` }));
+  };
+  const order = [...list.filter((entry) => person(entry) && entry.standing !== false), ...list.filter((entry) => !person(entry)), ...list.filter((entry) => person(entry) && entry.standing === false)];
+  const rest = order.slice(CITATIONS_SHOWN);
+  return [el('ul', { class: 'citations' }, order.slice(0, CITATIONS_SHOWN).map(line)),
+    rest.length ? el('details', { class: 'citations-rest' }, el('summary', { id: `cite-more-${item.case_id}`, text: `Show ${rest.length} more` }), el('ul', { class: 'citations' }, rest.map(line))) : null];
+}
+
 function caseLine(item, records, record, id = 'linked') {
   // A case about another item or source says which one.
   const about = sameItem(item.scope, record.subject) ? '' : `, about ${item.scope.native_invoice_id} from ${item.scope.source}`;
   return el('li', {},
     el('a', { id: `${id}-${item.case_id}`, class: 'link mono', href: `#/cases/${encodeURIComponent(item.case_id)}`, text: item.case_id.slice(0, 8), 'aria-label': `Open case ${item.case_id.slice(0, 8)}` }),
-    ` ${item.status === 'open' ? 'open' : 'resolved'}, owner ${item.owner_display_name}, opened ${formatTime(item.opened_at)}${about} `, typeMark(caseType(item, records)));
+    ` ${item.status === 'open' ? 'open' : 'resolved'}, owner ${item.owner_display_name}, opened ${formatTime(item.opened_at)}${about} `, typeMark(caseType(item, records)), id === 'cited' ? citationLines(item) : null);
 }
 
 function recordPreview(detail) {
@@ -8780,7 +8897,8 @@ function preparedBrief(item, all) {
     unknowns: fitField((size, trim, cut) => [
       simulated === null ? "ARES couldn't tell if this case is simulated." : null,
       ...brief.unknown,
-      findings ? (findings.length ? null : 'No person has recorded a finding.') : "Findings by people couldn't be read. Look in the case timeline.",
+      findings ? (findings.length ? null : 'No person has recorded a finding.') : "Findings by people couldn't be read in full. Look in the case timeline.",
+      ...(findings ? [] : (brief.doubts || []).map((text) => trim(text, Math.max(size.room, 120)))),
       recordedChecks(item.case_id) ? null : "Checks already handed over couldn't be read. Look under Recorded handoffs.",
       silent || null,
       ...doubtLines(item, size, trim, cut)]),

@@ -1047,3 +1047,26 @@ test('Refresh reads the counts, a late older answer never replaces them, and an 
   assert.equal(at.strip(), '2 need you');
   assert.match(source, /getElementById\('refresh'\)\.addEventListener\('click', refreshAll\)/);
 });
+
+test('a redraw hands each text box its selection back without taking focus, and leaves changed text alone', () => {
+  type Box = { id: string; value: string; selectionStart: number | null; selectionEnd: number | null; selectionDirection: string; setSelectionRange: (...range: [number, number, string]) => void };
+  const set: string[] = [];
+  const box = (id: string, value: string, start: number | null, end = start): Box => ({ id, value, selectionStart: start, selectionEnd: end, selectionDirection: 'backward',
+    setSelectionRange(from, to, way) { set.push(id); this.selectionStart = from; this.selectionEnd = to; this.selectionDirection = way; },
+    focus() { assert.fail('focus stays where it is'); } } as Box);
+  let boxes = [box('why', 'Finance released this hold', 8, 16), box('title', 'Same', 4), box('observed', 'old words', 0, 3), box('tick', 'on', null), box('gone', 'text', 1, 2), box('', 'no name', 1, 2)];
+  const root = { querySelectorAll: () => boxes, querySelector: (key: string) => boxes.find((item) => `#${item.id}` === key) ?? null };
+  const { keepSelections } = take(['keepSelections'], { focusKey: (node: Box) => (node.id ? `#${node.id}` : null) });
+  const reselect = keepSelections!(root) as unknown as () => void;
+  // What a redraw leaves: new boxes with the cursor at the end.
+  boxes = [box('why', 'Finance released this hold', 26), box('title', 'Same', 4), box('observed', 'new words', 9), box('tick', 'on', null)];
+  reselect();
+  assert.deepEqual([boxes[0]!.selectionStart, boxes[0]!.selectionEnd, boxes[0]!.selectionDirection], [8, 16, 'backward']);
+  assert.deepEqual([boxes[2]!.selectionStart, boxes[2]!.selectionEnd], [9, 9], 'other words are never marked');
+  assert.deepEqual(set, ['why'], 'a box that is already right is not touched');
+  assert.match(source, /event\.key === 'Tab'[^\n]*#view :is\(textarea, input\)[^\n]*scrollIntoView\(\{ block: 'nearest' \}\)/, 'a box reached with Tab is not left behind the tabs');
+  for (const name of ['rerender', 'drawFindings', 'drawHandoffForm']) {
+    const body = source.slice(source.indexOf(`function ${name}(`)).split('\n}\n')[0]!;
+    assert.match(body, /keepSelections\([\s\S]*replaceChildren\([\s\S]*reselect\(\)/, name);
+  }
+});

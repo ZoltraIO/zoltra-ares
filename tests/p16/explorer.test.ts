@@ -8,10 +8,10 @@ import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import {
-  assertDelegatedExportCandidateClean, buildDelegatedExportCandidateBundle,
+  assertDelegatedExportCandidateClean, assertExplorerBundleClean, buildDelegatedExportCandidateBundle,
   checkDelegatedExportCandidate,
   serializeDelegatedExportCandidateJson, serializeDelegatedExportCandidateScript,
-  type DelegatedExportCandidateBundle, type DelegatedExportCandidateFacts,
+  type DelegatedExportCandidateBundle, type DelegatedExportCandidateFacts, type ExplorerBundle,
 } from '../../apps/explorer/bundle.js';
 import {
   APPROVED_DELEGATED_EXPORT_KIND, APPROVED_DELEGATED_GATE_STATUS,
@@ -922,7 +922,7 @@ test('P16 delegated export candidate: scrubs mapped values and rejects unmapped 
   );
   expectReject(
     (facts) => { facts.action.purpose = 'Marked ticket-7 for follow-up.'; },
-    /live token remains: ticket-/,
+    /a live token remains/,
   );
   expectReject(
     (facts) => { facts.action.purpose = 'Claim approved_frozen_case for this candidate.'; },
@@ -941,14 +941,19 @@ test('P16 delegated export candidate: scrubs mapped values and rejects unmapped 
   }));
   const facts = fixtureFacts();
   facts.action.purpose = 'Uses hidden-hosted-token in the note.';
+  let hiddenTokenError = '';
   assert.throws(
     () => buildDelegatedExportCandidateBundle(facts, {
       exportedAt: EXPORTED_AT,
       aliases: ALIASES,
       liveTokens: [...RAW_TOKENS, 'hidden-hosted-token'],
     }),
-    /live token remains: hidden-hosted-token/,
+    (error: unknown) => {
+      hiddenTokenError = error instanceof Error ? error.message : String(error);
+      return /a live token remains/.test(hiddenTokenError);
+    },
   );
+  assert.equal(hiddenTokenError.includes('hidden-hosted-token'), false, 'error must not echo the matched token');
 
   // Direct cleanliness assertion rejects a tampered bundle header or text.
   const headerTampered = fixtureBundle();
@@ -1221,7 +1226,12 @@ test('P16 delegated export candidate: header stays unapproved and rejects an edi
   assert.doesNotThrow(() => checkDelegatedExportCandidate(JSON.parse(serializeDelegatedExportCandidateJson(bundle)), RAW_TOKENS));
   const rawLeak = structuredClone(bundle);
   rawLeak.action.purpose = 'Mentions copperline directly.';
-  assert.throws(() => checkDelegatedExportCandidate(rawLeak, RAW_TOKENS), /live token remains: copperline/);
+  let rawLeakMessage = '';
+  assert.throws(() => checkDelegatedExportCandidate(rawLeak, RAW_TOKENS), (error: unknown) => {
+    rawLeakMessage = error instanceof Error ? error.message : String(error);
+    return /a live token remains/.test(rawLeakMessage);
+  });
+  assert.equal(rawLeakMessage.includes('copperline'), false, 'error must not echo the matched token');
 
   const edited = (change: (copy: DelegatedExportCandidateBundle) => void): unknown => {
     const copy = structuredClone(fixtureBundle());
@@ -1430,10 +1440,23 @@ test('P16 approved delegated export: missing approval or another decision preven
     assert.throws(() => build({ ...fixture.approval, candidate_sha256: sha }),
       /candidate_sha256 must be 64 lowercase hex characters|does not match the exact redacted candidate artifact/);
   }
-  assert.throws(() => build({ ...fixture.approval, approved_at: 'not-a-time' }),
-    /approved_at must be a valid time/);
-  assert.throws(() => build({ ...fixture.approval, approved_at: '2026-12-27T00:30:00Z' }),
-    /approval must not predate the candidate export/);
+  for (const badTime of [
+    'not-a-time', '', '2026-12-27T02:00:00', '2026-12-27T02:00:00+00:00', '2026-12-27 02:00:00Z',
+    '2026-12-27T02:00:00z', '2026-12-27T02:00Z', 'Dec 29, 2026', '12/29/2026', '2026-12-27T02:00:00.1234Z',
+    '2026-02-30T02:00:00Z', '2025-02-29T02:00:00Z', '2026-13-01T02:00:00Z', '2026-12-32T02:00:00Z',
+    '2026-12-27T24:00:00Z', '2026-12-27T02:60:00Z', '2026-12-27T02:00:60Z', 1700000000000,
+  ]) {
+    assert.throws(() => build({ ...fixture.approval, approved_at: badTime }),
+      /approved_at must be a valid UTC timestamp/, String(badTime));
+  }
+  for (const early of ['2026-12-27T00:30:00Z', '2026-12-27T00:59:59.999Z', '2026-12-26T23:59:59Z']) {
+    assert.throws(() => build({ ...fixture.approval, approved_at: early }),
+      /approval must not predate the candidate export/);
+  }
+  // The exact export time and later UTC timestamps (including a leap day) are accepted.
+  assert.doesNotThrow(() => build({ ...fixture.approval, approved_at: EXPORTED_AT }));
+  assert.doesNotThrow(() => build({ ...fixture.approval, approved_at: '2026-12-27T01:00:00.000Z' }));
+  assert.doesNotThrow(() => build({ ...fixture.approval, approved_at: '2028-02-29T02:00:00Z' }));
   for (const by of ['', '   ', null, 7]) {
     assert.throws(() => build({ ...fixture.approval, approved_by: by }),
       /approved_by must be a non-empty label/);
@@ -1479,7 +1502,7 @@ test('P16 approved delegated export: missing approval or another decision preven
     [(copy) => { (copy.frozen as { publication_allowed: boolean }).publication_allowed = false; }, /non-publication claim remains/],
     [(copy) => { (copy.frozen as { gate_status: string }).gate_status = 'OPEN'; }, /gate status other than approved for publication remains/],
     [(copy) => { copy.provenance.publication_approval = 'none_recorded' as 'approved'; }, /publication approval other than approved remains/],
-    [(copy) => { copy.action.purpose = 'Mentions copperline directly.'; }, /live token remains: copperline/],
+    [(copy) => { copy.action.purpose = 'Mentions copperline directly.'; }, /a live token remains/],
     [(copy) => { copy.action.purpose = 'Mail x@y.test for details.'; }, /an email address remains/],
     [(copy) => { copy.action.purpose = 'Uses act-raw1 as the record.'; }, /an action identifier remains/],
     [(copy) => { copy.action.purpose = 'Claim approved_frozen_case for this export.'; }, /a human fixture claim remains/],
@@ -1488,6 +1511,21 @@ test('P16 approved delegated export: missing approval or another decision preven
   ];
   for (const [change, pattern] of dirtyCases) {
     assert.throws(() => assertApprovedDelegatedFrozenExportClean(dirty(change), RAW_TOKENS), pattern);
+  }
+
+  // Refusal text names a generic reason and never echoes the matched value.
+  for (const [purpose, tokens, secret] of [
+    ['Mentions copperline directly.', RAW_TOKENS, 'copperline'],
+    ['Uses hidden-approved-token in the note.', [...RAW_TOKENS, 'hidden-approved-token'], 'hidden-approved-token'],
+    [`Mentions ${RAW.lab} directly.`, RAW_TOKENS, RAW.lab],
+  ] as Array<[string, string[], string]>) {
+    const echoDirty = dirty((copy) => { copy.action.purpose = purpose; });
+    let echoMessage = '';
+    assert.throws(() => assertApprovedDelegatedFrozenExportClean(echoDirty, tokens), (error: unknown) => {
+      echoMessage = error instanceof Error ? error.message : String(error);
+      return /a live token remains/.test(echoMessage);
+    });
+    assert.equal(echoMessage.includes(secret), false, `refusal must not echo ${secret}`);
   }
 });
 
@@ -1531,8 +1569,12 @@ test('P16 approved delegated export: changed or unbuildable candidate content pr
     ...fixture.approval,
     candidate_sha256: createHash('sha256').update(leakyJson, 'utf8').digest('hex'),
   };
-  assert.throws(() => build(leakyJson, leakyApproval),
-    /candidate artifact is not valid:.*live token remains: copperline/);
+  let leakyCandidateMessage = '';
+  assert.throws(() => build(leakyJson, leakyApproval), (error: unknown) => {
+    leakyCandidateMessage = error instanceof Error ? error.message : String(error);
+    return /candidate artifact is not valid:.*a live token remains/.test(leakyCandidateMessage);
+  });
+  assert.equal(leakyCandidateMessage.includes('copperline'), false, 'candidate error must not echo the matched token');
   const claim = structuredClone(fixture.candidate);
   (claim.frozen as { approval_status: string }).approval_status = 'approved';
   const claimJson = serializeDelegatedExportCandidateJson(claim);
@@ -1638,8 +1680,47 @@ test('P16 approved delegated export: public export path refuses without matching
   );
   await assertUntouched();
 
+  // A changed candidate that still leaks a caller-supplied token is refused
+  // without echoing the matched value or writing either output file.
+  const leaky = structuredClone(fixture.candidate);
+  leaky.action.purpose = `Mentions ${RAW.lab} directly.`;
+  const leakyJson = serializeDelegatedExportCandidateJson(leaky);
+  const leakyApproval = {
+    ...fixture.approval,
+    candidate_sha256: createHash('sha256').update(leakyJson, 'utf8').digest('hex'),
+  };
+  await writeFile(candidatePath, leakyJson, 'utf8');
+  await writeFile(approvalPath, JSON.stringify(leakyApproval), 'utf8');
+  let leakyExportError = '';
+  await assert.rejects(
+    () => exportApprovedDelegatedExplorer({ candidatePath, approvalPath, outDir: outUrl, liveTokens: RAW_TOKENS }),
+    (error: unknown) => {
+      leakyExportError = error instanceof Error ? error.message : String(error);
+      return /a live token remains/.test(leakyExportError);
+    },
+  );
+  assert.equal(leakyExportError.includes(RAW.lab), false, 'export refusal must not echo the matched token');
+  await assertUntouched();
+
+  // An approval time that is malformed, impossible or predating the export is
+  // refused before either snapshot file is written.
+  await writeFile(candidatePath, fixture.candidateJson, 'utf8');
+  for (const [badTime, pattern] of [
+    ['2026-12-27T02:00:00', /approved_at must be a valid UTC timestamp/],
+    ['2026-02-30T02:00:00Z', /approved_at must be a valid UTC timestamp/],
+    ['2026-12-27T00:30:00Z', /approval must not predate the candidate export/],
+  ] as Array<[string, RegExp]>) {
+    await writeFile(approvalPath, JSON.stringify({ ...fixture.approval, approved_at: badTime }), 'utf8');
+    await assert.rejects(
+      () => exportApprovedDelegatedExplorer({ candidatePath, approvalPath, outDir: outUrl }),
+      pattern,
+    );
+    await assertUntouched();
+  }
+
   // Valid approval for the exact candidate bytes writes both public files.
   await writeFile(candidatePath, fixture.candidateJson, 'utf8');
+  await writeFile(approvalPath, JSON.stringify(fixture.approval), 'utf8');
   await resetOut();
   const result = await exportApprovedDelegatedExplorer({
     candidatePath, approvalPath, outDir: outUrl, liveTokens: RAW_TOKENS,
@@ -1738,6 +1819,21 @@ test('P16 approved delegated export: command-line public path refuses bad input 
   assert.match(missing.stderr, /publication approval record is required/);
   await assertSeeded(outGuard);
 
+  // An approval time that is impossible or predates the export refuses before writing.
+  for (const [badTime, pattern] of [
+    ['2026-02-30T02:00:00Z', /approved_at must be a valid UTC timestamp/],
+    ['2026-12-27T00:30:00Z', /approval must not predate the candidate export/],
+  ] as Array<[string, RegExp]>) {
+    await writeFile(approvalPath, JSON.stringify({ ...fixture.approval, approved_at: badTime }), 'utf8');
+    const badDate = await runCli([
+      '--approved', '--candidate', candidatePath, '--approval', approvalPath, '--out', outGuard,
+    ]);
+    assert.equal(badDate.code, 1);
+    assert.match(badDate.stderr, pattern);
+    await assertSeeded(outGuard);
+  }
+  await writeFile(approvalPath, JSON.stringify(fixture.approval), 'utf8');
+
   // Changed candidate content after approval: refused, no file touched.
   await writeFile(candidatePath, `${fixture.candidateJson}\n`, 'utf8');
   const changed = await runCli([
@@ -1762,13 +1858,38 @@ test('P16 approved delegated export: command-line public path refuses bad input 
     '--out', outGuard, '--live-tokens', tokensPath,
   ]);
   assert.equal(leakyRun.code, 1);
-  assert.match(leakyRun.stderr, new RegExp(`live token remains: ${RAW.lab}`));
+  assert.match(leakyRun.stderr, /a live token remains/);
+  assert.equal(leakyRun.stderr.includes(RAW.lab), false, 'CLI stderr must not echo the matched token');
+  for (const token of RAW_TOKENS) {
+    assert.equal(leakyRun.stderr.includes(token), false, `CLI stderr must not echo ${token}`);
+  }
   await assertSeeded(outGuard);
 
   // Missing required arguments: usage on stderr, non-zero exit.
   const usage = await runCli(['--approved']);
   assert.equal(usage.code, 1);
   assert.match(usage.stderr, /Usage: node dist\/apps\/explorer\/export\.js --approved/);
+});
+
+test('P16 explorer cleanliness: matched private values stay out of errors', async () => {
+  const snapshot = JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8')) as ExplorerBundle;
+  const forbidden = structuredClone(snapshot);
+  forbidden.handoff.notes = 'Handoff mentions copperline and ticket-PI-9 by name.';
+  assert.throws(() => assertExplorerBundleClean(forbidden, []), (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    assert.match(message, /explorer bundle is not clean: a live token remains/);
+    assert.equal(message.includes('copperline'), false);
+    assert.equal(message.includes('ticket-'), false);
+    return true;
+  });
+  const tokenLeak = structuredClone(snapshot);
+  tokenLeak.handoff.notes = 'Uses hidden-explorer-token in the note.';
+  assert.throws(() => assertExplorerBundleClean(tokenLeak, ['hidden-explorer-token']), (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    assert.match(message, /explorer bundle is not clean: a live token remains/);
+    assert.equal(message.includes('hidden-explorer-token'), false);
+    return true;
+  });
 });
 
 test('P16 approved delegated export: stays off public routes and carries no hosted case facts', async () => {

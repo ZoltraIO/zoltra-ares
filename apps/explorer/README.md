@@ -45,7 +45,7 @@ All text is inserted as DOM text nodes, never as markup. Long identifiers wrap i
   "kind": "delegated_export_publication_approval",
   "decision": "approved",
   "candidate_sha256": "<64 lowercase hex characters of the exact candidate artifact bytes>",
-  "approved_at": "<ISO time not before the candidate export>",
+  "approved_at": "<UTC time YYYY-MM-DDTHH:MM:SS[.sss]Z not before the candidate export>",
   "approved_by": "<non-empty label>"
 }
 ```
@@ -59,7 +59,7 @@ npm run build
 node dist/apps/explorer/export.js --approved --candidate <file outside this repository> --approval <file outside this repository> [--out <directory>] [--live-tokens <file outside this repository>]
 ```
 
-A missing approval record, a decision other than `approved`, a different `candidate_sha256`, a reformatted or non-canonical candidate, a candidate that does not rebuild from its own facts, or a candidate, approval or live-token list inside this repository stops the export before either snapshot file is written. The optional live-token file has one private token per line and is checked the same way as the candidate's live-token list. The repository's committed `snapshot.json` and `snapshot.js` stay the approved human example until a real approved export is published; no candidate artifact or approval record is included here. The current public page and candidate page still need a reviewed change before they can render the approved kind.
+A missing approval record, a decision other than `approved`, a different `candidate_sha256`, an `approved_at` that is not a real UTC timestamp or predates the candidate export, a reformatted or non-canonical candidate, a candidate that does not rebuild from its own facts, or a candidate, approval or live-token list inside this repository stops the export before either snapshot file is written. Refusals name a generic reason and never echo a matched private token. The optional live-token file has one private token per line and is checked the same way as the candidate's live-token list. The repository's committed `snapshot.json` and `snapshot.js` stay the approved human example until a real approved export is published; no candidate artifact or approval record is included here. The current public page and candidate page still need a reviewed change before they can render the approved kind.
 
 ## Limits
 

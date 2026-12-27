@@ -92,20 +92,48 @@ function cleanlinessProblems(json: string, liveTokens: string[]): string[] {
     const regex = token.length === 36
       ? new RegExp(escapeRegExp(token), 'i')
       : new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(token)}(?![A-Za-z0-9_-])`, 'i');
-    if (regex.test(json)) problems.push(`live token remains: ${token}`);
+    if (regex.test(json)) problems.push('a live token remains');
   }
   for (const forbidden of ['analyst', 'admin', 'viewer', 'copperline', 'org-a', 'billing-clerk',
     'fixture-finance', 'fixture-billing-reader', 'fixture-support', 'fixture-maker', 'ticket-', 'approval-PI-']) {
     const regex = forbidden.endsWith('-')
       ? new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(forbidden)}`, 'i')
       : new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(forbidden)}(?![A-Za-z0-9_-])`, 'i');
-    if (regex.test(json)) problems.push(`live token remains: ${forbidden}`);
+    if (regex.test(json)) problems.push('a live token remains');
   }
   return problems;
 }
 
 function sha256Hex(bytes: Uint8Array | string): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+// Approval and export times are UTC calendar timestamps: YYYY-MM-DDTHH:MM:SS[.sss]Z.
+// Date.parse alone accepts zone-less, non-ISO and rolled-over dates, so check
+// the shape and real calendar day before comparing.
+const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function utcTimestampMs(value: unknown, label: string): number {
+  if (typeof value !== 'string') reject(`${label} must be a valid UTC timestamp`);
+  const match = UTC_TIMESTAMP_PATTERN.exec(value);
+  if (!match) reject(`${label} must be a valid UTC timestamp`);
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const millis = match[7] ? Number(match[7].padEnd(3, '0')) : 0;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay = month === 2 && leap ? 29 : (MONTH_DAYS[month - 1] ?? 0);
+  if (month < 1 || month > 12 || day < 1 || day > maxDay || hour > 23 || minute > 59 || second > 59) {
+    reject(`${label} must be a valid UTC timestamp`);
+  }
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millis);
+  return date.getTime();
 }
 
 function candidateArtifactText(candidate: unknown): { text: string; sha256: string } {
@@ -139,10 +167,10 @@ function validateApproval(
   if (record.candidate_sha256 !== candidateSha256) {
     reject('approval candidate_sha256 does not match the exact redacted candidate artifact');
   }
-  if (typeof record.approved_at !== 'string' || Number.isNaN(Date.parse(record.approved_at))) {
-    reject('approval approved_at must be a valid time');
-  }
-  if (Date.parse(record.approved_at) < candidateExportedAtMs) {
+  const approvedAt = record.approved_at;
+  if (typeof approvedAt !== 'string') reject('approved_at must be a valid UTC timestamp');
+  const approvedAtMs = utcTimestampMs(approvedAt, 'approved_at');
+  if (approvedAtMs < candidateExportedAtMs) {
     reject('approval must not predate the candidate export');
   }
   if (typeof record.approved_by !== 'string' || record.approved_by.trim() === '') {
@@ -152,7 +180,7 @@ function validateApproval(
     kind: DELEGATED_EXPORT_APPROVAL_KIND,
     decision: 'approved',
     candidate_sha256: record.candidate_sha256,
-    approved_at: record.approved_at,
+    approved_at: approvedAt,
     approved_by: record.approved_by,
   };
 }
@@ -183,7 +211,8 @@ export function buildApprovedDelegatedFrozenExport(
   if (candidateBundle.limits.length !== 8) {
     reject('candidate artifact must keep its eight limits');
   }
-  const approval = validateApproval(approvalValue, sha256, Date.parse(candidateBundle.frozen.exported_at));
+  const candidateExportedAtMs = utcTimestampMs(candidateBundle.frozen.exported_at, 'candidate export time');
+  const approval = validateApproval(approvalValue, sha256, candidateExportedAtMs);
   const facts = {
     case: structuredClone(candidateBundle.case),
     evidence: structuredClone(candidateBundle.evidence),

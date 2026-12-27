@@ -432,14 +432,14 @@ function cleanlinessProblems(json: string, liveTokens: string[]): string[] {
     const regex = token.length === 36
       ? new RegExp(escapeRegExp(token), 'i')
       : new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(token)}(?![A-Za-z0-9_-])`, 'i');
-    if (regex.test(json)) problems.push(`live token remains: ${token}`);
+    if (regex.test(json)) problems.push('a live token remains');
   }
   for (const forbidden of ['analyst', 'admin', 'viewer', 'copperline', 'org-a', 'billing-clerk',
     'fixture-finance', 'fixture-billing-reader', 'fixture-support', 'fixture-maker', 'ticket-', 'approval-PI-']) {
     const regex = forbidden.endsWith('-')
       ? new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(forbidden)}`, 'i')
       : new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(forbidden)}(?![A-Za-z0-9_-])`, 'i');
-    if (regex.test(json)) problems.push(`live token remains: ${forbidden}`);
+    if (regex.test(json)) problems.push('a live token remains');
   }
   return problems;
 }

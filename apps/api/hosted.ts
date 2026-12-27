@@ -942,6 +942,16 @@ type SearchSourceFreshnessEntry = {
   source: string; collected: boolean; state: SearchSourceState;
   source_read_at: string | null; stale: boolean;
   last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
+  last_failure_at: string | null; last_failure_reason: string | null;
+};
+type SearchCaseLink = {
+  case_id: string; revision: number; owner: string; status: 'open' | 'resolved';
+  scope: { org_id: string; source: string; native_invoice_id: string };
+  evidence_refs: string[]; outstanding_action_ids: string[]; opened_at: string;
+  owner_display_name: string; simulated: boolean | null;
+};
+type SearchObservationCaseLinks = {
+  ref: string; opened_from: SearchCaseLink[]; cited_by: SearchCaseLink[];
 };
 type SearchWorkerFreshness = {
   last_run_at: string | null; last_result: SearchWorkerResult | null;
@@ -959,10 +969,14 @@ type SearchSourceFreshness = {
 // last_event_at is the newest stored observation arrival for the source;
 // last_attempt_at is the newest stored successful read or reported failed
 // connector attempt, and last_error is only the closed safe reason code from
-// that failed attempt when it is newer than the last successful read. worker
-// carries the stored hosted worker tick record (last_run_at / last_result), or
-// nulls when none is stored. Missing records stay null rather than being
-// inferred. Sources named
+// that failed attempt when it is newer than the last successful read.
+// last_failure_at and last_failure_reason always carry the source's latest
+// stored failure row (time and closed safe reason code) even after a later
+// successful read clears last_error, so a recovered source's latest outage
+// remains visible; both are null when no failure row is stored for this lab and
+// source. worker carries the stored hosted worker tick record (last_run_at /
+// last_result), or nulls when none is stored. Missing records stay null rather
+// than being inferred. Sources named
 // only by the request are kept so an empty result can be told apart from a
 // source the lab does not collect.
 async function searchSourceFreshness(
@@ -977,6 +991,7 @@ async function searchSourceFreshness(
     [labId]);
   const reads = await pool.query<{
     source: string; read_at: Date | null; last_attempt_at: Date | null; last_error: string | null;
+    last_failure_at: Date | null; last_failure_reason: string | null;
   }>(`
     SELECT COALESCE(r.source, f.source) AS source,
            r.read_at,
@@ -988,7 +1003,9 @@ async function searchSourceFreshness(
            CASE
              WHEN f.attempted_at IS NOT NULL AND (r.read_at IS NULL OR f.attempted_at > r.read_at)
              THEN f.reason ELSE NULL
-           END AS last_error
+           END AS last_error,
+           f.attempted_at AS last_failure_at,
+           f.reason AS last_failure_reason
     FROM (SELECT source, read_at FROM hosted_source_reads WHERE lab_id=$1) r
     FULL OUTER JOIN (SELECT source, attempted_at, reason FROM hosted_source_failures WHERE lab_id=$1) f
       ON r.source = f.source`, [labId]);
@@ -1016,6 +1033,7 @@ async function searchSourceFreshness(
         return {
           source, collected: false, state: 'unavailable', source_read_at: null, stale: false,
           last_event_at: null, last_attempt_at: null, last_error: null,
+          last_failure_at: null, last_failure_reason: null,
         };
       }
       const read = confirmed.get(source);
@@ -1023,10 +1041,13 @@ async function searchSourceFreshness(
       const lastEventAt = events.get(source)?.toISOString() ?? null;
       const lastAttemptAt = read?.last_attempt_at?.toISOString() ?? null;
       const lastError = read?.last_error ?? null;
+      const lastFailureAt = read?.last_failure_at?.toISOString() ?? null;
+      const lastFailureReason = read?.last_failure_reason ?? null;
       if (!readAt) {
         return {
           source, collected: true, state: 'unknown', source_read_at: null, stale: false,
           last_event_at: lastEventAt, last_attempt_at: lastAttemptAt, last_error: lastError,
+          last_failure_at: lastFailureAt, last_failure_reason: lastFailureReason,
         };
       }
       const sourceReadAt = readAt.toISOString();
@@ -1035,6 +1056,7 @@ async function searchSourceFreshness(
         source, collected: true, state: stale ? 'stale' : 'fresh',
         source_read_at: sourceReadAt, stale,
         last_event_at: lastEventAt, last_attempt_at: lastAttemptAt, last_error: lastError,
+        last_failure_at: lastFailureAt, last_failure_reason: lastFailureReason,
       };
     });
   return { checked_at: nowIso, stale_after_seconds: staleAfterSeconds, worker, sources };
@@ -2246,6 +2268,99 @@ export async function createHostedApp(options: HostedAppOptions) {
       outstanding_action_ids: [],
       opened_at: row.opened_at.toISOString(),
     };
+  }
+
+  type ObservationCaseLinkRows = { opened_from: CaseRow[]; cited_by: CaseRow[] };
+
+  // Exact record-to-case links for the visible observations of one search page,
+  // strictly lab-scoped. opened_from holds cases whose immutable opening evidence
+  // ref (cases.evidence_ref) is exactly the record ref; a kind:"attach" change
+  // never makes a case opened from that record. cited_by holds cases whose
+  // shared observe-turn finding outputs cite the exact full record ref in
+  // evidence_refs. A finding belongs to the same cases the hosted obligations
+  // defender_findings projection assigns it to: it cites the case's opening
+  // evidence ref exactly, or its recorded subject org_id and native_invoice_id
+  // equal the case's recorded org and invoice. Only stored observe-turn result
+  // finding outputs are read, so private message turns and message outputs never
+  // create a link. Record invoice/subject similarity, message text and ref
+  // prefixes or substrings never link a record; both lists are independent and
+  // ordered by opened_at then case_id. Every requested ref gets an entry.
+  async function observationCaseLinkRows(
+    lab: string, refs: string[],
+  ): Promise<Map<string, ObservationCaseLinkRows>> {
+    const visible = new Set(refs);
+    const links = new Map<string, ObservationCaseLinkRows>();
+    for (const ref of visible) links.set(ref, { opened_from: [], cited_by: [] });
+    if (visible.size === 0) return links;
+    const { rows: allCases } = await options.pool.query<CaseRow>(`
+      SELECT c.case_id::text AS case_id, c.revision, c.owner, c.status, c.org_id, c.source,
+             c.native_invoice_id, c.evidence_ref::text AS evidence_ref,
+             src.record AS source_record,
+             COALESCE((SELECT array_agg(h.change->'input'->>'evidence_ref' ORDER BY h.revision)
+                       FROM case_changes h
+                       WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id
+                         AND h.change->'input'->>'kind'='attach'), '{}') AS attached_refs,
+             COALESCE((SELECT min(h.recorded_at) FROM case_changes h
+                       WHERE h.lab_id=c.lab_id AND h.case_id=c.case_id), clock_timestamp()) AS opened_at
+      FROM cases c
+      LEFT JOIN observations src ON src.lab_id=c.lab_id AND src.ref=c.evidence_ref
+      WHERE c.lab_id=$1
+      ORDER BY opened_at, c.case_id`, [lab]);
+    for (const row of allCases) {
+      if (!visible.has(row.evidence_ref)) continue;
+      links.get(row.evidence_ref)!.opened_from.push(row);
+    }
+    const { rows: turnRows } = await options.pool.query<{ result: unknown }>(`
+      SELECT t.result
+      FROM p06_defender_turns t
+      WHERE t.lab_id=$1 AND t.packet->>'kind'='observe' AND t.result IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(t.result->'outputs')='array' THEN t.result->'outputs' ELSE '[]'::jsonb END
+          ) AS output
+          WHERE output->>'type'='finding'
+            AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements_text(
+                CASE WHEN jsonb_typeof(output->'evidence_refs')='array'
+                     THEN output->'evidence_refs' ELSE '[]'::jsonb END
+              ) AS cited(ref)
+              WHERE cited.ref = ANY($2::text[])
+            )
+        )
+      ORDER BY t.turn_id`, [lab, [...visible]]);
+    const cited = new Map<string, Set<string>>();
+    for (const turn of turnRows) {
+      const result = turn.result && typeof turn.result === 'object'
+        ? turn.result as { outputs?: unknown } : null;
+      const outputs = Array.isArray(result?.outputs) ? result.outputs : [];
+      for (const raw of outputs) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const output = raw as { type?: unknown; evidence_refs?: unknown; subject?: unknown };
+        if (output.type !== 'finding' || !Array.isArray(output.evidence_refs)) continue;
+        const findingRefs = output.evidence_refs.filter((ref): ref is string => typeof ref === 'string');
+        const citedVisible = [...new Set(findingRefs.filter((ref) => visible.has(ref)))];
+        if (citedVisible.length === 0) continue;
+        const refSet = new Set(findingRefs);
+        const subject = output.subject && typeof output.subject === 'object' && !Array.isArray(output.subject)
+          ? output.subject as { org_id?: unknown; native_invoice_id?: unknown } : null;
+        const orgId = typeof subject?.org_id === 'string' ? subject.org_id : null;
+        const invoiceId = typeof subject?.native_invoice_id === 'string' ? subject.native_invoice_id : null;
+        const matched = allCases.filter((row) =>
+          refSet.has(row.evidence_ref) ||
+          (orgId !== null && invoiceId !== null && row.org_id === orgId && row.native_invoice_id === invoiceId));
+        if (matched.length === 0) continue;
+        for (const ref of citedVisible) {
+          const ids = cited.get(ref) ?? new Set<string>();
+          for (const row of matched) ids.add(row.case_id);
+          cited.set(ref, ids);
+        }
+      }
+    }
+    for (const [ref, ids] of cited) {
+      links.get(ref)!.cited_by = allCases.filter((row) => ids.has(row.case_id));
+    }
+    return links;
   }
 
   type AssessedSeverity = { assessed_severity: FindingSeverity | null; finding_id: string | null };
@@ -3606,9 +3721,33 @@ export async function createHostedApp(options: HostedAppOptions) {
         }
       }
 
-      const labels = await labelsFor(actor.labId, caseListRows.map((row) => row.owner));
       const sourceFreshness = await searchSourceFreshness(
         options.pool, actor.labId, scope, hostedNow(), freshness.stale_after_seconds);
+      const observationLinks = await observationCaseLinkRows(
+        actor.labId, pageRows.map((row) => row.ref));
+      const labelOwners = [...new Set([
+        ...caseListRows.map((row) => row.owner),
+        ...[...observationLinks.values()].flatMap((entry) =>
+          [...entry.opened_from, ...entry.cited_by].map((row) => row.owner)),
+      ])];
+      const allLabels = await labelsFor(actor.labId, labelOwners);
+      const labels: Record<string, string> = {};
+      for (const row of caseListRows) {
+        labels[row.owner] = allLabels[row.owner] ?? fallbackMemberLabel(row.owner);
+      }
+      const linkView = (row: CaseRow): SearchCaseLink => ({
+        ...caseView(row),
+        owner_display_name: allLabels[row.owner] ?? fallbackMemberLabel(row.owner),
+        simulated: simulatedSourceRecord(row.source_record),
+      });
+      const observationCaseLinks: SearchObservationCaseLinks[] = pageRows.map((row) => {
+        const entry = observationLinks.get(row.ref);
+        return {
+          ref: row.ref,
+          opened_from: (entry?.opened_from ?? []).map(linkView),
+          cited_by: (entry?.cited_by ?? []).map(linkView),
+        };
+      });
       return reply.header('Cache-Control', 'no-store').send({
         v: '1.0', lab_id: actor.labId,
         query: { q: scope.q, org_id: scope.org, source: scope.source, native_invoice_id: scope.item },
@@ -3627,10 +3766,8 @@ export async function createHostedApp(options: HostedAppOptions) {
         },
         count_cap: SEARCH_COUNT_CAP, buckets,
         observations: pageRows.map((row) => observeRow(row)),
-        cases: caseListRows.map((row) => ({
-          ...caseView(row), owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner),
-          simulated: simulatedSourceRecord(row.source_record),
-        })),
+        cases: caseListRows.map((row) => linkView(row)),
+        observation_case_links: observationCaseLinks,
         highlights: pageRows.slice(0, 5).map((row) => ({ kind: 'observation', id: row.ref, label: row.native_invoice_id })),
         labels,
       });

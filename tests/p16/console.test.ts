@@ -1151,3 +1151,40 @@ test('leaving by Tab keeps the place last used, and only on the page it was used
   assert.equal(left(null, {}, false), null, 'a box that is gone is no place');
   assert.equal(left(null, { usedPlace: null }), null);
 });
+
+test('a selection is saved from the box focus is leaving, however it leaves', () => {
+  class Box {
+    id = 'why'; selectionStart = 8; selectionEnd = 25;
+    closest() { return this; }
+    getAttribute() { return null; }
+  }
+  const setup = () => {
+    const on: Record<string, Array<(event: object) => void>> = {};
+    const saved: Array<{ focus: string; caret: number[] }> = [];
+    const box = new Box(); const link = {};
+    const view = { getAttribute: () => null, contains: (node: unknown) => node === box };
+    const document = { activeElement: box as unknown, getElementById: () => view, querySelector: () => null,
+      addEventListener: (name: string, listener: (event: object) => void) => { (on[name] ??= []).push(listener); } };
+    const timers: Array<() => void> = [];
+    const scope = take(['watchPlace', 'typingPlace', 'focusKey', 'placeLeft', 'markUsed'], { document, inBox: (node: unknown) => node === box, Element: Box, CSS: { escape: (text: string) => text }, state: { lastHash: '#/a', hunt: null },
+      window: { location: { hash: '#/a' }, scrollY: 0 }, place: () => ({ focus: '#title', caret: [5, 5] }), savePlace: (change: { focus: string; caret: number[] }) => { saved.push(change); },
+      used: '#title', usedPlace: { hash: '#/a', focus: '#title', caret: [5, 5] }, tabbed: true, tabbing: false, PASSING_KEYS: ['Tab'],
+      setTimeout: (run: () => void) => timers.push(run), clearTimeout: () => {} });
+    scope.watchPlace!();
+    const fire = (name: string, event: object = {}) => { for (const listener of on[name] ?? []) listener(event); };
+    return { box, link, document, saved, timers, fire };
+  };
+  // A screen reader moves focus first. No key or pointer event comes before it.
+  const reader = setup(); reader.document.activeElement = null;
+  reader.fire('focusout', { target: reader.box });
+  assert.deepEqual([reader.saved.at(-1)!.focus, ...reader.saved.at(-1)!.caret], ['#why', 8, 25]);
+  // Only the window lost focus, so the box was not left.
+  const away = setup(); away.fire('focusout', { target: away.box });
+  assert.equal(away.saved.length, 0);
+  // The browser's Back moves no focus at all, so the change itself is saved.
+  const back = setup(); back.fire('selectionchange'); for (const run of back.timers) run();
+  assert.deepEqual([...back.saved.at(-1)!.caret], [8, 25]);
+  // Another selection on the page is not a place in a box.
+  const other = setup(); other.document.activeElement = other.link; other.fire('selectionchange');
+  assert.equal(other.timers.length, 0);
+});

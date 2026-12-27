@@ -559,6 +559,7 @@ function focusKey(node) {
 let used = null;
 let usedPlace = null;
 let tabbed = false;
+let tabbing = false;
 const PASSING_KEYS = ['Tab', 'Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'F8'];
 const inBox = (node) => node instanceof Element && node.matches('#view :is(textarea, input)');
 
@@ -574,7 +575,7 @@ function placeLeft(key) {
 
 function watchPlace() {
   let timer = null;
-  const save = () => {
+  const save = (from) => {
     clearTimeout(timer);
     timer = null;
     if (window.location.hash !== state.lastHash || document.getElementById('view').getAttribute('aria-busy') === 'true') return;
@@ -582,25 +583,38 @@ function watchPlace() {
     if (state.hunt && (state.hunt.problem || state.hunt.resuming || scopeKey(state.hunt) !== scopeKey(parseHash()))) return;
     const list = document.querySelector('#view .q-rows');
     const here = place() || {};
-    const { key, caret } = typingPlace(document.getElementById('view'));
+    const { key, caret } = typingPlace(document.getElementById('view'), from);
     const now = { y: window.scrollY, listY: list ? list.scrollTop : 0, focus: key || here.focus || null, caret: key ? caret : here.caret || null };
     if (key && key === used) usedPlace = { ...now, hash: window.location.hash };
     const { y, listY, focus, caret: at } = placeLeft(key) || now;
     savePlace({ y, listY, focus, caret: at });
   };
-  const soon = () => { if (!timer) timer = setTimeout(save, 120); };
+  const soon = () => { if (!timer) timer = setTimeout(() => save(), 120); };
   document.addEventListener('scroll', soon, { capture: true, passive: true });
   document.addEventListener('focusin', soon);
+  // The browser's own Back leaves a box without moving focus, so its selection is kept as it changes.
+  document.addEventListener('selectionchange', () => { if (inBox(document.activeElement)) soon(); });
+  // Screen readers and voice control can move focus to a link with no key or pointer event
+  // first, so the caret is also read from the box as focus leaves it.
+  document.addEventListener('focusout', (event) => {
+    const byTab = tabbing;
+    tabbing = false;
+    // The box is still the active one when only the window lost focus.
+    if (!inBox(event.target) || document.activeElement === event.target) return;
+    if (!byTab) { tabbed = false; markUsed(event.target); }
+    save(event.target);
+  });
   // The caret is read before focus leaves a text box for a link or button.
   document.addEventListener('pointerdown', (event) => { save(); tabbed = false; markUsed(event.target); }, { capture: true });
   document.addEventListener('wheel', () => { tabbed = false; }, { capture: true, passive: true });
   document.addEventListener('input', (event) => { markUsed(event.target); soon(); });
   // Links and Enter leave at once, so record the place before the move.
-  document.addEventListener('click', save, { capture: true });
+  document.addEventListener('click', () => save(), { capture: true });
   document.addEventListener('keydown', (event) => {
     if (!PASSING_KEYS.includes(event.key)) markUsed(event.target);
     if (['Enter', 'Tab', 'F8'].includes(event.key)) save();
-    if (event.key === 'Tab') tabbed = true;
+    tabbing = event.key === 'Tab';
+    if (tabbing) tabbed = true;
   }, { capture: true });
 }
 
@@ -4037,8 +4051,7 @@ function returnToWork() {
 }
 
 // The conversation sits outside the page, so its caret is kept separately.
-function noteOverlayCaret() {
-  const node = document.activeElement;
+function noteOverlayCaret(node = document.activeElement) {
   if (node && node.matches('#conversation-overlay textarea')) state.arrivals.overlayCaret = [node.selectionStart, node.selectionEnd];
   else if (node && node.closest('#view')) state.arrivals.overlayCaret = null;
 }
@@ -4078,6 +4091,7 @@ function watchArrivals() {
     if (event.relatedTarget && !panel.contains(event.relatedTarget) && event.relatedTarget !== button) closeArrivals(false);
   });
   document.addEventListener('keydown', (event) => { if (event.key === 'Tab') noteOverlayCaret(); }, { capture: true });
+  document.addEventListener('focusout', (event) => { if (event.target !== document.activeElement) noteOverlayCaret(event.target); });
   document.addEventListener('pointerdown', (event) => {
     noteOverlayCaret();
     if (state.arrivals.open && !panel.contains(event.target) && !button.contains(event.target)) closeArrivals(false);
@@ -10305,8 +10319,7 @@ function markLoaded(failed) {
     : `Loaded ${at}`;
 }
 
-function typingPlace(view) {
-  const node = document.activeElement;
+function typingPlace(view, node = document.activeElement) {
   const key = view.contains(node) ? focusKey(node) : null;
   const caret = key && typeof node.selectionStart === 'number' ? [node.selectionStart, node.selectionEnd] : null;
   return { key, caret };

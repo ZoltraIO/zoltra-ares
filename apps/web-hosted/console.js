@@ -8,7 +8,7 @@ const state = {
   renderToken: 0,
   serverOffset: 0,
   lastHash: '',
-  arrivals: { seen: new Set(), floor: null, shownFloor: null, visit: null, holding: false, handoffFailed: false, blocked: false, verify: false, asks: 0, askUsed: 0, data: null, gap: null, items: [], checkedAt: null, failed: null, run: null, open: false, opening: null, said: new Set(), overlayCaret: null },
+  arrivals: { seen: new Set(), floor: null, shownFloor: null, visit: null, holding: false, handoffFailed: false, blocked: false, verify: false, asks: 0, askUsed: 0, behind: 0, data: null, gap: null, items: [], checkedAt: null, failed: null, run: null, open: false, opening: null, said: new Set(), overlayCaret: null },
   shiftRecords: null,
   queue: null,
   queueWidth: 576,
@@ -1904,7 +1904,7 @@ function paintStatus() {
     const lapsed = needing.filter(({ need }) => need.rank === 0).length;
     const free = obligations.filter((entry) => entry.case_status === 'open' && entry.owner === 'admin' && !isSimulated(entry)).length;
     const late = obligations.filter((entry) => protectionOf(entry, obligations).kind === 'overdue').length;
-    nodes.push(link('strip-needs', '#/queue?view=needs', `${needsCount(needing.length, obligations)} ${needing.length === 1 && !unreadIn(obligations) ? 'needs' : 'need'} you`, needing.length ? 'danger' : unreadIn(obligations) ? 'warn' : ''));
+    nodes.push(link('strip-needs', '#/queue?view=needs', needsWords(needing.length, unreadIn(obligations), obligations), state.arrivals.failed ? 'warn' : needing.length ? 'danger' : unreadIn(obligations) ? 'warn' : ''));
     if (lapsed) nodes.push(el('span', { text: `${lapsed} lapsed` }));
     nodes.push(link('strip-unassigned', '#/queue?view=unassigned', `${free} unassigned`));
     if (late) nodes.push(link('strip-late', '#/actions', `${late} ${late === 1 ? 'check' : 'checks'} late`, 'warn'));
@@ -3597,6 +3597,30 @@ function recount() {
   void checkArrivals();
 }
 
+// Refresh reads the counts as well as the page. The counts are asked for first, so
+// the page being loaded keeps its own newer list.
+function refreshAll() {
+  const { arrivals } = state;
+  state.status.at = null;
+  recount();
+  const asked = arrivals.asks;
+  // The page can finish first. Until the counts answer, the old ones say so.
+  setTimeout(() => {
+    if (!arrivals.run || arrivals.askUsed >= asked) return;
+    arrivals.behind = asked;
+    paintStatus();
+  }, 400);
+  void rerender();
+}
+
+// The count in the strip. An old one never reads as the current one.
+function needsWords(count, unread, obligations) {
+  const { arrivals } = state;
+  const words = `${needsCount(count, obligations)} ${count === 1 && !unread ? 'needs' : 'need'} you`;
+  if (arrivals.failed) return `At ${new Date(arrivals.checkedAt).toISOString().slice(11, 16)} UTC: ${words}`;
+  return arrivals.behind > arrivals.askUsed ? `${words}, checking` : words;
+}
+
 async function checkArrivals() {
   const { arrivals } = state;
   if (!state.me || !arrivals.visit) return;
@@ -3618,6 +3642,8 @@ async function checkArrivals() {
   const data = result && result.ok ? result.data : null;
   if (!data || !Array.isArray(data.obligations) || !Array.isArray(data.unclaimed)) {
     arrivals.run = null;
+    // Shift can answer a later question first. This older failure says nothing about that.
+    if (run.ask.nth < arrivals.askUsed && !(result && result.status === 401)) return;
     // A page answer asked for before this failure can't undo it.
     arrivals.askUsed = Math.max(arrivals.askUsed, run.ask.nth);
     arrivals.failed = result && result.status === 401 ? 'session' : 'check';
@@ -10377,7 +10403,7 @@ async function boot() {
     if (event.code === 'Space') spaceHeld = false;
   });
   window.addEventListener('blur', () => { spaceHeld = false; });
-  document.getElementById('refresh').addEventListener('click', () => { state.status.at = null; void rerender(); });
+  document.getElementById('refresh').addEventListener('click', refreshAll);
   document.getElementById('pause-toggle').addEventListener('click', () => { togglePause(document.getElementById('pause-panel').hidden); });
   document.getElementById('menu').addEventListener('click', () => { openMenu(!document.getElementById('app').classList.contains('menu-open')); });
   document.getElementById('top-search').addEventListener('submit', (event) => {

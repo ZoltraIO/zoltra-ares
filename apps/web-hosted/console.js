@@ -554,6 +554,24 @@ function focusKey(node) {
   return label ? `${node.tagName.toLowerCase()}[aria-label="${CSS.escape(label)}"]` : null;
 }
 
+// The control someone last used, and the place it was used in. Tab only passes over things
+// on its way out of the page, so it never counts as using them.
+let used = null;
+let usedPlace = null;
+let tabbed = false;
+const PASSING_KEYS = ['Tab', 'Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'F8'];
+const inBox = (node) => node instanceof Element && node.matches('#view :is(textarea, input)');
+
+function markUsed(node) {
+  const control = node instanceof Element ? node.closest('#view :is(a, button, input, select, textarea, summary)') : null;
+  used = (control && focusKey(control)) || used;
+}
+
+// Where to come back to when Tab led out of the page, such as to the side menu.
+function placeLeft(key) {
+  return !key && tabbed && usedPlace && usedPlace.hash === window.location.hash && document.querySelector(`#view ${usedPlace.focus}`) ? usedPlace : null;
+}
+
 function watchPlace() {
   let timer = null;
   const save = () => {
@@ -565,16 +583,25 @@ function watchPlace() {
     const list = document.querySelector('#view .q-rows');
     const here = place() || {};
     const { key, caret } = typingPlace(document.getElementById('view'));
-    savePlace({ y: window.scrollY, listY: list ? list.scrollTop : 0, focus: key || here.focus || null, caret: key ? caret : here.caret || null });
+    const now = { y: window.scrollY, listY: list ? list.scrollTop : 0, focus: key || here.focus || null, caret: key ? caret : here.caret || null };
+    if (key && key === used) usedPlace = { ...now, hash: window.location.hash };
+    const { y, listY, focus, caret: at } = placeLeft(key) || now;
+    savePlace({ y, listY, focus, caret: at });
   };
   const soon = () => { if (!timer) timer = setTimeout(save, 120); };
   document.addEventListener('scroll', soon, { capture: true, passive: true });
   document.addEventListener('focusin', soon);
   // The caret is read before focus leaves a text box for a link or button.
-  document.addEventListener('pointerdown', save, { capture: true });
+  document.addEventListener('pointerdown', (event) => { save(); tabbed = false; markUsed(event.target); }, { capture: true });
+  document.addEventListener('wheel', () => { tabbed = false; }, { capture: true, passive: true });
+  document.addEventListener('input', (event) => { markUsed(event.target); soon(); });
   // Links and Enter leave at once, so record the place before the move.
   document.addEventListener('click', save, { capture: true });
-  document.addEventListener('keydown', (event) => { if (['Enter', 'Tab', 'F8'].includes(event.key)) save(); }, { capture: true });
+  document.addEventListener('keydown', (event) => {
+    if (!PASSING_KEYS.includes(event.key)) markUsed(event.target);
+    if (['Enter', 'Tab', 'F8'].includes(event.key)) save();
+    if (event.key === 'Tab') tabbed = true;
+  }, { capture: true });
 }
 
 function enterHistoryEntry() {
@@ -979,14 +1006,14 @@ function editedStep(protection, any) {
   const { check, finder } = protection;
   const again = finder && editedOpen(finder) && finder.recheck.next_at ? ` ARES is due to read it again ${formatTime(finder.recheck.next_at)}.` : '';
   if (check.outcome === 'not_held' && !editedOpen(finder)) return `${editedSaid(check)} Closing the case won't restore the hold.${any ? '' : ' If the invoice still needs one, see Response for whether a new hold can be requested. The usual evidence and approval rules apply.'}`;
-  if (check.outcome === 'still_held') return `Ask Finance whether the change was intended. ${editedSaid(check)} ARES refuses another hold until a check finds it off hold.${again}`;
-  if (check.outcome === 'paid') return "Ask Finance whether the payment was right. A new hold can't stop it.";
-  return `Ask Finance to check the invoice in the ERP. ${editedSaid(check)} ARES refuses another hold until a check finds it off hold.${again}`;
+  if (check.outcome === 'still_held') return `Ask Finance whether the change was intended. That step is outside ARES. ${editedSaid(check)} ARES refuses another hold until a check finds it off hold.${again}`;
+  if (check.outcome === 'paid') return "Ask Finance whether the payment was right. That step is outside ARES. A new hold can't stop it.";
+  return `Ask Finance to check the invoice in the ERP. That step is outside ARES. ${editedSaid(check)} ARES refuses another hold until a check finds it off hold.${again}`;
 }
 
 function lapseStep(isOpen) {
-  return isOpen ? "Ask Finance whether this change was intended, then check the invoice again in the ERP. Closing the case won't restore the hold."
-    : "Closing this case didn't restore the hold. Ask Finance what should happen to this invoice next.";
+  return isOpen ? "Ask Finance whether this change was intended, then check the invoice again in the ERP. Both steps are outside ARES. Closing the case won't restore the hold."
+    : "Closing this case didn't restore the hold. Ask Finance what should happen to this invoice next. That step is outside ARES.";
 }
 
 function nextStep(item, obligation, protection) {
@@ -999,7 +1026,7 @@ function nextStep(item, obligation, protection) {
   }
   const alsoWaiting = any ? ` ${waitingWords({ any }, ' also')}` : '';
   if (kind === 'peer' && !forMe) return `Check why the peer invoice changed. The hold isn't confirmed after this check.${alsoWaiting}`;
-  if (stuck && !forMe) return `Don't rely on the hold. Ask Finance to check the invoice.${alsoWaiting}`;
+  if (stuck && !forMe) return `Don't rely on the hold. Ask Finance to check the invoice. That step is outside ARES.${alsoWaiting}`;
   if (any) {
     return `${waitingWords({ forMe, any })}${
       kind === 'superseded' ? ` Another case has held this invoice since.${protection.newerNow === 'held' ? '' : " Don't rely on that hold."}`
@@ -1158,7 +1185,23 @@ function customerTold(replies) {
     said: !found ? '' : `${found === 1 ? '1 reply' : `${found} replies`} found on the ticket.${!before ? '' : before === 1 ? " 1 earlier try wasn't sent." : ` ${before} earlier tries weren't sent.`}` };
 }
 
-function replyBlock(reply, action, replies) {
+// The replies already on the ticket when a check's finding ended the hold. It compares
+// recorded times only. What a reply says is shown word for word and never judged here.
+function toldBefore(obligation, { kind, conflict }) {
+  const at = Date.parse((conflict || {}).appeared_at);
+  if (kind !== 'lapsed' || !Number.isFinite(at) || (conflict.current_readback || {}).name !== obligation.native_invoice_id) return null;
+  const replies = repliesOf(obligation) || [];
+  const found = replies.filter((reply) => replyState(reply).label === 'Verified');
+  const before = found.filter((reply) => Date.parse(reply.reply_article.created_at) < at);
+  if (!before.length) return null;
+  const what = `${{ released_by_finance: 'Finance released the hold', paid: 'the invoice was paid' }[conflict.kind] || 'the invoice changed'}, ${formatTime(conflict.appeared_at)}`;
+  const who = before.length < found.length ? `${before.length} of them ${before.length === 1 ? 'was' : 'were'}` : ['It was', 'Both were'][found.length - 1] || `All ${found.length} were`;
+  // A reply that may have gone out later is never called missing.
+  const none = replies.every((reply) => before.includes(reply) || replyState(reply).label === 'Not sent');
+  return { before, what, said: ` ${who} sent before ${what}.${none ? ' No later reply is recorded.' : ''}` };
+}
+
+function replyBlock(reply, action, replies, early) {
   const { label, tone, text } = replyState(reply);
   const sent = reply.reply_article;
   const where = [reply.ticket_id ? `Ticket ${reply.ticket_id}` : 'Ticket not recorded', sent ? `${sent.internal ? 'note' : 'reply'} ${sent.id}` : null, sent && sent.created_at ? formatTime(sent.created_at) : null].filter(Boolean).join(', ');
@@ -1166,6 +1209,7 @@ function replyBlock(reply, action, replies) {
   return el('div', { class: 'reply' },
     el('p', {}, el('span', { class: `pill ${tone}`, text: label }), ` ${where}`),
     el('p', { class: 'row-sub', text: `${text}${laterFound(replies, reply) ? LATER_FOUND : ''}` }),
+    early && early.before.includes(reply) ? el('p', { class: 'fact-note', text: `Sent before ${early.what}.` }) : null,
     action && reply.action_id !== action.action_id ? el('p', { class: 'row-sub', text: 'For a different request on this case.' }) : null,
     reply.body ? said(reply.verified ? 'Text posted' : label === 'Not sent' ? 'Text not sent' : 'Text queued', reply.body) : null,
     sent && sent.body && sent.body !== reply.body ? said('Text on the ticket', sent.body) : null);
@@ -1267,7 +1311,7 @@ function joinedFacts(item, obligation, all, labels = {}) {
     facts.push(...line('ERP invoice', names.join(', '),
       quiet(`Named in the hold request${revision ? `, at the revision saved ${formatTime(revision)}` : ''}.${target && target.approval_ref ? ` Compared with approval ${target.approval_ref}.` : ''}`)));
     facts.push(...line('Hold requested', `${formatTime(asked.at) || 'Time not recorded'}${asked.by ? ` by ${asked.kind === 'agent' ? `agent ${asked.by}` : person(asked.by)}` : ''}`,
-      quiet(decided.recorded_at ? `${capitalize(plainText(decided.state)) || 'Decided'} ${formatTime(decided.recorded_at)}${decided.principal_id ? ` by ${person(decided.principal_id)}` : ''}.` : null)));
+      quiet(grantOf(action) ? allowedText(action) : decided.recorded_at ? `${capitalize(plainText(decided.state)) || 'Decided'} ${formatTime(decided.recorded_at)}${decided.principal_id ? ` by ${person(decided.principal_id)}` : ''}.` : null)));
     const by = target && target.after ? target.after.modified_by : null;
     facts.push(...line('Hold carried out', took ? `Yes, ${formatTime(target && target.completed_at) || 'time not recorded'}`
       : resultUnknown(action, invoice) ? "Unknown. The result isn't recorded."
@@ -1306,7 +1350,7 @@ function joinedFacts(item, obligation, all, labels = {}) {
   const replies = repliesOf(obligation);
   facts.push(...(!replies ? line('Customer reply', "Unknown. The replies couldn't be read.")
     : !replies.length ? line('Customer reply', 'None recorded')
-      : [el('dt', { text: replies.length === 1 ? 'Customer reply' : 'Customer replies' }), el('dd', {}, replies.map((reply) => replyBlock(reply, action, replies)),
+      : [el('dt', { text: replies.length === 1 ? 'Customer reply' : 'Customer replies' }), el('dd', {}, replies.map((reply) => replyBlock(reply, action, replies, toldBefore(obligation, protection))),
         action && !replies.some((reply) => reply.action_id === action.action_id) ? quiet('No reply is recorded for this hold.') : null)]));
   // A linked payment or a failed read is always said. "Not linked" only means something for an invoice.
   if (about || (obligation.payment || {}).state !== 'unlinked') facts.push(el('dt', { text: 'Payment' }), el('dd', {}, paymentFact(obligation.payment)));
@@ -1579,7 +1623,7 @@ function checkedSoFar(item, obligation, protection, latest) {
     lines.push(`Zoltra, ${formatTime(found.recorded_at) || 'time not recorded'}: ${said.observed_behavior || said.why}${/[.!?]$/.test(said.observed_behavior || said.why) ? '' : '.'}${early ? ' That was before this change was found.' : ''}`);
   } else lines.push(`Zoltra: no statement about this ${aboutInvoice(obligation, latest) ? 'invoice' : 'case'} in the latest results.`);
   const { said: told } = customerTold(repliesOf(obligation) || []);
-  if (told) lines.push(`Customer: ${told}`);
+  if (told) lines.push(`Customer: ${told}${(toldBefore(obligation, protection) || { said: '' }).said}`);
   return lines;
 }
 
@@ -2312,6 +2356,18 @@ function recheckTiming(action, at) {
   return 'No check is scheduled';
 }
 
+// The standing grant ARES checked before it carried a hold out, or nothing.
+function grantOf(action) {
+  const { authorization } = action || {};
+  return authorization && authorization.kind === 'standing_grant' ? `standing grant ${authorization.grant_id || '(ID not recorded)'}` : '';
+}
+
+// Who allowed a hold. A grant is never shown as a person's decision.
+function allowedText(action, decision, nameOf) {
+  if (grantOf(action)) return `Allowed by ${grantOf(action)}. No person decided it.`;
+  return decision.state ? `${plainText(decision.state)}${decision.principal_id ? ` by ${nameOf(decision.principal_id)}` : ''}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested';
+}
+
 function obligationDetail(obligation, all) {
   const decision = obligation.decision || {};
   const effect = obligation.effect || {};
@@ -2342,24 +2398,30 @@ function obligationDetail(obligation, all) {
   const paused = primary ? pauseWords(primary, state.casePauses) : '';
   const replies = repliesOf(obligation);
   const told = customerTold(replies || []);
+  const early = toldBefore(obligation, protectionOf(obligation, all));
+  // Every row marked this way is about the first hold, which isn't the one in effect last.
+  const { action: latest } = protectionOf(obligation, all);
+  const split = Boolean(latest && primary && latest.action_id !== primary.action_id);
+  const first = (label) => (split ? `First hold: ${label.charAt(0).toLowerCase()}${label.slice(1)}` : label);
   const detail = el('dl', { class: 'kv' },
     el('dt', { text: 'Evidence' }), el('dd', { text: obligation.observation ? `${obligation.observation.native_id} - ${obligation.observation.record.operation || 'observation'}` : 'No evidence linked' }),
     el('dt', { text: 'Zoltra\'s finding' }), el('dd', {}, el('p', { text: finding.observed_behavior ? `${finding.observed_behavior} - ${finding.uncertainty || ''}` : 'No finding recorded yet.' }),
       amountNote(`${finding.observed_behavior || ''} ${finding.uncertainty || ''}`, obligation.observation && obligation.observation.record)),
-    el('dt', { text: 'Decision' }), el('dd', { text: decision.state ? `${plainText(decision.state)}${decision.principal_id ? ` by ${memberName(decision.principal_id)}` : ''}${decision.recorded_at ? ` at ${formatTime(decision.recorded_at)}` : ''}` : 'Not requested' }),
-    el('dt', { text: 'Action result' }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effectReason(obligation) ? `, ${effectReason(obligation)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
+    split ? [el('dt', { text: 'Latest hold' }), el('dd', { id: 'latest-hold', text: `Requested ${formatTime((latest.requested || {}).at) || 'at a time not recorded'}${(latest.requested || {}).by ? ` by ${latest.requested.kind === 'agent' ? `agent ${latest.requested.by}` : memberName(latest.requested.by)}` : ''}. ${capitalize(allowedText(latest, latest.decision || {}, memberName))}${grantOf(latest) ? '' : '.'}` })] : null,
+    el('dt', { text: first('Decision') }), el('dd', { text: allowedText(primary, decision, memberName) }),
+    el('dt', { text: first('Action result') }), el('dd', { text: effect.status ? `${plainText(effect.status)}${effectReason(obligation) ? `, ${effectReason(obligation)}` : ''}${effect.target_outcome ? `, ${plainText(effect.target_outcome)}` : ''}${effect.workflow_action ? ` via ${effect.workflow_action}` : ''}${effect.erp_user_id ? ` as ${effect.erp_user_id}` : ''}` : 'None recorded' }),
     about ? [el('dt', { text: 'Business impact' }), el('dd', { text: effect.impact && effect.impact.business_health ? `Business health: ${plainText(effect.impact.business_health)}. Peer invoice: ${plainText(effect.impact.peer_state) || 'unknown'}. ${effect.impact.recorded_at ? `Recorded ${whenAgo(effect.impact.recorded_at)}` : "When it was recorded isn't known"}. ${nextDecisionText(obligation, all)}` : nextDecisionText(obligation, all) }),
     paused ? [el('dt', { text: 'Pause' }), el('dd', { text: paused })] : null,
-    primary && primary.request ? [el('dt', { text: 'Cost' }), el('dd', { text: (effect.impact && effect.impact.summary) || primary.request.impact || 'Not recorded' }),
-      el('dt', { text: 'How to undo it' }), el('dd', { text: primary.request.undo || 'Not recorded' })] : null,
-    el('dt', { text: 'Invoice when confirmed' }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}.${readOn(after.observed_at)}` : 'Not confirmed yet' }),
+    primary && primary.request ? [el('dt', { text: first('Cost') }), el('dd', { text: (effect.impact && effect.impact.summary) || primary.request.impact || 'Not recorded' }),
+      el('dt', { text: first('How to undo it') }), el('dd', { text: primary.request.undo || 'Not recorded' })] : null,
+    el('dt', { text: first('Invoice when confirmed') }), el('dd', { text: after ? `${after.workflow_state} - on hold ${after.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(after, 'outstanding_amount')}.${readOn(after.observed_at)}` : 'Not confirmed yet' }),
     currentInvoice ? el('dt', { text: 'Invoice at the latest check' }) : null,
     currentInvoice ? el('dd', { text: `${currentInvoice.workflow_state} - on hold ${currentInvoice.on_hold ? 'yes' : 'no'} - left to pay: ${readAmount(currentInvoice, 'outstanding_amount')}.${readOn(currentInvoice.observed_at)}` }) : null,
     el('dt', { text: 'Peer invoice' }), el('dd', { text: peer.name ? `${peer.name} - ${peer.unpaid_payable ? 'unpaid and payable' : 'not confirmed payable'}.${readOn((peerRead || {}).observed_at)}${laterPeer ? ` At the latest check: ${readWords(laterPeer).toLowerCase()}.${readOn(laterPeer.observed_at)}` : ''}` : 'Not checked yet' }),
-    el('dt', { text: 'Recheck' }), el('dd', { text: `${explainedRecheck(obligation, recorded) || plainText(recorded.last_result) || 'not run'}${conflict && !explainedRecheck(obligation, recorded) ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${effect.status ? ` - ${recheckTiming((obligation.actions || []).find((action) => action.action_id === obligation.primary_action_id), recorded.next_at)}` : ''}` }),
+    el('dt', { text: first('Recheck') }), el('dd', { text: `${explainedRecheck(obligation, recorded) || plainText(recorded.last_result) || 'not run'}${conflict && !explainedRecheck(obligation, recorded) ? ` - conflict, ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'peer invoice' : plainText(conflict.kind)}: ${conflictIsAboutPeer(obligation, conflict, obligation.primary_action_id) ? 'the peer invoice changed' : conflict.detail || ''}` : ''} - ${reader}${recorded.last_confirmed_at ? ` - last confirmed ${formatTime(recorded.last_confirmed_at)}` : ''}${effect.status ? ` - ${recheckTiming((obligation.actions || []).find((action) => action.action_id === obligation.primary_action_id), recorded.next_at)}` : ''}` }),
     el('dt', { text: 'Scheduled rechecks' }), el('dd', { text: latestRun ? `${runs.length} recorded, all in the timeline. Latest: ${latestAgain ? `read the invoice again after the change, ${formatTime(latestRun.recorded_at)}` : `${latestFound || 'result not recorded'}, ${formatTime(latestRun.checked_at) || 'time not recorded'}`}.` : 'None recorded yet' }),
     ] : null,
-    el('dt', { text: 'Customer replies' }), el('dd', { text: `${!told.said ? `${capitalize(replySummary(replies))}.` : `${told.said}${told.open.length ? ` Others: ${replySummary(told.open)}.` : ''}`} Summary lists each one.` }),
+    el('dt', { text: 'Customer replies' }), el('dd', { text: `${!told.said ? `${capitalize(replySummary(replies))}.` : `${told.said}${early ? early.said : ''}${told.open.length ? ` Others: ${replySummary(told.open)}.` : ''}`} Summary lists each one.` }),
   );
   return el('div', { class: 'obligation-detail' }, lapseNotice(obligation, all), detail);
 }
@@ -3153,14 +3215,22 @@ function queueKeys(event) {
     (node) => { window.location.hash = `#/cases/${encodeURIComponent(node.dataset.caseId)}`; });
 }
 
-function setListWidth(width) {
+// Fits the list to this window. The width someone chose is kept, so a small window
+// squeezes the list only while it is small. Returns the width in use.
+function fitList() {
   const queue = document.getElementById('queue');
   const max = Math.max(LIST_MIN, queue.clientWidth - 440);
-  state.queueWidth = Math.round(Math.min(max, Math.max(LIST_MIN, width)));
-  queue.style.setProperty('--list', `${state.queueWidth}px`);
+  const width = Math.round(Math.min(max, Math.max(LIST_MIN, state.queueWidth)));
+  queue.style.setProperty('--list', `${width}px`);
   const divider = document.getElementById('queue-divider');
-  divider.setAttribute('aria-valuenow', String(state.queueWidth));
+  divider.setAttribute('aria-valuenow', String(width));
   divider.setAttribute('aria-valuemax', String(max));
+  return width;
+}
+
+function setListWidth(width) {
+  state.queueWidth = width;
+  state.queueWidth = fitList();
 }
 
 function queueDivider() {
@@ -3170,7 +3240,7 @@ function queueDivider() {
     title: 'Drag to resize. Double-click to reset.',
     onkeydown: (event) => {
       const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
-      if (step) { event.preventDefault(); setListWidth(state.queueWidth + step); }
+      if (step) { event.preventDefault(); setListWidth(fitList() + step); }
     },
     ondblclick: () => { setListWidth(576); },
     onpointerdown: (event) => {
@@ -3303,7 +3373,7 @@ async function renderQueueView(token) {
   return { node, after: () => {
     const arriving = !state.queue;
     state.queue = queue;
-    setListWidth(state.queueWidth);
+    fitList();
     const here = place();
     const previewing = onePane() && here && here.previewing;
     if (previewing) node.classList.add('previewing');
@@ -3923,6 +3993,9 @@ function paintArrivals() {
   const label = arrivalsLabel();
   const needing = arrivals.items.filter((entry) => entry.need);
   button.textContent = label;
+  // A phone has no room for both halves. The strip beside it already has the count.
+  const [count, cant] = arrivals.failed ? label.split(', ') : [];
+  if (cant) button.replaceChildren(el('span', { class: 'arrivals-count', text: `${count}, ` }), el('span', { class: 'arrivals-cant', text: cant }));
   button.title = `${label} (F8)`;
   button.classList.toggle('some', (needing.length > 0 || arrivals.items.length > carriedOver().length || Boolean(arrivals.gap)) && !arrivals.failed);
   button.classList.toggle('lapsed', needing.some((entry) => entry.need.rank === 0) && !arrivals.failed);
@@ -4526,7 +4599,7 @@ function caseActionSection(item, obligation, approvals, drafts, read) {
   const parts = [];
   const effective = protectionOf(obligation).action;
   if (effective && obligation.primary_action_id && effective.action_id !== obligation.primary_action_id) {
-    parts.push(el('p', { class: 'row-note', text: 'This case has more than one hold. The decision and action result below are from the first one. Current state, at the top of the page, uses the latest hold that took effect.' }));
+    parts.push(el('p', { class: 'row-note', text: 'This case has more than one hold. Rows marked First hold are about the first one. Current state, at the top of the page, uses the latest hold that took effect.' }));
   }
   parts.push(obligationDetail(obligation, state.allObligations));
   for (const action of waiting) parts.push(decisionSheet(action, item, drafts, holdDoubts(action, item, state.allObligations, approvals)));
@@ -5426,7 +5499,7 @@ function actionEvents({ obligation }, person) {
       action.request.purpose ? el('blockquote', { class: 'note-text', text: action.request.purpose }) : null] });
     const grant = action.authorization && action.authorization.kind === 'standing_grant' ? action.authorization : null;
     if (grant) {
-      events.push({ id: `event-allowed-${id}`, at: grant.checked_at, voice: 'ares', title: `${name} allowed by a standing grant`, body: [quiet('Nobody decided this one by hand.')] });
+      events.push({ id: `event-allowed-${id}`, at: grant.checked_at, voice: 'ares', title: `${name} allowed by a standing grant`, body: [quiet(`${capitalize(grantOf(action))}. Nobody decided this one by hand.`)] });
     } else if (decided.recorded_at && ['approved', 'declined'].includes(decided.state)) {
       events.push({ id: `event-decided-${id}`, at: decided.recorded_at, voice: 'person', title: `${name} ${decided.state}`, body: [
         el('p', { text: `${decided.principal_id ? person(decided.principal_id) : 'Name not recorded'}.` }),
@@ -6449,7 +6522,7 @@ function renderCase(data, ctx) {
       casePanel('summary', tab,
         section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState, { owner })),
         section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),
-        caseLinksSection(links),
+        caseLinksSection(links, sameItemCases(item, obligation, ctx.allObligations)),
         section('Case details', `Revision ${item.revision}`, summary)),
       casePanel('timeline', tab, timelineSection({
         item, changes, labels, obligation, all: ctx.allObligations, links,
@@ -6485,7 +6558,21 @@ function canWriteObserve(evidenceRef, resolving) {
   return Boolean(state.me && state.me.can_write && evidenceRef && !resolving);
 }
 
-function caseLinksSection(linksData) {
+// Other cases that name the same item in the same organization. A shared number is a
+// place to look, never a link, so these are listed apart from the recorded ones.
+function sameItemCases(item, obligation, all) {
+  const word = aboutInvoice(obligation, latestInvoiceRead(obligation, all)) ? 'invoice' : 'item';
+  if (!all) return el('p', { id: 'same-item', class: 'row-note', text: "Other cases with this number couldn't be loaded. Refresh to try again." });
+  const others = all.filter((entry) => entry.case_id !== item.case_id && entry.org_id === item.scope.org_id && entry.native_invoice_id === item.scope.native_invoice_id);
+  if (!others.length) return el('p', { id: 'same-item', class: 'row-note', text: `No other case on this ${word} was found.` });
+  return el('div', { id: 'same-item', class: 'row' }, el('div', { class: 'row-main' },
+    el('p', { class: 'row-title', text: `Other cases on this ${word}: ${others.length}` }),
+    el('p', { class: 'row-sub', text: `They name the same ${word} in ${item.scope.org_id}. That alone isn't a recorded link.` }),
+    others.map((entry) => el('p', {}, el('a', { id: `same-item-${entry.case_id.slice(0, 8)}`, class: 'state-link', href: caseHash(entry.case_id), text: `Case ${entry.case_id.slice(0, 8)}` }),
+      `, ${entry.case_status === 'open' ? 'open' : 'resolved'}, owner ${entry.owner_display_name || 'not recorded'}, opened ${formatTime(entry.opened_at) || 'at a time not recorded'}`))));
+}
+
+function caseLinksSection(linksData, others) {
   const list = linksData && Array.isArray(linksData.links) ? linksData.links : [];
   const body = list.length
     ? list.map((link) => {
@@ -6502,7 +6589,7 @@ function caseLinksSection(linksData) {
       ]);
     })
     : el('p', { class: 'empty', text: linksData ? 'No recorded links.' : "These couldn't be loaded. Refresh to try again." });
-  return section('Related cases', linksData ? `${list.length} recorded` : 'Unknown', body);
+  return section('Related cases', linksData ? `${list.length} recorded ${list.length === 1 ? 'link' : 'links'}` : 'Links unknown', [body, others]);
 }
 
 async function renderCaseView(token) {
@@ -10244,6 +10331,8 @@ function restoreFocus(view, { key, caret }) {
   if (!node) return false;
   node.focus({ preventScroll: true });
   if (document.activeElement !== node) return false;
+  // Coming back to a control is still using it, even before the next key.
+  used = key;
   if (caret) try { node.setSelectionRange(...caret); } catch { /* Not a text control. */ }
   return true;
 }
@@ -10423,11 +10512,32 @@ async function boot() {
     if (event.code === 'Space') spaceHeld = false;
   });
   window.addEventListener('blur', () => { spaceHeld = false; });
-  // Tabbing into a text box scrolls only until some of it is on screen, which can leave the
-  // selected words behind the tabs. This brings the box out, using the offset the page already sets.
-  document.addEventListener('keyup', (event) => {
-    if (event.key === 'Tab' && event.target instanceof Element && event.target.matches('#view :is(textarea, input)')) event.target.scrollIntoView({ block: 'nearest' });
+  window.addEventListener('resize', () => { if (document.getElementById('queue') && document.getElementById('queue-divider')) fitList(); });
+  // The browser scrolls a text box only until some of it is on screen, which can leave the
+  // words behind the tabs. This brings the box out, using the offset the page already sets.
+  // A box too tall to fit is left to the browser, which follows the cursor.
+  const showBox = (node) => { if (inBox(node) && document.activeElement === node && node.offsetHeight < window.innerHeight - 160) node.scrollIntoView({ block: 'nearest' }); };
+  document.addEventListener('keyup', (event) => { if (event.key === 'Tab') showBox(event.target); });
+  // On a Mac, Home, End and the Page keys only slide the page. That is left alone until the
+  // cursor moves. If it moves during the slide, the box is brought back when the slide stops.
+  // Any other scroll is the reader's own and is never pulled back.
+  const SLIDE_MS = 1000;
+  let slidAt = -Infinity;
+  let wroteAt = -Infinity;
+  const keepBox = (node) => {
+    if (performance.now() - slidAt < SLIDE_MS) wroteAt = performance.now();
+    requestAnimationFrame(() => { showBox(node); });
+  };
+  document.addEventListener('input', (event) => { keepBox(event.target); });
+  document.addEventListener('keydown', (event) => {
+    const node = event.target;
+    if (!/^(Arrow|Home|End|Page)/.test(event.key) || !inBox(node)) return;
+    if (!event.key.startsWith('Arrow')) slidAt = performance.now();
+    const [start, end] = [node.selectionStart, node.selectionEnd];
+    requestAnimationFrame(() => { if (node.selectionStart !== start || node.selectionEnd !== end) keepBox(node); });
   });
+  for (const kind of ['wheel', 'pointerdown', 'touchmove']) document.addEventListener(kind, () => { slidAt = -Infinity; wroteAt = -Infinity; }, { capture: true, passive: true });
+  document.addEventListener('scrollend', () => { if (performance.now() - wroteAt < SLIDE_MS) showBox(document.activeElement); });
   document.getElementById('refresh').addEventListener('click', refreshAll);
   document.getElementById('pause-toggle').addEventListener('click', () => { togglePause(document.getElementById('pause-panel').hidden); });
   document.getElementById('menu').addEventListener('click', () => { openMenu(!document.getElementById('app').classList.contains('menu-open')); });

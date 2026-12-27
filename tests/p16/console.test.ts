@@ -898,7 +898,7 @@ test('a reply refused before it began is not sent, and an unknown one is never c
 });
 
 test('a reply found on the ticket is a known fact whatever was refused before it, and only settles its own request', () => {
-  const page = take(['repliesOf', 'replyState', 'laterFound', 'customerTold', 'replySummary', 'stillUnknown', 'checkedSoFar'], { ...words, aboutInvoice: () => false });
+  const page = take(['repliesOf', 'replyState', 'laterFound', 'customerTold', 'toldBefore', 'replySummary', 'stillUnknown', 'checkedSoFar'], { ...words, aboutInvoice: () => false });
   const row = (change: object) => ({ action_id: 'act-1', ticket_id: 777, outcome: null, detail: null, reply_article: null, verified: false, ...change });
   const refused = row({ status: 'refused' }), late = row({ status: 'completed', outcome: 'refused', detail: 'reply_rejected' }), lost = row({ status: 'completed', outcome: 'unknown' });
   const sent = row({ status: 'completed', outcome: 'replied', reply_article: { id: 1, internal: false }, verified: true });
@@ -1064,9 +1064,67 @@ test('a redraw hands each text box its selection back without taking focus, and 
   assert.deepEqual([boxes[0]!.selectionStart, boxes[0]!.selectionEnd, boxes[0]!.selectionDirection], [8, 16, 'backward']);
   assert.deepEqual([boxes[2]!.selectionStart, boxes[2]!.selectionEnd], [9, 9], 'other words are never marked');
   assert.deepEqual(set, ['why'], 'a box that is already right is not touched');
-  assert.match(source, /event\.key === 'Tab'[^\n]*#view :is\(textarea, input\)[^\n]*scrollIntoView\(\{ block: 'nearest' \}\)/, 'a box reached with Tab is not left behind the tabs');
+  assert.match(source, /'keyup', \(event\) => \{ if \(event\.key === 'Tab'\) showBox\(event\.target\)/, 'a box reached with Tab is not left behind the tabs');
+  assert.match(source, /'input', \(event\) => \{ keepBox\(event\.target\)/, 'nor is one being typed in');
   for (const name of ['rerender', 'drawFindings', 'drawHandoffForm']) {
     const body = source.slice(source.indexOf(`function ${name}(`)).split('\n}\n')[0]!;
     assert.match(body, /keepSelections\([\s\S]*replaceChildren\([\s\S]*reselect\(\)/, name);
   }
+});
+
+test('replies are placed before or after the change by recorded time, and a later one is never denied', () => {
+  const { toldBefore } = take(['repliesOf', 'replyState', 'toldBefore'], words);
+  const at = '2026-12-23T13:11:37.459822Z';
+  const sent = (created_at: string, change: object = {}) => ({ verified: true, reply_article: { id: 1, created_at }, ...change });
+  const early = sent('2026-12-22T23:54:17Z'), next = sent('2026-12-23T07:56:31Z'), late = sent('2026-12-23T14:00:00Z');
+  const lost = (change: object = {}) => ({ kind: 'lapsed', conflict: { kind: 'released_by_finance', appeared_at: at, current_readback: { name: 'PI-1' }, ...change } });
+  const said = (replies: object[] | null, protection: object = lost()) => (toldBefore!({ replies, native_invoice_id: 'PI-1' }, protection) as unknown as { said: string } | null)?.said ?? null;
+  assert.equal(said([early]), ` It was sent before Finance released the hold, ${at}. No later reply is recorded.`);
+  assert.equal(said([early, next]), ` Both were sent before Finance released the hold, ${at}. No later reply is recorded.`);
+  assert.equal(said([early, next, early]), ` All 3 were sent before Finance released the hold, ${at}. No later reply is recorded.`);
+  assert.equal(said([early, late]), ` 1 of them was sent before Finance released the hold, ${at}.`);
+  // One that may have gone out stops the page from saying there was none.
+  assert.equal(said([early, { status: 'queued' }]), ` It was sent before Finance released the hold, ${at}.`);
+  assert.equal(said([early, { status: 'refused' }]), said([early]));
+  assert.match(said([early], lost({ kind: 'edited' }))!, /before the invoice changed/);
+  // Nothing is said without a lapse on this invoice, a time and an earlier reply.
+  for (const [replies, protection] of [[[early], { kind: 'held' }], [[late], lost()], [[], lost()], [null, lost()], [[early], lost({ appeared_at: null })],
+    [[early], lost({ current_readback: { name: 'PI-2' } })], [[sent('')], lost()]] as Array<[object[] | null, object]>) assert.equal(said(replies, protection), null);
+});
+
+test('a standing grant is named as what allowed a hold, and never as a decision by a person', () => {
+  const { allowedText, grantOf } = take(['allowedText', 'grantOf'], words);
+  const name = (id: string) => ({ d: 'Dara V' })[id];
+  const grant = { authorization: { kind: 'standing_grant', grant_id: 'grant-1' } };
+  assert.equal(allowedText!(grant, { state: 'not_required' }, name), 'Allowed by standing grant grant-1. No person decided it.');
+  assert.equal(allowedText!({ authorization: { kind: 'operator_decision' } }, { state: 'approved', principal_id: 'd', recorded_at: 'T' }, name), 'approved by Dara V at T');
+  assert.equal(allowedText!(null, {}, name), 'Not requested');
+  assert.equal(grantOf!({ authorization: { kind: 'standing_grant' } }), 'standing grant (ID not recorded)');
+  assert.equal(grantOf!({ authorization: null }), '');
+});
+
+test('a small window squeezes the case list only while it is small', () => {
+  const queue = { clientWidth: 1236, style: { set: '', setProperty(_: string, value: string) { this.set = value; } } };
+  const document = { getElementById: (id: string) => (id === 'queue' ? queue : { setAttribute() {} }) };
+  const state = { queueWidth: 576 };
+  const { fitList, setListWidth } = take(['fitList', 'setListWidth'], { document, state, LIST_MIN: 400 });
+  const at = (width: number) => { queue.clientWidth = width; return fitList!(); };
+  assert.deepEqual([at(1236), at(390), at(968), at(1236)], [576, 400, 528, 576]);
+  assert.equal(queue.style.set, '576px');
+  // A width someone picks is kept as it fitted then.
+  queue.clientWidth = 968; setListWidth!(900);
+  assert.equal(state.queueWidth, 528);
+  assert.equal(at(1236), 528);
+});
+
+test('leaving by Tab keeps the place last used, and only on the page it was used on', () => {
+  const place = { hash: '#/cases/1?tab=finding', focus: '#why', caret: [3, 9], y: 900 };
+  const left = (key: string | null, change: object = {}, there = true) => take(['placeLeft'], { tabbed: true, usedPlace: place, window: { location: { hash: place.hash } },
+    document: { querySelector: (query: string) => (there && query === '#view #why' ? {} : null) }, ...change }).placeLeft!(key);
+  assert.equal(left(null), place);
+  assert.equal(left('#link'), null, 'a control on the page is its own place');
+  assert.equal(left(null, { tabbed: false }), null, 'the mouse keeps what is on screen');
+  assert.equal(left(null, { window: { location: { hash: '#/shift' } } }), null);
+  assert.equal(left(null, {}, false), null, 'a box that is gone is no place');
+  assert.equal(left(null, { usedPlace: null }), null);
 });

@@ -52,6 +52,10 @@ import {
   createIdentityRoute, type AuthKitProvider, type IdentityRecord, type SessionActor,
   type VerifiedZoltraUser,
 } from './identity-route.js';
+import {
+  analystCaseFacts, analystCaseFields, analystFactPrincipals, analystRecordCitations,
+  type AnalystRecordCitation,
+} from './hosted-analyst-facts.js';
 
 export const HOSTED_LAB = 'copperline';
 export const HOSTED_CONNECTOR_ID = 'hosted-lab';
@@ -944,14 +948,22 @@ type SearchSourceFreshnessEntry = {
   last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
   last_failure_at: string | null; last_failure_reason: string | null;
 };
+type SearchDefenderCitation = {
+  source: 'zoltra'; defender_id: string; defender_label: 'Lab defender';
+  turn_id: string; output_id: string | null; recorded_at: string | null;
+};
+type SearchAnalystCitation = AnalystRecordCitation & { authored_by_label: string };
+type SearchCitation = SearchDefenderCitation | SearchAnalystCitation;
+type SearchRawCitation = SearchDefenderCitation | AnalystRecordCitation;
 type SearchCaseLink = {
   case_id: string; revision: number; owner: string; status: 'open' | 'resolved';
   scope: { org_id: string; source: string; native_invoice_id: string };
   evidence_refs: string[]; outstanding_action_ids: string[]; opened_at: string;
   owner_display_name: string; simulated: boolean | null;
 };
+type SearchLinkedCase = SearchCaseLink & { citations: SearchCitation[] };
 type SearchObservationCaseLinks = {
-  ref: string; opened_from: SearchCaseLink[]; cited_by: SearchCaseLink[];
+  ref: string; opened_from: SearchCaseLink[]; cited_by: SearchLinkedCase[];
 };
 type SearchWorkerFreshness = {
   last_run_at: string | null; last_result: SearchWorkerResult | null;
@@ -2270,21 +2282,24 @@ export async function createHostedApp(options: HostedAppOptions) {
     };
   }
 
-  type ObservationCaseLinkRows = { opened_from: CaseRow[]; cited_by: CaseRow[] };
+  type ObservationCaseLinkRows = {
+    opened_from: CaseRow[];
+    cited_by: Array<{ row: CaseRow; citations: SearchRawCitation[] }>;
+  };
 
   // Exact record-to-case links for the visible observations of one search page,
   // strictly lab-scoped. opened_from holds cases whose immutable opening evidence
   // ref (cases.evidence_ref) is exactly the record ref; a kind:"attach" change
   // never makes a case opened from that record. cited_by holds cases whose
-  // shared observe-turn finding outputs cite the exact full record ref in
-  // evidence_refs. A finding belongs to the same cases the hosted obligations
-  // defender_findings projection assigns it to: it cites the case's opening
-  // evidence ref exactly, or its recorded subject org_id and native_invoice_id
-  // equal the case's recorded org and invoice. Only stored observe-turn result
-  // finding outputs are read, so private message turns and message outputs never
-  // create a link. Record invoice/subject similarity, message text and ref
-  // prefixes or substrings never link a record; both lists are independent and
-  // ordered by opened_at then case_id. Every requested ref gets an entry.
+  // shared findings cite the exact full record ref in evidence_refs, deduplicated
+  // per case with attribution: stored observe-turn finding outputs (attributed to
+  // the same cases the obligations defender_findings projection assigns: opening
+  // ref exactly, or recorded subject org_id and native_invoice_id) and stored
+  // shared analyst p10_findings rows (attributed only to the finding's own case).
+  // Private message turns, message outputs, drafts and chat never create a link,
+  // and record invoice/subject similarity, message text and ref prefixes or
+  // substrings never link a record. Both lists are independent and ordered by
+  // opened_at then case_id. Every requested ref gets an entry.
   async function observationCaseLinkRows(
     lab: string, refs: string[],
   ): Promise<Map<string, ObservationCaseLinkRows>> {
@@ -2306,12 +2321,23 @@ export async function createHostedApp(options: HostedAppOptions) {
       LEFT JOIN observations src ON src.lab_id=c.lab_id AND src.ref=c.evidence_ref
       WHERE c.lab_id=$1
       ORDER BY opened_at, c.case_id`, [lab]);
+    const casesById = new Map(allCases.map((row) => [row.case_id, row]));
     for (const row of allCases) {
       if (!visible.has(row.evidence_ref)) continue;
       links.get(row.evidence_ref)!.opened_from.push(row);
     }
-    const { rows: turnRows } = await options.pool.query<{ result: unknown }>(`
-      SELECT t.result
+    const cited = new Map<string, Map<string, SearchRawCitation[]>>();
+    const addCitation = (ref: string, caseId: string, citation: SearchRawCitation) => {
+      const byCase = cited.get(ref) ?? new Map<string, SearchRawCitation[]>();
+      const list = byCase.get(caseId) ?? [];
+      list.push(citation);
+      byCase.set(caseId, list);
+      cited.set(ref, byCase);
+    };
+    const { rows: turnRows } = await options.pool.query<{
+      turn_id: string; defender_id: string | null; result: unknown;
+    }>(`
+      SELECT t.turn_id, t.packet->>'commander_id' AS defender_id, t.result
       FROM p06_defender_turns t
       WHERE t.lab_id=$1 AND t.packet->>'kind'='observe' AND t.result IS NOT NULL
         AND EXISTS (
@@ -2329,14 +2355,23 @@ export async function createHostedApp(options: HostedAppOptions) {
             )
         )
       ORDER BY t.turn_id`, [lab, [...visible]]);
-    const cited = new Map<string, Set<string>>();
     for (const turn of turnRows) {
       const result = turn.result && typeof turn.result === 'object'
-        ? turn.result as { outputs?: unknown } : null;
+        ? turn.result as { outputs?: unknown; recorded_at?: unknown } : null;
       const outputs = Array.isArray(result?.outputs) ? result.outputs : [];
+      const defenderCitation: SearchDefenderCitation = {
+        source: 'zoltra',
+        defender_id: turn.defender_id ?? 'lab-defender',
+        defender_label: 'Lab defender',
+        turn_id: turn.turn_id,
+        output_id: null,
+        recorded_at: typeof result?.recorded_at === 'string' ? result.recorded_at : null,
+      };
       for (const raw of outputs) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-        const output = raw as { type?: unknown; evidence_refs?: unknown; subject?: unknown };
+        const output = raw as {
+          type?: unknown; evidence_refs?: unknown; subject?: unknown; output_id?: unknown;
+        };
         if (output.type !== 'finding' || !Array.isArray(output.evidence_refs)) continue;
         const findingRefs = output.evidence_refs.filter((ref): ref is string => typeof ref === 'string');
         const citedVisible = [...new Set(findingRefs.filter((ref) => visible.has(ref)))];
@@ -2350,15 +2385,28 @@ export async function createHostedApp(options: HostedAppOptions) {
           refSet.has(row.evidence_ref) ||
           (orgId !== null && invoiceId !== null && row.org_id === orgId && row.native_invoice_id === invoiceId));
         if (matched.length === 0) continue;
+        const citation = {
+          ...defenderCitation,
+          output_id: typeof output.output_id === 'string' ? output.output_id : null,
+        };
         for (const ref of citedVisible) {
-          const ids = cited.get(ref) ?? new Set<string>();
-          for (const row of matched) ids.add(row.case_id);
-          cited.set(ref, ids);
+          for (const row of matched) addCitation(ref, row.case_id, citation);
         }
       }
     }
-    for (const [ref, ids] of cited) {
-      links.get(ref)!.cited_by = allCases.filter((row) => ids.has(row.case_id));
+    const analystCitations = await analystRecordCitations(options.pool, lab, [...visible]);
+    for (const [ref, list] of analystCitations) {
+      for (const citation of list) {
+        if (!casesById.has(citation.case_id)) continue;
+        addCitation(ref, citation.case_id, citation);
+      }
+    }
+    for (const [ref, byCase] of cited) {
+      const entry = links.get(ref);
+      if (!entry) continue;
+      entry.cited_by = allCases
+        .filter((row) => byCase.has(row.case_id))
+        .map((row) => ({ row, citations: byCase.get(row.case_id)! }));
     }
     return links;
   }
@@ -2473,8 +2521,12 @@ export async function createHostedApp(options: HostedAppOptions) {
       ? await caseRows(lab, 'AND c.case_id::text=$2', [onlyCaseId])
       : await caseRows(lab);
     if (!cases.length) return [];
+    const facts = await analystCaseFacts(options.pool, lab, cases.map((row) => row.case_id));
     const assessed = await assessedSeverityByCase(lab, cases.map((row) => row.case_id));
-    const ownerLabels = await labelsFor(lab, cases.map((row) => row.owner));
+    const ownerLabels = await labelsFor(lab, [
+      ...cases.map((row) => row.owner),
+      ...analystFactPrincipals(facts),
+    ]);
     const { rows: turnRows } = await options.pool.query<{
       turn_id: string;
       packet: { commander_id?: string } | null;
@@ -2646,6 +2698,7 @@ export async function createHostedApp(options: HostedAppOptions) {
         obligation_id: `obl-${caseRow.case_id}`,
         case_id: caseRow.case_id,
         ...(assessed.get(caseRow.case_id) ?? UNASSESSED),
+        ...analystCaseFields(facts, caseRow.case_id, ownerLabels, fallbackMemberLabel),
         case_status: caseRow.status,
         case_revision: caseRow.revision,
         owner: caseRow.owner,
@@ -2781,9 +2834,11 @@ export async function createHostedApp(options: HostedAppOptions) {
       SELECT h.case_id::text AS case_id, h.revision, h.principal_id, h.change, h.recorded_at
       FROM case_changes h WHERE h.lab_id=$1
       ORDER BY h.recorded_at DESC, h.case_id DESC, h.revision DESC LIMIT 20`, [actor.labId]);
+    const facts = await analystCaseFacts(options.pool, actor.labId, cases.map((row) => row.case_id));
     const labels = await labelsFor(actor.labId, [
       ...cases.map((row) => row.owner),
       ...changeRows.map((row) => row.principal_id),
+      ...analystFactPrincipals(facts),
     ]);
     labels[actor.principalId] = profileLabel(actor.principalId, await profileRow(actor.labId, actor.principalId));
     const { rows: defenderRows } = await options.pool.query<{
@@ -2804,7 +2859,11 @@ export async function createHostedApp(options: HostedAppOptions) {
       lab_id: actor.labId,
       generated_at: new Date(nowMs()).toISOString(),
       cursor: last ? encodeCursor({ recorded_at: last.recorded_at, case_id: last.case_id, revision: last.revision }) : null,
-      cases: cases.map((row) => ({ ...caseView(row), ...(assessed.get(row.case_id) ?? UNASSESSED) })),
+      cases: cases.map((row) => ({
+        ...caseView(row),
+        ...(assessed.get(row.case_id) ?? UNASSESSED),
+        ...analystCaseFields(facts, row.case_id, labels, fallbackMemberLabel),
+      })),
       unclaimed: unclaimed.map((row) => ({
         ref: row.ref, org_id: row.org_id, source: row.source,
         native_invoice_id: row.native_invoice_id, native_id: row.native_id,
@@ -2851,12 +2910,17 @@ export async function createHostedApp(options: HostedAppOptions) {
           : "AND c.status='open'";
     const params = view === 'mine' ? [actor.principalId] : [];
     const rows = await caseRows(actor.labId, where, params);
-    const labels = await labelsFor(actor.labId, rows.map((row) => row.owner));
+    const facts = await analystCaseFacts(options.pool, actor.labId, rows.map((row) => row.case_id));
+    const labels = await labelsFor(actor.labId, [
+      ...rows.map((row) => row.owner),
+      ...analystFactPrincipals(facts),
+    ]);
     const assessed = await assessedSeverityByCase(actor.labId, rows.map((row) => row.case_id));
     return reply.header('Cache-Control', 'no-store').send({
       v: '1.0', lab_id: actor.labId, view,
       items: rows.map((row) => ({
         ...caseView(row), ...(assessed.get(row.case_id) ?? UNASSESSED),
+        ...analystCaseFields(facts, row.case_id, labels, fallbackMemberLabel),
         owner_display_name: labels[row.owner] ?? fallbackMemberLabel(row.owner),
       })),
       labels,
@@ -3727,8 +3791,14 @@ export async function createHostedApp(options: HostedAppOptions) {
         actor.labId, pageRows.map((row) => row.ref));
       const labelOwners = [...new Set([
         ...caseListRows.map((row) => row.owner),
-        ...[...observationLinks.values()].flatMap((entry) =>
-          [...entry.opened_from, ...entry.cited_by].map((row) => row.owner)),
+        ...[...observationLinks.values()].flatMap((entry) => [
+          ...entry.opened_from.map((row) => row.owner),
+          ...entry.cited_by.flatMap((citedEntry) => [
+            citedEntry.row.owner,
+            ...citedEntry.citations.flatMap((citation) =>
+              citation.source === 'analyst' ? [citation.authored_by] : []),
+          ]),
+        ]),
       ])];
       const allLabels = await labelsFor(actor.labId, labelOwners);
       const labels: Record<string, string> = {};
@@ -3740,12 +3810,24 @@ export async function createHostedApp(options: HostedAppOptions) {
         owner_display_name: allLabels[row.owner] ?? fallbackMemberLabel(row.owner),
         simulated: simulatedSourceRecord(row.source_record),
       });
+      const citedView = (entry: {
+        row: CaseRow; citations: SearchRawCitation[];
+      }): SearchLinkedCase => ({
+        ...linkView(entry.row),
+        citations: entry.citations.map((citation): SearchCitation => citation.source === 'analyst'
+          ? {
+              ...citation,
+              authored_by_label: allLabels[citation.authored_by]
+                ?? fallbackMemberLabel(citation.authored_by),
+            }
+          : citation),
+      });
       const observationCaseLinks: SearchObservationCaseLinks[] = pageRows.map((row) => {
         const entry = observationLinks.get(row.ref);
         return {
           ref: row.ref,
           opened_from: (entry?.opened_from ?? []).map(linkView),
-          cited_by: (entry?.cited_by ?? []).map(linkView),
+          cited_by: (entry?.cited_by ?? []).map(citedView),
         };
       });
       return reply.header('Cache-Control', 'no-store').send({

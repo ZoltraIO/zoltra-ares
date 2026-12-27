@@ -157,6 +157,9 @@ function changeFailed(result, fallback, check) {
   return wasRefused(result) ? errorMessage(result, fallback) : `ARES didn't confirm this, so it may have been saved. ${check}`;
 }
 
+// These can change who needs what, so the counts are read again at once and not on the next timer.
+const MOVES_COUNTS = /^\/api\/v1\/(?:cases|actions|findings)(?:\/|$)/;
+
 async function api(path, options = {}) {
   const headers = { accept: 'application/json' };
   let body;
@@ -173,6 +176,7 @@ async function api(path, options = {}) {
     body,
     signal: options.signal,
   });
+  if (options.method === 'POST' && MOVES_COUNTS.test(path)) setTimeout(recount, 0);
   const served = Date.parse(response.headers.get('date') || '');
   if (Number.isFinite(served)) state.serverOffset = served - Date.now();
   let data = null;
@@ -3586,6 +3590,13 @@ function markSeen(entries) {
   paintArrivals();
 }
 
+// A check already on its way may have been answered before the change, so it is dropped.
+function recount() {
+  const { arrivals } = state;
+  if (arrivals.run) { arrivals.run.control.abort(); arrivals.run = null; }
+  void checkArrivals();
+}
+
 async function checkArrivals() {
   const { arrivals } = state;
   if (!state.me || !arrivals.visit) return;
@@ -6577,7 +6588,10 @@ async function takeOverCase(caseId, revision, reason) {
   // Without a usable reply, the case and its history say who owns it and why.
   const read = result.ok || wasRefused(result) ? null : await api(path).catch(() => null);
   if (!result.ok && !(read && read.ok && takeoverRecorded(read.data, caseId, body))) {
-    setNotice(changeFailed(result, 'The case could not be taken over.', "Check the case's owner before you try again. Your reason is kept."), 'error');
+    // The page below is read again here, so telling the reader to reload would send them in a circle.
+    const moved = result.data && result.data.error === 'case_revision_conflict';
+    setNotice(moved ? "This case changed while you were writing, so you haven't taken it over. The latest version is below. Check it, select Keep my text, then take over the case."
+      : changeFailed(result, 'The case could not be taken over.', "Check the case's owner before you try again. Your reason is kept."), 'error');
     await rerender();
     return;
   }
@@ -8784,7 +8798,13 @@ function handoffBrief(handoff, nameOf, spot, open = null) {
     el('div', { class: 'handoff-notes' }, linkedText(handoff.notes, handoff.open_cases || [], spot)),
     el('p', { class: 'handoff-part', text: 'Case briefs' }), node,
     el('p', { class: 'handoff-part', text: 'Next checks' }), savedChecks(handoff, nameOf),
-    decisions.length ? el('p', { class: 'row-line', text: `Decisions waiting when this was sent: ${decisions.map((item) => `${actionLabel({ request: { capability: item.capability } })} ${item.action_id}`).join(', ')}.` }) : null,
+    decisions.length ? el('div', { class: 'handoff-waiting' }, el('p', { class: 'handoff-part', text: 'Decisions waiting when this was sent' }),
+      el('ul', {}, decisions.map((item) => {
+        const found = (handoff.open_cases || []).find((other) => other.case_id === item.case_id);
+        const about = found ? `${found.native_invoice_id}, case ${item.case_id.slice(0, 8)}` : `case ${item.case_id.slice(0, 8)}`;
+        return el('li', {}, el('a', { id: `${spot}-waiting-${item.action_id}`, class: 'state-link', dataset: { decision: item.action_id }, href: caseHash(item.case_id, { tab: 'timeline', at: `event-asked-${item.action_id}` }),
+          text: `${actionLabel({ request: { capability: item.capability } })} on ${about}, requested ${formatTime(item.requested_at)}` }));
+      }))) : null,
     pauses.global || (pauses.cases || []).length ? el('p', { class: 'row-line', text: `Pauses when this was sent: ${pauses.global ? 'all automated work' : 'no lab-wide pause'}. Paused cases: ${(pauses.cases || []).map((item) => item.case_id.slice(0, 8)).join(', ') || 'none'}.` }) : null);
 }
 

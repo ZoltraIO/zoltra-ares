@@ -958,3 +958,26 @@ test('a case tab says Draft only while unsent text is kept for that case', () =>
   kept.set('case-1', []);
   assert.deepEqual(shown(), []);
 });
+
+test('a change to a case, action or finding reads the counts again at once, dropping an older check', async () => {
+  const rule = vm.runInNewContext(`${between('const MOVES_COUNTS = ', '\n')};MOVES_COUNTS`) as RegExp;
+  const run = async (path: string, method?: string) => {
+    let counted = 0;
+    const { api } = take(['api'], { MOVES_COUNTS: rule, recount: () => { counted += 1; }, setTimeout: (go: () => void) => { go(); }, state: {}, Date, Number, JSON,
+      fetch: async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}) }) });
+    await api!(path, method ? { method, body: {} } : {});
+    return counted;
+  };
+  for (const path of ['/api/v1/cases', '/api/v1/cases/c-1/takeover', '/api/v1/actions/a-1/decisions', '/api/v1/findings/f-1/corrections']) assert.equal(await run(path, 'POST'), 1, path);
+  assert.equal(await run('/api/v1/cases/c-1'), 0, 'reading a case never starts another check');
+  for (const path of ['/api/v1/handoffs', '/api/v1/views', '/api/v1/casesx']) assert.equal(await run(path, 'POST'), 0, path);
+
+  let dropped = 0;
+  const arrivals = { run: { control: { abort: () => { dropped += 1; } } } as object | null };
+  const seen: Array<object | null> = [];
+  const { recount } = take(['recount'], { state: { arrivals }, checkArrivals: async () => { seen.push(arrivals.run); } });
+  recount!();
+  assert.deepEqual([dropped, seen], [1, [null]]);
+  recount!();
+  assert.equal(dropped, 1);
+});

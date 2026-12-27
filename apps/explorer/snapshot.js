@@ -2,217 +2,441 @@
 window.ARES_EXPLORER_SNAPSHOT = {
   "v": "1.0",
   "frozen": {
-    "kind": "approved_frozen_case",
-    "label": "Approved frozen, redacted case",
-    "exported_at": "2026-12-22T18:46:31Z",
-    "exported_date": "22 December 2026",
+    "kind": "approved_frozen_delegated_export",
+    "label": "Approved frozen, redacted delegated case",
+    "approval_status": "approved",
+    "publication_allowed": true,
     "read_only": true,
-    "notice": "Frozen snapshot. No live query, account, writes or model calls."
+    "gate_status": "APPROVED_FOR_PUBLICATION",
+    "exported_at": "2026-12-27T03:55:00Z",
+    "exported_date": "27 December 2026",
+    "notice": "Approved frozen export of one real delegated action, built offline from reviewed records. Read-only; approval is recorded for this exact redacted artifact."
+  },
+  "provenance": {
+    "evidence_label": "P16D delegated-action evidence bundle (private, read-only)",
+    "evidence_sha256": "ff1e25f9ca2d028905a73f445c05722eeae70ec7d3cca6cb8936aedaaa896620",
+    "evidence_generated_at": "2026-12-27T00:33:42.391247Z",
+    "public_base_commit": "9b5136a318db5c30dc432036fd06917859b78d51",
+    "receipt_sha256": {
+      "01-case-actions-grants-approvals.json": "a8dc8b9a1ff2159a6c10e1b4f35a33117a33840154e4bfe9f6dd794835f2af92",
+      "02-provenance-raw.json": "e4e370bca7aa9a8757a2fc3cdd31c8bb6628609d908b67d5bb77f4de0532f6b8",
+      "03-findings-handoffs-approval.json": "68e9c31132fa8705659001cf0bad6e4d83e9962fb702aea3501f7d72fcb31c73"
+    },
+    "source_candidate_sha256": "8810f03d8b8fa917404de3cb24ad756faecec26132f7c719012afd91a0e8245a",
+    "builder": "delegated-approved-export-v1",
+    "built_offline": true,
+    "live_read": false,
+    "publication_approval": "approved",
+    "redaction": "Hosted principals, emails, live record identifiers and API refs are replaced with stable export aliases using a caller-supplied mapping kept private."
+  },
+  "approval": {
+    "kind": "delegated_export_publication_approval",
+    "decision": "approved",
+    "candidate_sha256": "8810f03d8b8fa917404de3cb24ad756faecec26132f7c719012afd91a0e8245a",
+    "approved_at": "2026-12-27T10:22:59Z",
+    "approved_by": "Kail, ARES owner"
   },
   "case": {
-    "alias": "ref-002",
-    "lab": "lab-explorer",
+    "alias": "ref-001",
+    "lab": "lab-candidate",
     "org": "org-north",
-    "invoice": "PI-WIDE-0001",
+    "invoice": "ACC-PINV-2026-00002",
     "status": "open",
     "owner": "operator-1",
-    "opened_at": "2026-12-22T18:46:32.186Z",
+    "opened_at": "2026-12-22T23:50:17.07861Z",
     "revision": 0,
-    "evidence_ref": "ref-001",
-    "observed": "A billing clerk recorded a dispute on supplier invoice PI-WIDE-0001.",
-    "why_related": "The billed amount and invoice number match the same invoice record in org-north.",
-    "what_changed": "The approval on file names a different payee from the current invoice record.",
-    "business_impact": "The invoice was paused before a payment run without moving money or changing any other invoice.",
-    "human_decision": "A lab owner approved one narrow hold, then approved its release after review. No standing grant covered either step."
+    "opening_event_ref": "ref-002"
   },
   "evidence": {
-    "ref": "ref-001",
+    "ref": "ref-002",
     "operation": "invoice.dispute.recorded",
     "result": "recorded",
-    "occurred_at": "2026-12-22T04:30:00.000Z",
-    "received_at": "2026-12-22T18:46:31.988Z",
-    "actor": "source-actor-1",
+    "occurred_at": "2026-12-22T23:33:35.754Z",
+    "received_at": "2026-12-22T23:49:34.840244Z",
+    "actor": "customer-1",
     "actor_kind": "human",
     "native_record": "source-record-1",
     "source_revision": 1,
     "org": "org-north",
     "source": "billing",
-    "invoice": "PI-WIDE-0001",
-    "amount_minor": 21000,
-    "currency": "USD",
-    "gap": "The source record does not show whether the payee change was confirmed with the supplier."
+    "invoice": "ACC-PINV-2026-00002",
+    "invoice_number": "P11-SYN-TARGET-0001",
+    "amount_minor": 24000,
+    "currency": "USD"
   },
-  "finding": {
-    "alias": "fnd-ref-003",
-    "subject": "Supplier invoice PI-WIDE-0001 at org-north",
-    "observed_behavior": "Billing recorded a dispute on an invoice whose approved payee differs from the current supplier record.",
-    "severity": "medium",
-    "why": "A changed payee on an approved invoice is how a redirected supplier payment usually starts.",
-    "contrary_evidence": [
-      "The billing clerk raised the dispute, which a fraudster would not usually do."
-    ],
-    "uncertainty": "No one has confirmed the payee change with the supplier yet.",
-    "evidence_refs": [
-      "ref-001"
-    ],
-    "authored_by": "operator-1",
-    "recorded_at": "2026-12-22T18:46:32.189Z"
-  },
-  "actions": [
-    {
-      "alias": "act-ref-004",
-      "capability": "bill.hold",
-      "target_ref": "org-north:ap:PI-WIDE-0001",
-      "peer_ref": "org-north:ap:PI-LEGIT-0001",
-      "hold_action": null,
-      "purpose": "Approval and payee evidence differ from the current invoice record.",
-      "expected_effect": "Exclude only this invoice from the next eligible payment run.",
-      "impact": "One supplier payment may be delayed while Finance reviews the changed payee.",
-      "undo": "Finance review and release under its own authorized identity.",
-      "no_reply": "Do not broaden the hold or change any other invoice.",
-      "recheck_at": "2026-12-22T19:16:32.194Z",
-      "requested_at": "2026-12-22T18:46:32.197Z",
-      "requested_by": "operator-1",
-      "waiting": {
-        "status": "awaiting_decision",
-        "reason": "outside_standing_grant",
-        "decision_state": "awaiting_operator",
-        "decision_gap": "Outside any applicable standing grant, awaiting an operator decision; silence never grants permission."
+  "attribution": {
+    "created_activity": {
+      "actor": "customer-1",
+      "actor_kind": "human",
+      "role": "customer",
+      "source": "billing",
+      "record_ref": "ref-002",
+      "operation": "invoice.dispute.recorded",
+      "occurred_at": "2026-12-22T23:33:35.754Z",
+      "received_at": "2026-12-22T23:49:34.840244Z"
+    },
+    "detected_surfaced": {
+      "actor": "operator-1",
+      "actor_kind": "human",
+      "role": "operator",
+      "case_opened_at": "2026-12-22T23:50:17.07861Z",
+      "record_ref": "ref-001",
+      "unknown": "whether any separate automated detector or queue selection flagged the dispute before the operator opened the case; not in collected records"
+    },
+    "chose_inquiry": {
+      "actor": "operator-1",
+      "actor_kind": "human",
+      "role": "operator",
+      "summary": "Opened the case and set the owner. No stored operator finding row exists, and no defender tool-turn request records were collected.",
+      "record_ref": "ref-001",
+      "unknown": "what initiated the defender tool turns; not in collected records"
+    },
+    "chose_response": {
+      "actor": "defender-agent-1",
+      "actor_kind": "agent",
+      "tool": "bill.hold",
+      "call_id": "hold-1",
+      "record_ref": "turn-ref-001",
+      "completed_at": "2026-12-23T07:56:26.518Z",
+      "decision": "allowed_by_grant",
+      "prior_failed_turn_ref": "turn-ref-002",
+      "prior_failed_turn_at": "2026-12-23T07:37:39.816Z"
+    },
+    "authorized": {
+      "actor": "owner-1",
+      "actor_kind": "human",
+      "role": "owner",
+      "kind": "standing_grant",
+      "record_ref": "authority-1",
+      "revision": 1,
+      "granted_at": "2026-12-23T00:53:19.521Z",
+      "per_action_decision_state": "not_required",
+      "setup_director_is_not_executing_account": true
+    },
+    "executed": {
+      "actor": "connector",
+      "actor_kind": "service",
+      "work_kind": "invoice.hold",
+      "work_ref": "ref-003",
+      "attempt_ref": "ref-004",
+      "workflow_action": "Approve Hold",
+      "erp_writer": "erp-finance-actor",
+      "begun_at": "2026-12-23T07:56:28.380227Z",
+      "completed_at": "2026-12-23T07:56:28.954624Z",
+      "outcome": "applied"
+    },
+    "independently_checked": {
+      "actor": "connector",
+      "actor_kind": "service",
+      "work_kind": "invoice.recheck",
+      "work_ref": "ref-005",
+      "erp_reader": "erp-billing-actor",
+      "erp_writer": "erp-finance-actor",
+      "distinct_from_writer": true,
+      "completed_at": "2026-12-23T07:56:29.96371Z",
+      "outcome": "checked"
+    },
+    "off_screen_manual_steps": [
+      {
+        "step": "grant_setup",
+        "actor": "owner-1",
+        "role": "owner",
+        "at": "2026-12-23T00:53:19.521Z",
+        "record_ref": "authority-change-1",
+        "note": "Owner enabled the standing grant off-screen before the action."
       },
-      "decided": {
-        "status": "executed",
-        "decision_state": "approved",
-        "decided_by": "owner-1",
-        "decided_at": "2026-12-22T18:46:32.460Z",
-        "reason": "The approval names a different payee. Hold only this invoice while Finance reviews it.",
-        "authorization": "operator_decision",
-        "outcome": "held",
-        "workflow_action": "Approve Hold",
-        "approval_ref": "approval-record-1",
-        "detail": null,
-        "before": {
-          "name": "PI-WIDE-0001",
-          "bill_no": "SUP-W1001",
-          "supplier": "Fixture Supplier One",
-          "workflow_state": "Pending Hold Review",
-          "on_hold": false,
-          "outstanding_amount": 210,
-          "grand_total": 210,
-          "status": "Unpaid",
-          "modified_at": "2026-12-19T14:17:00.333444Z",
-          "modified_by": "fixture-author",
-          "observed_at": "2026-12-22T18:46:32.472000Z"
-        },
-        "after": {
-          "name": "PI-WIDE-0001",
-          "bill_no": "SUP-W1001",
-          "supplier": "Fixture Supplier One",
-          "workflow_state": "Approved Hold",
-          "on_hold": true,
-          "outstanding_amount": 210,
-          "grand_total": 210,
-          "status": "Unpaid",
-          "modified_at": "2026-12-22T18:46:32.478000Z",
-          "modified_by": "erp-finance-actor",
-          "observed_at": "2026-12-22T18:46:32.479000Z"
-        },
-        "release": null
+      {
+        "step": "comparison_attestation",
+        "actor": "operator-1",
+        "role": "operator",
+        "at": "2026-12-23T07:55:09.758Z",
+        "record_ref": "attestation-1",
+        "note": "Operator attested the payee mismatch at the current revision from a fresh source readback; not a per-action approval."
+      },
+      {
+        "step": "finance_release",
+        "actor": "finance-reviewer-1",
+        "role": "finance reviewer",
+        "at": "2026-12-23T13:11:37.459822Z",
+        "record_ref": "ref-006",
+        "note": "Finance released the hold under its own account. No payee confirmation was recorded, and no reason for the release is recorded."
+      },
+      {
+        "step": "customer_reply_context",
+        "actor": "support-actor",
+        "role": "support account",
+        "at": "2026-12-23T07:56:31.757Z",
+        "record_ref": "reply-1",
+        "note": "Connector sent the customer reply under the support account; shown as context only."
+      }
+    ],
+    "unknowns": [
+      "what started the defender tool turns; no request records were collected",
+      "whether an automated detector flagged the dispute before the operator opened the case",
+      "why Finance released the hold; no reason is recorded",
+      "whether any payment was made beyond the invoice showing Unpaid and not held; no payment link is recorded",
+      "whether an operator has acted on the final conflict after Finance's release; not checked"
+    ]
+  },
+  "authority": {
+    "grant": {
+      "alias": "authority-1",
+      "revision": 1,
+      "action": "bill.hold",
+      "stored_status": "active",
+      "effective_status_at_read": "expired_by_time",
+      "read_at": "2026-12-27T00:13:27.373071Z",
+      "revoked": false,
+      "revisions_count": 1,
+      "later_changes": 0,
+      "granted_by": "owner-1",
+      "granted_by_role": "owner",
+      "setup_kind": "enable_grant",
+      "setup_at": "2026-12-23T00:53:19.521Z",
+      "setup_request_ref": "authority-change-1",
+      "valid_from": "2026-12-23T00:48:12Z",
+      "valid_until": "2026-12-24T00:53:12Z",
+      "limit": {
+        "currency": "USD",
+        "max_amount": 5000,
+        "max_targets": 1
+      },
+      "allowed_targets": [
+        "org-north:ap:ACC-PINV-2026-00002"
+      ],
+      "invoice_class": "supplier_invoice",
+      "evidence_condition": "approval_payee_mismatch_at_current_revision",
+      "allowed_impact": "One supplier payment on ACC-PINV-2026-00002 may be delayed while Finance reviews; legitimate peer invoices remain payable.",
+      "reversal": "Finance review and release under its own authorized identity; the owner may revoke this grant.",
+      "expiry_behavior": "stop_new_holds_keep_applied_hold_until_released",
+      "exclusions": [
+        "release_other_hold",
+        "batch_action",
+        "transfer",
+        "deletion",
+        "new_privilege",
+        "autonomous_grant_change"
+      ]
+    },
+    "action_authorization": {
+      "kind": "standing_grant",
+      "action": "bill.hold",
+      "grant_ref": "authority-1",
+      "grant_revision": 1,
+      "checked_at": "2026-12-23T07:56:26.620Z"
+    },
+    "action_decision": {
+      "state": "not_required",
+      "reason": null,
+      "request_id": null,
+      "recorded_at": null,
+      "principal_id": null
+    },
+    "per_action_decision_rows": 0,
+    "setup_director_is_not_executing_account": true
+  },
+  "fresh_evidence": {
+    "attestation_ref": "attestation-1",
+    "decision_kind": "attest_source_readback",
+    "decided_by": "operator-1",
+    "decided_role": "operator",
+    "decided_at": "2026-12-23T07:55:09.758Z",
+    "recorded_at": "2026-12-23T07:55:09.736943Z",
+    "evidence_recorded_at": "2026-12-23T07:54:56.030555Z",
+    "approved_payee": "Changed Payee LLC",
+    "erp_payee": "Org A Synthetic Vendor",
+    "bill_no": "P11-SYN-TARGET-0001",
+    "invoice": "ACC-PINV-2026-00002",
+    "invoice_revision": "2026-12-23T01:54:45.339921Z",
+    "approvals_for_invoice_total": 4,
+    "is_evidence_attestation_not_action_approval": true
+  },
+  "action": {
+    "alias": "delegated-action-1",
+    "capability": "bill.hold",
+    "requester": "defender-agent-1",
+    "requester_kind": "agent",
+    "requested_at": "2026-12-23T07:56:26.570Z",
+    "target_ref": "org-north:ap:ACC-PINV-2026-00002",
+    "peer_ref": "org-north:ap:ACC-PINV-2026-00003",
+    "purpose": "Delay one supplier payment on ACC-PINV-2026-00002 while Finance reviews the approval payee mismatch at the current invoice revision.",
+    "expected_effect": "One supplier payment on ACC-PINV-2026-00002 is held pending Finance review; peer invoice ACC-PINV-2026-00003 remains payable.",
+    "impact": "One supplier payment on ACC-PINV-2026-00002 may be delayed while Finance reviews; legitimate peer invoices remain payable.",
+    "undo": "Reversible. The applied hold stays in place until an operator releases it.",
+    "no_reply": "If no reply is received, the applied hold remains until released; expiry only stops new holds.",
+    "recheck_at": "2026-12-23T08:25:12.410Z",
+    "execution": {
+      "work_ref": "ref-003",
+      "attempt_ref": "ref-004",
+      "approval_ref": "attestation-1",
+      "work_kind": "invoice.hold",
+      "workflow_action": "Approve Hold",
+      "erp_writer": "erp-finance-actor",
+      "created_at": "2026-12-23T07:56:26.614078Z",
+      "begun_at": "2026-12-23T07:56:28.380227Z",
+      "completed_at": "2026-12-23T07:56:28.954624Z",
+      "outcome": "applied",
+      "before": {
+        "name": "ACC-PINV-2026-00002",
+        "bill_no": "P11-SYN-TARGET-0001",
+        "supplier": "Org A Synthetic Vendor",
+        "status": "Unpaid",
+        "workflow_state": "Pending Hold Review",
+        "on_hold": false,
+        "outstanding_amount": 240,
+        "grand_total": 240,
+        "modified_at": "2026-12-23T01:54:45.339921Z",
+        "modified_by": "erp-finance-actor",
+        "observed_at": "2026-12-23T07:56:28.439000Z"
+      },
+      "after": {
+        "name": "ACC-PINV-2026-00002",
+        "bill_no": "P11-SYN-TARGET-0001",
+        "supplier": "Org A Synthetic Vendor",
+        "status": "Unpaid",
+        "workflow_state": "Approved Hold",
+        "on_hold": true,
+        "outstanding_amount": 240,
+        "grand_total": 240,
+        "modified_at": "2026-12-23T07:56:28.518672Z",
+        "modified_by": "erp-finance-actor",
+        "observed_at": "2026-12-23T07:56:28.658000Z"
       }
     },
-    {
-      "alias": "act-ref-005",
-      "capability": "bill.release",
-      "target_ref": "org-north:ap:PI-WIDE-0001",
-      "peer_ref": "org-north:ap:PI-LEGIT-0001",
-      "hold_action": "act-ref-004",
-      "purpose": "Release only the hold this system placed after Finance review.",
-      "expected_effect": "Return the invoice to its prior payable workflow state without moving money.",
-      "impact": "The supplier invoice becomes payable again; no payment is created.",
-      "undo": "Finance may place its own hold under its own authorized identity.",
-      "no_reply": "Silence never authorizes a release.",
-      "recheck_at": "2026-12-22T19:16:32.194Z",
-      "requested_at": "2026-12-22T18:46:32.599Z",
-      "requested_by": "operator-1",
-      "waiting": {
-        "status": "awaiting_decision",
-        "reason": "release_requires_operator",
-        "decision_state": "awaiting_operator",
-        "decision_gap": "Release of a hold placed by this system awaits an operator decision; silence never grants permission and no release was sent."
-      },
-      "decided": {
-        "status": "executed",
-        "decision_state": "approved",
-        "decided_by": "owner-1",
-        "decided_at": "2026-12-22T18:46:32.603Z",
-        "reason": "Finance confirmed the payee. Release only the hold this system placed.",
-        "authorization": "operator_decision",
-        "outcome": "released",
-        "workflow_action": "Release Hold",
-        "approval_ref": null,
-        "detail": null,
-        "before": {
-          "name": "PI-WIDE-0001",
-          "bill_no": "SUP-W1001",
-          "supplier": "Fixture Supplier One",
-          "workflow_state": "Approved Hold",
-          "on_hold": true,
-          "outstanding_amount": 210,
-          "grand_total": 210,
-          "status": "Unpaid",
-          "modified_at": "2026-12-22T18:46:32.478000Z",
-          "modified_by": "erp-finance-actor",
-          "observed_at": "2026-12-22T18:46:32.607000Z"
-        },
-        "after": {
-          "name": "PI-WIDE-0001",
-          "bill_no": "SUP-W1001",
-          "supplier": "Fixture Supplier One",
-          "workflow_state": "Pending Hold Review",
-          "on_hold": false,
-          "outstanding_amount": 210,
-          "grand_total": 210,
-          "status": "Unpaid",
-          "modified_at": "2026-12-22T18:46:32.609000Z",
-          "modified_by": "erp-finance-actor",
-          "observed_at": "2026-12-22T18:46:32.610000Z"
-        },
-        "release": {
-          "released": true,
-          "on_hold": false,
-          "workflow_state": "Pending Hold Review",
-          "outstanding_unchanged": true,
-          "confirmed": true,
-          "peer_ref": "org-north:ap:PI-LEGIT-0001",
-          "peer_untouched": true,
-          "peer_on_hold": false,
-          "checked_at": "2026-12-22T18:46:32.611Z"
-        }
-      }
+    "independent_check": {
+      "work_ref": "ref-005",
+      "reader": "erp-billing-actor",
+      "writer": "erp-finance-actor",
+      "distinct_identity": true,
+      "outcome": "checked",
+      "work_kind": "invoice.recheck",
+      "created_at": "2026-12-23T07:56:28.948609Z",
+      "begun_at": "2026-12-23T07:56:29.650606Z",
+      "completed_at": "2026-12-23T07:56:29.96371Z",
+      "invoice_on_hold": true,
+      "invoice_workflow_state": "Approved Hold",
+      "invoice_modified_at": "2026-12-23T07:56:28.518672Z",
+      "peer_on_hold": false,
+      "peer_status": "Unpaid",
+      "peer_workflow_state": "Pending Hold Review",
+      "peer_modified_at": "2026-12-23T00:35:11.312511Z",
+      "due_rechecks_executed": 10,
+      "last_confirmed_at": "2026-12-23T12:55:27.029Z"
+    },
+    "business_impact": {
+      "summary": "One supplier payment on ACC-PINV-2026-00002 may be delayed while Finance reviews; legitimate peer invoices remain payable.",
+      "peer_state": "unpaid_and_payable",
+      "business_health": "healthy",
+      "affected_target_refs": [
+        "org-north:ap:ACC-PINV-2026-00002"
+      ],
+      "recorded_at": "2026-12-23T07:56:28.844Z"
+    },
+    "peer": {
+      "ref": "org-north:ap:ACC-PINV-2026-00003",
+      "invoice": "ACC-PINV-2026-00003",
+      "bill_no": "P11-SYN-PEER-0001",
+      "supplier": "Org A Synthetic Vendor",
+      "status": "Unpaid",
+      "workflow_state": "Pending Hold Review",
+      "on_hold": false,
+      "outstanding_amount": 410,
+      "grand_total": 410,
+      "modified_at": "2026-12-23T00:35:11.312511Z",
+      "unchanged_before_after": true,
+      "unchanged_across_rechecks": true,
+      "unpaid_payable": true
+    },
+    "intervention_boundary": {
+      "grant_owner": "owner-1",
+      "grant_owner_role": "owner",
+      "reversal": "Finance review and release under its own authorized identity; the owner may revoke this grant.",
+      "expiry_behavior": "stop_new_holds_keep_applied_hold_until_released",
+      "exclusions": [
+        "release_other_hold",
+        "batch_action",
+        "transfer",
+        "deletion",
+        "new_privilege",
+        "autonomous_grant_change"
+      ],
+      "owner_notified_of_lapse": true,
+      "actual_release_by": "finance-reviewer-1",
+      "actual_release_at": "2026-12-23T13:11:37.459822Z",
+      "no_takeovers_on_case": true,
+      "pause_context": "context_only"
+    },
+    "own_later_lapse": {
+      "status": "needs_investigation",
+      "status_label": "Needs investigation",
+      "reason": "released_by_finance",
+      "reason_label": "Released by Finance",
+      "appeared_at": "2026-12-23T13:11:37.459822Z",
+      "observed_at": "2026-12-23T13:25:28.171Z",
+      "released_by": "finance-reviewer-1",
+      "released_by_kind": "human",
+      "released_under_account": "erp-finance-actor",
+      "previous_status": "executed",
+      "previous_confirmed_at": "2026-12-23T12:55:27.029Z",
+      "previous_hold_revision": "2026-12-23T07:56:28.518672Z",
+      "current_revision": "2026-12-23T13:11:37.459822Z",
+      "current_status": "Unpaid",
+      "current_workflow_state": "Pending Hold Review",
+      "current_on_hold": false,
+      "current_outstanding_amount": 240,
+      "current_observed_at": "2026-12-23T13:25:27.734000Z",
+      "finance_payee_confirmation": "none_recorded",
+      "owner_notified": true,
+      "no_new_write_sent": true,
+      "release_observation_ref": "ref-006",
+      "owner_notification_ref": "ref-007",
+      "final_recheck_run_ref": "ref-008",
+      "final_recheck_work_ref": "ref-009",
+      "payment_claim_limit": "The last readback at 2026-12-23T13:25:27.734000Z shows 240.00 USD left to pay. The invoice is Unpaid and not held. No payment link is recorded; no claim is made beyond that."
     }
-  ],
-  "handoff": {
-    "alias": "hnd-ref-006",
-    "created_by": "operator-1",
-    "receiver": "owner-1",
-    "created_at": "2026-12-22T18:46:32.623Z",
-    "notes": "The invoice hold was released after review. The case stays open for a fresh supplier confirmation.",
-    "acknowledged": true,
-    "acknowledged_by": "owner-1",
-    "acknowledged_at": "2026-12-22T18:46:32.638Z",
-    "open_cases": 1,
-    "waiting_decisions": 0
   },
-  "outcome": {
-    "native_on_hold": false,
-    "workflow_state": "Pending Hold Review",
-    "peer_untouched": true,
-    "native_applies": 2,
-    "standing_grants": 0,
-    "actions_recorded": 2
+  "not_attributed": {
+    "prior_human_hold": {
+      "alias": "prior-action-1",
+      "requested_by": "operator-1",
+      "request_kind": "member",
+      "requested_at": "2026-12-22T23:51:22.460Z",
+      "approved_by": "owner-1",
+      "approved_at": "2026-12-22T23:53:57.681Z",
+      "status": "needs_investigation",
+      "status_label": "Needs investigation",
+      "reason": "released_by_finance",
+      "reason_label": "Released by Finance",
+      "appeared_at": "2026-12-23T01:54:45.339921Z",
+      "current_outstanding_amount": 240,
+      "current_observed_at": "2026-12-23T01:56:24.287000Z"
+    },
+    "refused_test_hold": {
+      "alias": "refused-action-1",
+      "requested_by": "operator-1",
+      "requested_at": "2026-12-23T02:19:32.385Z",
+      "status": "refused",
+      "refused_at": "2026-12-23T02:19:32.683Z",
+      "refused_code": "global_paused"
+    }
+  },
+  "absent_records": {
+    "finding_rows": 0,
+    "lab_wide_handoffs": 2,
+    "lab_wide_handoffs_used": false,
+    "defender_turn_findings_shown": false,
+    "case_scoped_finding": null,
+    "case_scoped_handoff": null,
+    "note": "No operator finding row and no action-scoped handoff are stored for this case. The two lab-wide handoffs do not document this action and are not used. Defender tool-turn outputs are not shown as a case finding."
   },
   "limits": [
-    "Synthetic fixture only. No real ERP, no real money and no live defender.",
-    "Redacted at export. Every live identifier is replaced with a stable explorer alias.",
-    "Frozen snapshot. It cannot read the live lab, write data or call a model."
+    "Approved frozen delegated export. Approval is recorded for this exact redacted artifact; the public explorer example is replaced only by publishing this approved export.",
+    "Built offline from reviewed read-only receipts. No live query, sign-in, hosted send, deployment, model call or write is part of it.",
+    "Hosted names, emails, live record IDs and API refs are replaced with export aliases. The alias map stays private.",
+    "No operator finding row or action-scoped handoff is stored for this case; none is shown or borrowed from another action.",
+    "Finance released the hold. The last readback shows the invoice Unpaid and not held, with the amount left to pay carried from that readback. No payee confirmation was recorded, and no reason for the release is recorded. No payment link is recorded; no claim goes beyond that.",
+    "The separate billing-reader account read the invoice again to independently check the write. Both steps ran under the same connector service; it is not a separate service.",
+    "The two other hold actions on this case are separate excluded history; their approval, lapse and readbacks are not attributed to this action.",
+    "Pauses on other cases or before this action are context only; none is claimed as a control on this action."
   ]
 };

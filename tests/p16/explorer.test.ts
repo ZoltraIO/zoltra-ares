@@ -1195,22 +1195,29 @@ test('P16 delegated export candidate: rejects invented findings, handoffs and bo
   assert.equal(bundle.absent_records.case_scoped_handoff, null);
 });
 
-test('P16 public explorer snapshot stays the approved human example, not the candidate', async () => {
+test('P16 public explorer snapshot is the approved delegated export, not a candidate', async () => {
   const snapshotJson = await readFile(new URL('snapshot.json', STATIC_DIR));
   const snapshotJs = await readFile(new URL('snapshot.js', STATIC_DIR));
   const hash = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
-  assert.equal(hash(snapshotJson), '1144a0f6aa1a637b0bf0d12862a1920cec1626573371a2d4b724ba53fb829bbc');
-  const digest = hash(snapshotJs);
-  assert.equal(/^[0-9a-f]{64}$/.test(digest), true);
-  const committed = JSON.parse(snapshotJson.toString('utf8')) as {
-    frozen: { kind: string };
-    actions: Array<{ capability: string }>;
-    outcome: { standing_grants: number; actions_recorded: number };
-  };
-  assert.equal(committed.frozen.kind, 'approved_frozen_case');
-  assert.equal(committed.outcome.standing_grants, 0);
-  assert.equal(committed.outcome.actions_recorded, 2);
-  assert.deepEqual(committed.actions.map((action) => action.capability), ['bill.hold', 'bill.release']);
+  assert.equal(hash(snapshotJson), '1ce22bdb6608e49cac3c24cec1cef1a7de0336b73eee0c92f1deb85864d0444c');
+  assert.equal(hash(snapshotJs), '14883c8955c16244d623489631c7c33ceb4093b90e07a60e7f5dfd41c880097d');
+  const committed = JSON.parse(snapshotJson.toString('utf8')) as ApprovedDelegatedFrozenExport;
+  assert.equal(snapshotJson.toString('utf8'), serializeApprovedDelegatedFrozenJson(committed));
+  assert.equal(snapshotJs.toString('utf8'), serializeApprovedDelegatedFrozenScript(committed));
+  assert.equal(committed.frozen.kind, APPROVED_DELEGATED_EXPORT_KIND);
+  assert.equal(committed.frozen.approval_status, 'approved');
+  assert.equal(committed.frozen.publication_allowed, true);
+  assert.equal(committed.frozen.read_only, true);
+  assert.equal(committed.frozen.gate_status, APPROVED_DELEGATED_GATE_STATUS);
+  assert.equal(committed.approval.kind, DELEGATED_EXPORT_APPROVAL_KIND);
+  assert.equal(committed.approval.decision, 'approved');
+  assert.match(committed.approval.approved_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/);
+  assert.equal(committed.approval.candidate_sha256, committed.provenance.source_candidate_sha256);
+  assert.match(committed.approval.candidate_sha256, /^[0-9a-f]{64}$/);
+  assert.equal(committed.provenance.builder, 'delegated-approved-export-v1');
+  assert.equal(committed.provenance.publication_approval, 'approved');
+  assert.equal(committed.limits.length, 8);
+  assert.doesNotThrow(() => assertApprovedDelegatedFrozenExportClean(committed, []));
   assert.equal(snapshotJson.toString('utf8').includes('unapproved_frozen_export_candidate'), false);
   assert.equal(snapshotJs.toString('utf8').includes('ARES_FROZEN_EXPORT_CANDIDATE'), false);
   const script = serializeDelegatedExportCandidateScript(fixtureBundle());
@@ -1751,15 +1758,15 @@ test('P16 approved delegated export: public export path refuses without matching
   assert.equal(written.approval.candidate_sha256, fixture.candidateSha);
   assert.equal(parseCandidateHeader(await readFile(candidatePath, 'utf8')).approval_status, 'not_approved');
 
-  // The repository's public snapshot files were not swapped or touched.
+  // The repository's public snapshot files stay the published approved export, not this synthetic one.
   const snapshotJson = await readFile(new URL('snapshot.json', STATIC_DIR));
   const snapshotJs = await readFile(new URL('snapshot.js', STATIC_DIR));
   assert.equal(createHash('sha256').update(snapshotJson).digest('hex'),
-    '1144a0f6aa1a637b0bf0d12862a1920cec1626573371a2d4b724ba53fb829bbc');
+    '1ce22bdb6608e49cac3c24cec1cef1a7de0336b73eee0c92f1deb85864d0444c');
   assert.equal(createHash('sha256').update(snapshotJs).digest('hex'),
-    '6ba45b31d7d51e20858b9308357c4a708eca10e4282924f718fed387b1dfaa8e');
+    '14883c8955c16244d623489631c7c33ceb4093b90e07a60e7f5dfd41c880097d');
   const committed = JSON.parse(snapshotJson.toString('utf8')) as { frozen: { kind: string } };
-  assert.equal(committed.frozen.kind, 'approved_frozen_case');
+  assert.equal(committed.frozen.kind, 'approved_frozen_delegated_export');
 });
 
 test('P16 approved delegated export: command-line public path refuses bad input and writes deterministic approved files', async (t) => {
@@ -1887,20 +1894,28 @@ test('P16 approved delegated export: command-line public path refuses bad input 
   assert.match(usage.stderr, /Usage: node dist\/apps\/explorer\/export\.js --approved/);
 });
 
-test('P16 explorer cleanliness: matched private values stay out of errors', async () => {
-  const snapshot = JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8')) as ExplorerBundle;
+test('P16 explorer cleanliness: matched private values stay out of errors', () => {
+  const snapshot = approvedExport();
   const forbidden = structuredClone(snapshot);
-  forbidden.handoff.notes = 'Handoff mentions copperline and ticket-PI-9 by name.';
-  assert.throws(() => assertExplorerBundleClean(forbidden, []), (error: unknown) => {
+  forbidden.action.purpose = 'Handoff mentions copperline and ticket-PI-9 by name.';
+  assert.throws(() => assertApprovedDelegatedFrozenExportClean(forbidden, []), (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
-    assert.match(message, /explorer bundle is not clean: a live token remains/);
+    assert.match(message, /approved delegated export is not clean: a live token remains/);
     assert.equal(message.includes('copperline'), false);
     assert.equal(message.includes('ticket-'), false);
     return true;
   });
   const tokenLeak = structuredClone(snapshot);
-  tokenLeak.handoff.notes = 'Uses hidden-explorer-token in the note.';
-  assert.throws(() => assertExplorerBundleClean(tokenLeak, ['hidden-explorer-token']), (error: unknown) => {
+  tokenLeak.action.purpose = 'Uses hidden-explorer-token in the note.';
+  assert.throws(() => assertApprovedDelegatedFrozenExportClean(tokenLeak, ['hidden-explorer-token']), (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    assert.match(message, /approved delegated export is not clean: a live token remains/);
+    assert.equal(message.includes('hidden-explorer-token'), false);
+    return true;
+  });
+  assert.throws(() => assertExplorerBundleClean(
+    { handoff: { notes: 'Uses hidden-explorer-token in the note.' } } as unknown as ExplorerBundle, ['hidden-explorer-token'],
+  ), (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     assert.match(message, /explorer bundle is not clean: a live token remains/);
     assert.equal(message.includes('hidden-explorer-token'), false);
@@ -1908,17 +1923,20 @@ test('P16 explorer cleanliness: matched private values stay out of errors', asyn
   });
 });
 
-test('P16 approved delegated export: public routes and files carry no approval record or hosted case facts', async () => {
+test('P16 approved delegated export: server and page code carry no approval logic or hosted case facts', async () => {
   const root = new URL('../../', STATIC_DIR);
   const text = (path: string) => readFile(new URL(path, root), 'utf8');
   for (const path of ['apps/api/hosted.ts', 'apps/api/hosted-serve.ts', 'apps/explorer/serve.ts',
-    'apps/explorer/index.html', 'apps/explorer/styles.css',
-    'apps/explorer/snapshot.json', 'apps/explorer/snapshot.js', 'deploy/p11/Dockerfile.hosted']) {
+    'apps/explorer/index.html', 'apps/explorer/styles.css', 'deploy/p11/Dockerfile.hosted']) {
     assert.doesNotMatch(await text(path),
       /approved_frozen_delegated_export|delegated_export_publication_approval|ARES_FROZEN_EXPORT_CANDIDATE|unapproved_frozen_export_candidate/, path);
   }
+  // The committed public snapshot is the approved export; it stays off the candidate markers.
+  for (const path of ['apps/explorer/snapshot.json', 'apps/explorer/snapshot.js']) {
+    assert.doesNotMatch(await text(path), /ARES_FROZEN_EXPORT_CANDIDATE|unapproved_frozen_export_candidate/, path);
+  }
   assert.doesNotMatch(await text('tests/p11/explorer.test.ts'),
-    /approved_frozen_delegated_export|delegated_export_publication_approval|ARES_FROZEN_EXPORT_CANDIDATE|unapproved_frozen_export_candidate/);
+    /ARES_FROZEN_EXPORT_CANDIDATE|unapproved_frozen_export_candidate|DelegatedExportCandidate/);
   for (const path of ['apps/explorer/delegated-public-export.ts', 'apps/explorer/export.ts']) {
     assert.doesNotMatch(await text(path),
       /ACC-PINV|1bc4b6e0|lab-defender|grant-p11c|approval-p11h|p03\.finance|p03\.billing|8810f03d/, path);
@@ -1936,13 +1954,14 @@ test('P16 candidate page server: loopback, read only, private file outside the r
   await assert.rejects(loadExportCandidate(fileURLToPath(new URL('snapshot.json', STATIC_DIR))),
     /outside the repository/);
   await assert.rejects(createCandidateServer({ bundlePath, port: 3101 }), /reserved/);
-  // The public example, an older preview and an edited candidate are all refused before anything is served.
+  // The public approved export, an older preview and an edited candidate are all refused before anything is served.
   const refused = async (value: unknown, why: RegExp) => {
     const other = join(folder, 'other.json');
     await writeFile(other, JSON.stringify(value));
     await assert.rejects(createCandidateServer({ bundlePath: other }), why);
   };
-  await refused(JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8')), /not a candidate bundle/);
+  await refused(JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8')),
+    /delegated export candidate rejected|not a candidate bundle/);
   await refused({ ...bundle, frozen: undefined, preview: bundle.frozen }, /not a candidate bundle/);
   await refused({ ...bundle, frozen: { ...bundle.frozen, kind: 'approved_frozen_case' } }, /rejected|not clean/);
   await refused({ ...bundle, frozen: { ...bundle.frozen, approval_status: 'approved' } }, /rejected|not clean/);
@@ -2109,12 +2128,16 @@ test('P16 public page: draws an approved delegated export with the same facts as
     .every((part) => part.attrs.href?.startsWith('#')), 'every link stays on the page');
 });
 
-test('P16 public page: keeps the human example and refuses unapproved, mismatched or incomplete exports', async () => {
-  const human: unknown = JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8'));
-  const example = await runPage('app.js', { ARES_EXPLORER_SNAPSHOT: human });
-  assert.match(example.main.text(), /One invoice held, then released/);
-  assert.match(example.frozen.text(), /^Demo caseExported/);
-  assert.equal(example.tabs.parts.length, 5);
+test('P16 public page: draws the published approved export and refuses unapproved, mismatched or incomplete files', async () => {
+  // Drawing happens only after the page restores the candidate header text and its
+  // SHA-256 matches the committed approval record.
+  const published: unknown = JSON.parse(await readFile(new URL('snapshot.json', STATIC_DIR), 'utf8'));
+  const example = await runPage('app.js', { ARES_EXPLORER_SNAPSHOT: published });
+  assert.match(example.main.text(), /An agent held one invoice\. Finance later released it\./);
+  assert.match(example.frozen.text(), /^Approved frozen, redacted delegated case\.Exported/);
+  assert.match(example.frozen.text(), /Approved for publication .* by Kail, ARES owner/);
+  assert.equal(example.tabs.parts.length, 8);
+  assert.equal(example.main.all().some((part) => part.attrs.id === 'source'), true);
 
   type Loose = Record<string, any>;
   const edit = (change: (copy: Loose) => void): Loose => {

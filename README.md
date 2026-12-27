@@ -39,18 +39,18 @@ The request, authorization, execution, effect, business impact and later recheck
 
 | Path | What it is for | Status |
 | --- | --- | --- |
-| Anonymous frozen explorer | Look through one completed synthetic case without an account | Available hosted at `https://ares.zoltra.io/explore` (JSON at `/showcase`) and locally. Read-only frozen snapshot; no cookies, live lab, writes or model calls. |
+| Anonymous frozen explorer | Look through one completed, redacted case without an account | Available hosted at `https://ares.zoltra.io/explore` (JSON at `/showcase`) and locally. Read-only frozen snapshot; no cookies, live lab, writes or model calls. |
 | Hosted shift | Work a shift at `https://ares.zoltra.io/shift` after a Zoltra signup or sign-in, with no invite, allowlist or workspace setup | Hosted sign-in, first-entry operator access, case claim, peer-visible display names, durable worker and private lab defender are live. V1-01 through V1-06 are accepted in the live lab evidence; V1-07 qualifying coverage remains open at 0 detected tactics; V1-08 is parked. |
 | Self-hosted lab | Investigate manually today, or connect your own defender | Manual case available now. The publisher-neutral defender contract is implemented by an example alternate defender process in [examples/alternate-defender/](examples/alternate-defender/README.md) and checked on an isolated synthetic lab with `npm run test:p12:alternate-defender`. The hosted private defender remains live. |
 
-The frozen explorer runs locally after the quick start below:
+The frozen explorer runs locally after the quick start below. Its committed snapshot is the approved, redacted delegated export; no export step is needed to serve it:
 
 ```sh
-npm run explorer:export
+npm run build
 node dist/apps/explorer/serve.js --port 4317
 ```
 
-Open `http://127.0.0.1:4317/explore`, or the same approved frozen snapshot hosted at `https://ares.zoltra.io/explore` (bundle JSON at `https://ares.zoltra.io/showcase`). The page serves only its own static files and cannot read the live lab, write data or call a model. The files and route names are described in [apps/explorer/README.md](apps/explorer/README.md). The hosted shift starts at `https://ares.zoltra.io/shift`.
+Open `http://127.0.0.1:4317/explore`, or the hosted snapshot at `https://ares.zoltra.io/explore` (bundle JSON at `https://ares.zoltra.io/showcase`). The page serves only its own static files and cannot read the live lab, write data or call a model. The files, route names and the separate local synthetic fixture exporter are described in [apps/explorer/README.md](apps/explorer/README.md). The hosted shift starts at `https://ares.zoltra.io/shift`.
 
 ## Quick start
 
@@ -84,7 +84,11 @@ The shorter invoice-dispute command is in the [local manual quickstart](docs/loc
 
 ## A complete case
 
-One synthetic case is available in two forms: the terminal walkthrough above and the frozen explorer. Both use fixture data and fake money, and neither contacts Zoltra or a real ERP.
+Two different examples live in this repository. The terminal walkthrough is a synthetic case with fixture data and fake money. The committed frozen explorer snapshot is the approved, redacted delegated hold built offline from reviewed records. Neither contacts Zoltra or a real ERP.
+
+**Committed explorer example (approved delegated export).** A customer dispute is recorded on supplier invoice `ACC-PINV-2026-00002` (`P11-SYN-TARGET-0001`, $240), where an approval on file names a different payee from the invoice record. An operator opens case `ref-001`. An owner-enabled standing grant (`authority-1`, revision 1) lets the defender agent's `bill.hold` run without a per-action decision; the connector applies the hold under `erp-finance-actor`, and a separate read under `erp-billing-actor` checks the invoice afterwards. A prior human hold (`prior-action-1`) and a refused request (`refused-action-1`) stay separate from the agent's hold (`delegated-action-1`). Later Finance (`finance-reviewer-1`) releases the hold under its own account with no payee confirmation recorded. Peer invoice `ACC-PINV-2026-00003` ($410) stays unpaid and payable, untouched. Five unknowns and the missing finding and handoff records are shown as gaps, not filled. The explorer shows this at `/explore`, `/showcase`, `#summary`, `#holds`, `#who`, `#approval`, `#release`, `#authority`, `#gaps` and `#source`.
+
+**Terminal walkthrough example.** `npm run walkthrough` runs one synthetic case:
 
 - **What was observed.** A billing clerk recorded a dispute on supplier invoice `PI-WIDE-0001`, with an approval on file that names a different payee from the current invoice record.
 - **Why it relates.** The billed amount and invoice number match the same invoice record under the same organization.
@@ -93,7 +97,7 @@ One synthetic case is available in two forms: the terminal walkthrough above and
 - **Business impact.** One invoice was paused before a payment run without moving money or changing any other invoice, then returned to its prior payable workflow state after review.
 - **Human decision.** A lab owner approved one narrow hold and later the release. The operator recorded a shift handoff to the owner, the owner acknowledged it, and the case stays open for a fresh supplier confirmation.
 
-The terminal run names the same facts in `npm run walkthrough`. The explorer shows them at `/explore`, `/showcase`, `#/evidence`, `#/finding`, `#/actions` and `#/handoff`. The version 1.0 request and response contract is printed as JSON Schema by `npm run --silent contract:schemas` and described in [docs/local-manual.md](docs/local-manual.md).
+A locally exported synthetic human example from `npm run explorer:export` shows the terminal walkthrough's facts at `#/explore`, `#/evidence`, `#/finding`, `#/actions` and `#/handoff`. The version 1.0 request and response contract is printed as JSON Schema by `npm run --silent contract:schemas` and described in [docs/local-manual.md](docs/local-manual.md).
 
 ## Scope of evidence
 

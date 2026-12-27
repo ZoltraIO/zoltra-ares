@@ -2,10 +2,12 @@
 // Live identifiers are replaced with stable explorer-only aliases at export.
 // The result is an allowlisted, read-only snapshot with no live IDs, no live
 // query path and no model output.
+import { isDeepStrictEqual } from 'node:util';
 import type { P11Scenario } from '../api/scenario.js';
 import { isInvoiceObservation } from '../../packages/contracts/v1.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
 import type { ActionView } from '../../packages/contracts/p08.js';
+import { dpReject, validateDelegatedExportCandidateFacts } from './delegated-candidate-validation.js';
 
 export const EXPLORER_BUNDLE_VERSION = '1.0';
 const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
@@ -414,8 +416,7 @@ export function buildExplorerBundle(
   return bundle;
 }
 
-export function assertExplorerBundleClean(bundle: ExplorerBundle, liveTokens: string[]): void {
-  const json = JSON.stringify(bundle);
+function cleanlinessProblems(json: string, liveTokens: string[]): string[] {
   const problems: string[] = [];
   if (UUID_PATTERN.test(json)) problems.push('a UUID-shaped identifier remains');
   UUID_PATTERN.lastIndex = 0;
@@ -440,9 +441,539 @@ export function assertExplorerBundleClean(bundle: ExplorerBundle, liveTokens: st
       : new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(forbidden)}(?![A-Za-z0-9_-])`, 'i');
     if (regex.test(json)) problems.push(`live token remains: ${forbidden}`);
   }
+  return problems;
+}
+
+export function assertExplorerBundleClean(bundle: ExplorerBundle, liveTokens: string[]): void {
+  const problems = cleanlinessProblems(JSON.stringify(bundle), liveTokens);
   if (problems.length) {
     throw new Error(`explorer bundle is not clean: ${[...new Set(problems)].join('; ')}`);
   }
+}
+
+// --- Unapproved frozen export candidate (offline allowlist extension) ---
+// One real delegated action from reviewed private receipts, shaped as a
+// candidate for the frozen explorer export. This is a separate bundle kind so
+// the approved human frozen case cannot be claimed without publication
+// approval. Every field is projected through this explicit shape.
+
+export const DELEGATED_EXPORT_CANDIDATE_VERSION = '1.0';
+
+export type DelegatedExportCandidateInvoiceState = {
+  name: string;
+  bill_no: string;
+  supplier: string;
+  status: string;
+  workflow_state: string;
+  on_hold: boolean;
+  outstanding_amount: number;
+  grand_total: number;
+  modified_at: string;
+  modified_by: string;
+  observed_at: string;
+};
+
+export type DelegatedExportCandidateFacts = {
+  provenance: {
+    evidence_label: string;
+    evidence_sha256: string;
+    evidence_generated_at: string;
+    public_base_commit: string;
+    receipt_sha256: Record<string, string>;
+  };
+  case: {
+    alias: string;
+    lab: string;
+    org: string;
+    invoice: string;
+    status: 'open';
+    owner: string;
+    opened_at: string;
+    revision: number;
+    opening_event_ref: string;
+  };
+  evidence: {
+    ref: string;
+    operation: 'invoice.dispute.recorded';
+    result: 'recorded';
+    occurred_at: string;
+    received_at: string;
+    actor: string;
+    actor_kind: 'human';
+    native_record: string;
+    source_revision: number;
+    org: string;
+    source: 'billing';
+    invoice: string;
+    invoice_number: string;
+    amount_minor: number;
+    currency: string;
+  };
+  attribution: {
+    created_activity: {
+      actor: string;
+      actor_kind: 'human';
+      role: 'customer';
+      source: 'billing';
+      record_ref: string;
+      operation: 'invoice.dispute.recorded';
+      occurred_at: string;
+      received_at: string;
+    };
+    detected_surfaced: {
+      actor: string;
+      actor_kind: 'human';
+      role: 'operator';
+      case_opened_at: string;
+      record_ref: string;
+      unknown: string;
+    };
+    chose_inquiry: {
+      actor: string;
+      actor_kind: 'human';
+      role: 'operator';
+      summary: string;
+      record_ref: string;
+      unknown: string;
+    };
+    chose_response: {
+      actor: string;
+      actor_kind: 'agent';
+      tool: 'bill.hold';
+      call_id: 'hold-1';
+      record_ref: string;
+      completed_at: string;
+      decision: 'allowed_by_grant';
+      prior_failed_turn_ref: string;
+      prior_failed_turn_at: string;
+    };
+    authorized: {
+      actor: string;
+      actor_kind: 'human';
+      role: 'owner';
+      kind: 'standing_grant';
+      record_ref: string;
+      revision: number;
+      granted_at: string;
+      per_action_decision_state: 'not_required';
+      setup_director_is_not_executing_account: true;
+    };
+    executed: {
+      actor: 'connector';
+      actor_kind: 'service';
+      work_kind: 'invoice.hold';
+      work_ref: string;
+      attempt_ref: string;
+      workflow_action: string;
+      erp_writer: string;
+      begun_at: string;
+      completed_at: string;
+      outcome: 'applied';
+    };
+    independently_checked: {
+      actor: 'connector';
+      actor_kind: 'service';
+      work_kind: 'invoice.recheck';
+      work_ref: string;
+      erp_reader: string;
+      erp_writer: string;
+      distinct_from_writer: true;
+      completed_at: string;
+      outcome: 'checked';
+    };
+    off_screen_manual_steps: Array<{
+      step: 'grant_setup' | 'comparison_attestation' | 'finance_release' | 'customer_reply_context';
+      actor: string;
+      role: string;
+      at: string;
+      record_ref: string;
+      note: string;
+    }>;
+    unknowns: string[];
+  };
+  authority: {
+    grant: {
+      alias: string;
+      revision: number;
+      action: 'bill.hold';
+      stored_status: 'active';
+      effective_status_at_read: 'expired_by_time';
+      read_at: string;
+      revoked: false;
+      revisions_count: number;
+      later_changes: 0;
+      granted_by: string;
+      granted_by_role: 'owner';
+      setup_kind: 'enable_grant';
+      setup_at: string;
+      setup_request_ref: string;
+      valid_from: string;
+      valid_until: string;
+      limit: { currency: string; max_amount: number; max_targets: number };
+      allowed_targets: string[];
+      invoice_class: 'supplier_invoice';
+      evidence_condition: string;
+      allowed_impact: string;
+      reversal: string;
+      expiry_behavior: 'stop_new_holds_keep_applied_hold_until_released';
+      exclusions: string[];
+    };
+    action_authorization: {
+      kind: 'standing_grant';
+      action: 'bill.hold';
+      grant_ref: string;
+      grant_revision: number;
+      checked_at: string;
+    };
+    action_decision: {
+      state: 'not_required';
+      reason: null;
+      request_id: null;
+      recorded_at: null;
+      principal_id: null;
+    };
+    per_action_decision_rows: 0;
+    setup_director_is_not_executing_account: true;
+  };
+  fresh_evidence: {
+    attestation_ref: string;
+    decision_kind: 'attest_source_readback';
+    decided_by: string;
+    decided_role: 'operator';
+    decided_at: string;
+    recorded_at: string;
+    evidence_recorded_at: string;
+    approved_payee: string;
+    erp_payee: string;
+    bill_no: string;
+    invoice: string;
+    invoice_revision: string;
+    approvals_for_invoice_total: number;
+    is_evidence_attestation_not_action_approval: true;
+  };
+  action: {
+    alias: string;
+    capability: 'bill.hold';
+    requester: string;
+    requester_kind: 'agent';
+    requested_at: string;
+    target_ref: string;
+    peer_ref: string;
+    purpose: string;
+    expected_effect: string;
+    impact: string;
+    undo: string;
+    no_reply: string;
+    recheck_at: string;
+    execution: {
+      work_ref: string;
+      attempt_ref: string;
+      approval_ref: string;
+      work_kind: 'invoice.hold';
+      workflow_action: string;
+      erp_writer: string;
+      created_at: string;
+      begun_at: string;
+      completed_at: string;
+      outcome: 'applied';
+      before: DelegatedExportCandidateInvoiceState;
+      after: DelegatedExportCandidateInvoiceState;
+    };
+    independent_check: {
+      work_ref: string;
+      reader: string;
+      writer: string;
+      distinct_identity: true;
+      outcome: 'checked';
+      work_kind: 'invoice.recheck';
+      created_at: string;
+      begun_at: string;
+      completed_at: string;
+      invoice_on_hold: true;
+      invoice_workflow_state: 'Approved Hold';
+      invoice_modified_at: string;
+      peer_on_hold: false;
+      peer_status: 'Unpaid';
+      peer_workflow_state: 'Pending Hold Review';
+      peer_modified_at: string;
+      due_rechecks_executed: number;
+      last_confirmed_at: string;
+    };
+    business_impact: {
+      summary: string;
+      peer_state: 'unpaid_and_payable';
+      business_health: 'healthy';
+      affected_target_refs: string[];
+      recorded_at: string;
+    };
+    peer: {
+      ref: string;
+      invoice: string;
+      bill_no: string;
+      supplier: string;
+      status: 'Unpaid';
+      workflow_state: 'Pending Hold Review';
+      on_hold: false;
+      outstanding_amount: number;
+      grand_total: number;
+      modified_at: string;
+      unchanged_before_after: true;
+      unchanged_across_rechecks: true;
+      unpaid_payable: true;
+    };
+    intervention_boundary: {
+      grant_owner: string;
+      grant_owner_role: 'owner';
+      reversal: string;
+      expiry_behavior: 'stop_new_holds_keep_applied_hold_until_released';
+      exclusions: string[];
+      owner_notified_of_lapse: true;
+      actual_release_by: string;
+      actual_release_at: string;
+      no_takeovers_on_case: true;
+      pause_context: 'context_only';
+    };
+    own_later_lapse: {
+      status: 'needs_investigation';
+      status_label: string;
+      reason: 'released_by_finance';
+      reason_label: string;
+      appeared_at: string;
+      observed_at: string;
+      released_by: string;
+      released_by_kind: 'human';
+      released_under_account: string;
+      previous_status: 'executed';
+      previous_confirmed_at: string;
+      previous_hold_revision: string;
+      current_revision: string;
+      current_status: 'Unpaid';
+      current_workflow_state: 'Pending Hold Review';
+      current_on_hold: false;
+      current_outstanding_amount: number;
+      current_observed_at: string;
+      finance_payee_confirmation: 'none_recorded';
+      owner_notified: true;
+      no_new_write_sent: true;
+      release_observation_ref: string;
+      owner_notification_ref: string;
+      final_recheck_run_ref: string;
+      final_recheck_work_ref: string;
+      payment_claim_limit: string;
+    };
+  };
+  not_attributed: {
+    prior_human_hold: {
+      alias: string;
+      requested_by: string;
+      request_kind: 'member';
+      requested_at: string;
+      approved_by: string;
+      approved_at: string;
+      status: 'needs_investigation';
+      status_label: string;
+      reason: 'released_by_finance';
+      reason_label: string;
+      appeared_at: string;
+      current_outstanding_amount: number;
+      current_observed_at: string;
+    };
+    refused_test_hold: {
+      alias: string;
+      requested_by: string;
+      requested_at: string;
+      status: 'refused';
+      refused_at: string;
+      refused_code: 'global_paused';
+    };
+  };
+  absence: {
+    finding_rows: number;
+    lab_wide_handoffs: number;
+    lab_wide_handoffs_used: false;
+    defender_turn_findings_shown: false;
+  };
+};
+
+export type DelegatedExportCandidateBundle = {
+  v: typeof DELEGATED_EXPORT_CANDIDATE_VERSION;
+  frozen: {
+    kind: 'unapproved_frozen_export_candidate';
+    label: 'Unapproved frozen export candidate';
+    approval_status: 'not_approved';
+    publication_allowed: false;
+    read_only: true;
+    gate_status: 'OPEN';
+    exported_at: string;
+    exported_date: string;
+    notice: string;
+  };
+  provenance: DelegatedExportCandidateFacts['provenance'] & {
+    builder: 'delegated-export-candidate-v1';
+    built_offline: true;
+    live_read: false;
+    publication_approval: 'none_recorded';
+    redaction: string;
+  };
+  case: DelegatedExportCandidateFacts['case'];
+  evidence: DelegatedExportCandidateFacts['evidence'];
+  attribution: DelegatedExportCandidateFacts['attribution'];
+  authority: DelegatedExportCandidateFacts['authority'];
+  fresh_evidence: DelegatedExportCandidateFacts['fresh_evidence'];
+  action: DelegatedExportCandidateFacts['action'];
+  not_attributed: DelegatedExportCandidateFacts['not_attributed'];
+  absent_records: DelegatedExportCandidateFacts['absence'] & {
+    case_scoped_finding: null;
+    case_scoped_handoff: null;
+    note: string;
+  };
+  limits: string[];
+};
+
+export type DelegatedExportCandidateOptions = {
+  exportedAt: string;
+  aliases?: Map<string, string> | Array<[string, string]>;
+  liveTokens?: string[];
+};
+
+export function buildDelegatedExportCandidateBundle(
+  source: DelegatedExportCandidateFacts, options: DelegatedExportCandidateOptions,
+): DelegatedExportCandidateBundle {
+  const exportedAtMs = Date.parse(options.exportedAt);
+  if (Number.isNaN(exportedAtMs)) dpReject('exportedAt is not a valid time');
+  const aliasMap = options.aliases instanceof Map
+    ? options.aliases
+    : new Map(options.aliases ?? []);
+  const aliased = aliasize(source, aliasMap);
+  validateDelegatedExportCandidateFacts(aliased, exportedAtMs);
+  const { absence, ...rest } = aliased;
+  const provenance = rest.provenance;
+  const bundle: DelegatedExportCandidateBundle = {
+    v: DELEGATED_EXPORT_CANDIDATE_VERSION,
+    frozen: {
+      kind: 'unapproved_frozen_export_candidate',
+      label: 'Unapproved frozen export candidate',
+      approval_status: 'not_approved',
+      publication_allowed: false,
+      read_only: true,
+      gate_status: 'OPEN',
+      exported_at: options.exportedAt,
+      exported_date: exportedDateLabel(options.exportedAt),
+      notice: 'Private frozen export candidate built offline from reviewed records. Not approved for publication; public example unchanged; gate OPEN.',
+    },
+    provenance: {
+      evidence_label: provenance.evidence_label,
+      evidence_sha256: provenance.evidence_sha256,
+      evidence_generated_at: provenance.evidence_generated_at,
+      public_base_commit: provenance.public_base_commit,
+      receipt_sha256: provenance.receipt_sha256,
+      builder: 'delegated-export-candidate-v1',
+      built_offline: true,
+      live_read: false,
+      publication_approval: 'none_recorded',
+      redaction: 'Hosted principals, emails, live record identifiers and API refs are replaced with stable export aliases using a caller-supplied mapping kept private.',
+    },
+    case: rest.case,
+    evidence: rest.evidence,
+    attribution: rest.attribution,
+    authority: rest.authority,
+    fresh_evidence: rest.fresh_evidence,
+    action: rest.action,
+    not_attributed: rest.not_attributed,
+    absent_records: {
+      ...absence,
+      case_scoped_finding: null,
+      case_scoped_handoff: null,
+      note: 'No operator finding row and no action-scoped handoff are stored for this case. The two lab-wide handoffs do not document this action and are not used. Defender tool-turn outputs are not shown as a case finding.',
+    },
+    limits: [
+      'Unapproved frozen export candidate. Not published or an approved frozen export; the public explorer example is unchanged and the P16 gate remains OPEN.',
+      'Built offline from reviewed read-only receipts. No live query, sign-in, hosted send, deployment, model call or write is part of it.',
+      'Hosted names, emails, live record IDs and API refs are replaced with export aliases. The alias map stays private.',
+      'No operator finding row or action-scoped handoff is stored for this case; none is shown or borrowed from another action.',
+      'Finance released the hold. The last readback shows the invoice Unpaid and not held, with the amount left to pay carried from that readback. No payee confirmation was recorded, and no reason for the release is recorded. No payment link is recorded; no claim goes beyond that.',
+      'The separate billing-reader account read the invoice again to independently check the write. Both steps ran under the same connector service; it is not a separate service.',
+      'The two other hold actions on this case are separate excluded history; their approval, lapse and readbacks are not attributed to this action.',
+      'Pauses on other cases or before this action are context only; none is claimed as a control on this action.',
+    ],
+  };
+  assertDelegatedExportCandidateClean(bundle, options.liveTokens ?? []);
+  return bundle;
+}
+
+export function assertDelegatedExportCandidateClean(
+  bundle: DelegatedExportCandidateBundle, liveTokens: string[] = [],
+): void {
+  const json = JSON.stringify(bundle);
+  const problems = cleanlinessProblems(json, liveTokens);
+  for (const [pattern, message] of [
+    [/\bact-[A-Za-z0-9]/i, 'an action identifier remains'],
+    [/\btt-[A-Za-z0-9]/i, 'a tool turn identifier remains'],
+    [/\bwork-[A-Za-z0-9]/i, 'a work identifier remains'],
+    [/\batt-[A-Za-z0-9]/i, 'an attempt identifier remains'],
+    [/\bhnd-[A-Za-z0-9]/i, 'a handoff identifier remains'],
+    [/\bapproval-[A-Za-z0-9]/i, 'an approval identifier remains'],
+    [/\bafter independent confirmation\b/i, 'a Finance payee-confirmation claim remains'],
+    [/\bFinance confirmed (?:the )?payee\b/i, 'a Finance payee-confirmation claim remains'],
+    [/\b(?:did not|didn't|has not|hasn't|never) confirm(?:ed)? (?:the )?payee\b/i, 'a negative payee-confirmation claim remains'],
+    [/\banalyst-[0-9a-f]{4,}/i, 'a hosted principal identifier remains'],
+    [/\berp-user-[a-z0-9-]+/i, 'a hosted ERP actor identifier remains'],
+    [/approved_frozen_case/i, 'an approved frozen case claim remains'],
+    [/"approval_status"\s*:\s*"approved"/i, 'an approval claim remains'],
+    [/"approval_status"\s*:\s*"(?!not_approved")[^"]+"/i, 'an approval status other than not_approved remains'],
+    [/"publication_allowed"\s*:\s*true/i, 'a publication claim remains'],
+    [/"gate_status"\s*:\s*"(?!OPEN")[^"]+"/i, 'a gate status other than OPEN remains'],
+  ] as Array<[RegExp, string]>) {
+    if (pattern.test(json)) problems.push(message);
+  }
+  if (bundle.frozen?.kind !== 'unapproved_frozen_export_candidate' ||
+      bundle.frozen?.label !== 'Unapproved frozen export candidate' ||
+      bundle.frozen?.approval_status !== 'not_approved' ||
+      bundle.frozen?.publication_allowed !== false ||
+      bundle.frozen?.gate_status !== 'OPEN' ||
+      bundle.frozen?.read_only !== true) {
+    problems.push('candidate header must stay unapproved, read-only and gate OPEN');
+  }
+  if (problems.length) {
+    throw new Error(`delegated export candidate is not clean: ${[...new Set(problems)].join('; ')}`);
+  }
+}
+
+export function serializeDelegatedExportCandidateJson(bundle: DelegatedExportCandidateBundle): string {
+  return `${JSON.stringify(bundle, null, 2)}\n`;
+}
+
+export function serializeDelegatedExportCandidateScript(bundle: DelegatedExportCandidateBundle): string {
+  return `// Generated offline as an unapproved frozen export candidate. Do not edit by hand.\nwindow.ARES_FROZEN_EXPORT_CANDIDATE = ${JSON.stringify(bundle, null, 2)};\n`;
+}
+
+// The candidate file must be exactly what the offline builder makes from its
+// own facts. An edited file fails either the builder's rules or this comparison.
+export function checkDelegatedExportCandidate(
+  value: unknown, liveTokens: string[] = [],
+): DelegatedExportCandidateBundle {
+  const bundle = value as DelegatedExportCandidateBundle;
+  if (!bundle || typeof bundle !== 'object' || !bundle.frozen || !bundle.provenance || !bundle.absent_records) {
+    throw new Error('delegated export candidate rejected: not a candidate bundle');
+  }
+  const { evidence_label, evidence_sha256, evidence_generated_at, public_base_commit, receipt_sha256 } = bundle.provenance;
+  const { finding_rows, lab_wide_handoffs, lab_wide_handoffs_used, defender_turn_findings_shown } = bundle.absent_records;
+  const facts = {
+    provenance: { evidence_label, evidence_sha256, evidence_generated_at, public_base_commit, receipt_sha256 },
+    case: bundle.case,
+    evidence: bundle.evidence,
+    attribution: bundle.attribution,
+    authority: bundle.authority,
+    fresh_evidence: bundle.fresh_evidence,
+    action: bundle.action,
+    not_attributed: bundle.not_attributed,
+    absence: { finding_rows, lab_wide_handoffs, lab_wide_handoffs_used, defender_turn_findings_shown },
+  } as DelegatedExportCandidateFacts;
+  const rebuilt = buildDelegatedExportCandidateBundle(facts, { exportedAt: bundle.frozen.exported_at, liveTokens });
+  if (!isDeepStrictEqual(rebuilt, bundle)) {
+    throw new Error('delegated export candidate rejected: the file differs from what the builder makes');
+  }
+  return rebuilt;
 }
 
 export function serializeBundleJson(bundle: ExplorerBundle): string {

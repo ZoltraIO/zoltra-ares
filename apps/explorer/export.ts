@@ -1,6 +1,9 @@
-// Exports the frozen anonymous explorer snapshot from one synthetic case.
+// Exports the frozen anonymous explorer snapshot from one synthetic case, or an
+// approved delegated export from a redacted candidate plus its approval record.
 // Run with: npm run explorer:export
-import { writeFile } from 'node:fs/promises';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   P11_CASE_INVOICE, P11_PEER_INVOICE, withP11Scenario, type P11Scenario,
 } from '../api/scenario.js';
@@ -8,9 +11,31 @@ import {
   buildExplorerBundle, serializeBundleJson, serializeBundleScript,
   type ExplorerBundle,
 } from './bundle.js';
+import {
+  buildApprovedDelegatedFrozenExport, checkApprovedDelegatedFrozenExport,
+  serializeApprovedDelegatedFrozenJson, serializeApprovedDelegatedFrozenScript,
+  type ApprovedDelegatedFrozenExport,
+} from './delegated-public-export.js';
 
 // Compiled output lives in dist/apps/explorer; the static explorer files live in apps/explorer.
 const OUT_DIR = new URL('../../../apps/explorer/', import.meta.url);
+const REPO_ROOT = new URL('../../../', import.meta.url);
+
+// Private delegated-export inputs stay outside this public repository. A missing
+// path is left to the reader, which reports that it could not be read.
+async function rejectInsideRepository(path: string, label: string): Promise<void> {
+  let resolved: string;
+  try {
+    resolved = await realpath(path);
+  } catch {
+    return;
+  }
+  const root = await realpath(fileURLToPath(REPO_ROOT));
+  const inside = relative(root, resolved);
+  if (inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside)) {
+    throw new Error(`approved delegated export rejected: keep the ${label} outside the repository`);
+  }
+}
 
 // The only fixture the exporter may publish. The guard rejects any other
 // scenario before serialization; the bundle cleanliness assertion is a
@@ -128,14 +153,110 @@ export async function exportExplorer(): Promise<{ bundle: ExplorerBundle; export
   return { bundle, exportedAt };
 }
 
+export type ApprovedDelegatedExportResult = {
+  bundle: ApprovedDelegatedFrozenExport;
+  candidateSha256: string;
+  exportedAt: string;
+};
+
+// The only delegated public export path. Everything is read and verified before
+// the first public file is written: a missing approval record, another decision,
+// a different candidate SHA-256 or changed/unbuildable candidate content stops
+// the export with no file written.
+export async function exportApprovedDelegatedExplorer(options: {
+  candidatePath: string;
+  approvalPath: string;
+  outDir?: URL;
+  liveTokens?: string[];
+}): Promise<ApprovedDelegatedExportResult> {
+  const reject = (reason: string): never => {
+    throw new Error(`approved delegated export rejected: ${reason}`);
+  };
+  await rejectInsideRepository(options.candidatePath, 'private candidate artifact');
+  let candidateBytes: Buffer;
+  try {
+    candidateBytes = await readFile(options.candidatePath);
+  } catch {
+    return reject('the redacted candidate artifact could not be read');
+  }
+  await rejectInsideRepository(options.approvalPath, 'publication approval record');
+  let approvalText: string;
+  try {
+    approvalText = await readFile(options.approvalPath, 'utf8');
+  } catch {
+    return reject('a publication approval record is required');
+  }
+  let approvalValue: unknown;
+  try {
+    approvalValue = JSON.parse(approvalText);
+  } catch {
+    return reject('the approval record is not valid JSON');
+  }
+  const buildOptions = { liveTokens: options.liveTokens ?? [] };
+  const bundle = buildApprovedDelegatedFrozenExport(candidateBytes, approvalValue, buildOptions);
+  checkApprovedDelegatedFrozenExport(bundle, candidateBytes, approvalValue, buildOptions);
+  const outDir = options.outDir ?? OUT_DIR;
+  const json = serializeApprovedDelegatedFrozenJson(bundle);
+  const script = serializeApprovedDelegatedFrozenScript(bundle);
+  await writeFile(new URL('snapshot.json', outDir), json, 'utf8');
+  await writeFile(new URL('snapshot.js', outDir), script, 'utf8');
+  return {
+    bundle,
+    candidateSha256: bundle.provenance.source_candidate_sha256,
+    exportedAt: bundle.frozen.exported_at,
+  };
+}
+
 const isEntry = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
 if (isEntry) {
-  exportExplorer().then(({ bundle, exportedAt }) => {
-    process.stdout.write(
-      `Explorer snapshot exported at ${exportedAt} (${bundle.frozen.exported_date}): ` +
-      `${bundle.actions.length} actions, no live identifiers.\n`);
-  }).catch((error: unknown) => {
-    process.stderr.write(`Explorer export failed: ${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 1;
-  });
+  const argv = process.argv.slice(2);
+  if (argv.includes('--approved')) {
+    const arg = (name: string): string | undefined => {
+      const at = argv.indexOf(name);
+      return at === -1 ? undefined : argv[at + 1];
+    };
+    const candidatePath = arg('--candidate');
+    const approvalPath = arg('--approval');
+    const outPath = arg('--out');
+    const liveTokensPath = arg('--live-tokens');
+    if (!candidatePath || !approvalPath) {
+      process.stderr.write(
+        'Usage: node dist/apps/explorer/export.js --approved --candidate <file> --approval <file> [--out <dir>] [--live-tokens <file>]\n');
+      process.exitCode = 1;
+    } else {
+      const outDir = outPath
+        ? pathToFileURL(resolve(outPath).endsWith(sep) ? resolve(outPath) : `${resolve(outPath)}${sep}`)
+        : undefined;
+      (async () => {
+        let liveTokens: string[] | undefined;
+        if (liveTokensPath) {
+          await rejectInsideRepository(liveTokensPath, 'live-token list');
+          let tokenText: string;
+          try {
+            tokenText = await readFile(liveTokensPath, 'utf8');
+          } catch {
+            throw new Error('approved delegated export rejected: the live-token list could not be read');
+          }
+          liveTokens = tokenText.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+        }
+        return exportApprovedDelegatedExplorer({ candidatePath, approvalPath, outDir, liveTokens });
+      })().then(({ bundle, candidateSha256 }) => {
+        process.stdout.write(
+          `Approved delegated explorer snapshot exported from candidate ${candidateSha256} ` +
+          `(${bundle.frozen.exported_date}): ${bundle.limits.length} limits, no live identifiers.\n`);
+      }).catch((error: unknown) => {
+        process.stderr.write(`Explorer export failed: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.exitCode = 1;
+      });
+    }
+  } else {
+    exportExplorer().then(({ bundle, exportedAt }) => {
+      process.stdout.write(
+        `Explorer snapshot exported at ${exportedAt} (${bundle.frozen.exported_date}): ` +
+        `${bundle.actions.length} actions, no live identifiers.\n`);
+    }).catch((error: unknown) => {
+      process.stderr.write(`Explorer export failed: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 1;
+    });
+  }
 }

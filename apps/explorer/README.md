@@ -32,6 +32,35 @@ The rail routes are `#/explore`, `#/evidence`, `#/finding`, `#/actions` and `#/h
 
 All text is inserted as DOM text nodes, never as markup. Long identifiers wrap instead of hiding behind an ellipsis. No score appears anywhere.
 
+## Unapproved frozen export candidate (offline allowlist only)
+
+`bundle.ts` and `delegated-candidate-validation.ts` also have an offline builder and validator for a separate, unapproved frozen export candidate (`unapproved_frozen_export_candidate`). No candidate file is included in this repository, and the public explorer page, `snapshot.json`, `snapshot.js`, the server and the hosted image do not reference or serve it. Its header stays `approval_status: 'not_approved'`, `publication_allowed: false`, `read_only: true` and `gate_status: 'OPEN'`; the builder refuses approval, publication or other gate claims, and a candidate file must rebuild identically from its own facts. A public swap needs publication approval.
+
+## Approved delegated export (approval-gated public path)
+
+`delegated-public-export.ts` turns one exact, unapproved candidate artifact plus one recorded publication approval into a public-shape approved delegated export (`approved_frozen_delegated_export`). It is offline and writes nothing until every check passes. The approval record names the SHA-256 of the exact redacted candidate artifact bytes:
+
+```json
+{
+  "kind": "delegated_export_publication_approval",
+  "decision": "approved",
+  "candidate_sha256": "<64 lowercase hex characters of the exact candidate artifact bytes>",
+  "approved_at": "<ISO time not before the candidate export>",
+  "approved_by": "<non-empty label>"
+}
+```
+
+The approved bundle keeps every candidate fact section and limits 2–8 unchanged. Only the header (`kind: 'approved_frozen_delegated_export'`, `label: 'Approved frozen, redacted delegated case'`, `approval_status: 'approved'`, `publication_allowed: true`, `read_only: true`, `gate_status: 'APPROVED_FOR_PUBLICATION'`), `provenance` (`source_candidate_sha256`, `builder: 'delegated-approved-export-v1'`, `publication_approval: 'approved'`), a top-level `approval` record and limit 1 change. The serializer writes `snapshot.json` and `snapshot.js` with the same `window.ARES_EXPLORER_SNAPSHOT` global as the public example; the page renderer still needs approved-kind support before any swap.
+
+Run it only after publication approval exists:
+
+```sh
+npm run build
+node dist/apps/explorer/export.js --approved --candidate <file outside this repository> --approval <file outside this repository> [--out <directory>] [--live-tokens <file outside this repository>]
+```
+
+A missing approval record, a decision other than `approved`, a different `candidate_sha256`, a reformatted or non-canonical candidate, a candidate that does not rebuild from its own facts, or a candidate, approval or live-token list inside this repository stops the export before either snapshot file is written. The optional live-token file has one private token per line and is checked the same way as the candidate's live-token list. The repository's committed `snapshot.json` and `snapshot.js` stay the approved human example until a real approved export is published; no candidate artifact or approval record is included here. The current public page and candidate page still need a reviewed change before they can render the approved kind.
+
 ## Limits
 
 Synthetic fixture only. The same committed frozen snapshot and static files are served by the hosted ARES service at `https://ares.zoltra.io/explore` and `https://ares.zoltra.io/showcase`, with the same no-cookie, no-live-ID, method and Content-Security-Policy rules described above. No live lab, write route, account or model call is part of this explorer, and no released case is claimed.

@@ -564,9 +564,23 @@ async function attachSequenceEvidence(
   return { attachments, updatedCases: casesUpdated };
 }
 
+function caseLinksFromIndex(caseIndex: P19CaseIndex): P19CaseLink[] {
+  const links: P19CaseLink[] = [];
+  for (const scope of caseIndex.byCase.values()) {
+    for (const ref of scope.refs) links.push({ case_id: scope.case_id, evidence_ref: ref });
+  }
+  return links;
+}
+
 // Shared lifecycle step used by operator sync, normal connector ingress and
 // authenticated case changes. The caller owns the transaction and must already
 // hold the lab row lock (`labs ... FOR NO KEY UPDATE`) before calling.
+//
+// Attachment can link a sequence that did not share a case ref when the sync
+// started (another correlated sequence may attach its refs to the same case).
+// The sync therefore re-evaluates after attachments until no further ref is
+// attached, so case attachment and stored revision history agree without a
+// following manual sync.
 export async function runP19SequenceSync(
   db: PoolClient,
   options: { labId: string; recordedBy: string; attach: P19AttachPlan },
@@ -575,9 +589,6 @@ export async function runP19SequenceSync(
   await ensureP19Schema(db);
   const loaded = await loadP19Observations(db, labId);
   const caseIndex = await loadCaseIndex(db, labId);
-  const evaluated: P19EvaluatedSequence[] = evaluateP19Sequences({
-    labId, normal: loaded.normal, cases: caseIndex.links,
-  });
   const storedRows = await db.query<StoredSequenceRow>(
     'SELECT sequence_id, revision, view, qualification FROM p19_sequences WHERE lab_id=$1 FOR UPDATE', [labId]);
   const stored = new Map<string, {
@@ -592,89 +603,112 @@ export async function runP19SequenceSync(
   }
   const revisions: P19SequenceRevisionAck[] = [];
   let createdCount = 0;
-  let unchanged = 0;
-  const materialized = new Map<string, P19SequenceView>();
+  const materialized = new Map<string, { view: P19SequenceView; revision: number }>();
   const created: Array<{
     view: P19SequenceView; behavior: P19EvaluatedSequence['behavior']; revision: number;
   }> = [];
-  for (const entry of evaluated) {
-    const prior = stored.get(entry.view.sequence_id);
-    if (prior && sameSequenceView(prior.view, entry.view)) {
-      unchanged += 1;
-      materialized.set(entry.view.sequence_id,
-        { ...prior.view, revision: prior.revision, pending_sync: false });
-      continue;
-    }
-    const nextRevision = (prior?.revision ?? 0) + 1;
-    const view: P19SequenceView = {
-      ...entry.view, revision: nextRevision, pending_sync: false,
-    };
-    if (!isP19SequenceView(view)) throw new Error('invalid_p19_sequence_view');
-    const syncReason = syncReasonFor(prior?.view ?? null, entry.view);
-    const evidenceRefs = JSON.stringify(view.evidence_refs);
-    const linkedCaseIds = JSON.stringify(view.linked_case_ids);
-    const viewJson = JSON.stringify(view);
-    await db.query(`
-      INSERT INTO p19_sequence_revisions(
-        lab_id, sequence_id, revision, kind, org_id, state, classification,
-        completeness, reported, rule_id, rule_revision, evidence_refs,
-        linked_case_ids, sync_reason, recorded_by, view)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16::jsonb)`, [
-      labId, view.sequence_id, nextRevision, view.kind, view.org_id, view.state,
-      view.classification, view.completeness, view.reported, view.rule_id,
-      view.rule_revision, evidenceRefs, linkedCaseIds, syncReason, recordedBy, viewJson,
-    ]);
-    await db.query(`
-      INSERT INTO p19_sequences(
-        lab_id, sequence_id, kind, org_id, revision, state, classification,
-        completeness, reported, rule_id, rule_revision, evidence_refs,
-        linked_case_ids, view, updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,clock_timestamp())
-      ON CONFLICT (lab_id, sequence_id) DO UPDATE SET
-        revision=EXCLUDED.revision, state=EXCLUDED.state,
-        classification=EXCLUDED.classification, completeness=EXCLUDED.completeness,
-        reported=EXCLUDED.reported, evidence_refs=EXCLUDED.evidence_refs,
-        linked_case_ids=EXCLUDED.linked_case_ids, view=EXCLUDED.view,
-        updated_at=clock_timestamp()`, [
-      labId, view.sequence_id, view.kind, view.org_id, nextRevision, view.state,
-      view.classification, view.completeness, view.reported, view.rule_id,
-      view.rule_revision, evidenceRefs, linkedCaseIds, viewJson,
-    ]);
-    createdCount += 1;
-    if (revisions.length < 100) {
-      revisions.push({
-        sequence_id: view.sequence_id, revision: nextRevision,
-        state: view.state, classification: view.classification,
-      });
-    }
-    materialized.set(view.sequence_id, view);
-    created.push({ view, behavior: entry.behavior, revision: nextRevision });
-  }
+  const createdBySequence = new Map<string, number>();
+  const attachedEvidence: P19SequenceAttachment[] = [];
+  const caseUpdates = new Map<string, P19SequenceUpdatedCase>();
+  let lastEvaluated: P19EvaluatedSequence[] = [];
 
-  // Auto-attach only for correlated sequences from the live evaluation;
-  // split and withdrawn sequences never extend a case.
-  const correlated = evaluated
-    .filter((entry) => entry.view.state === 'correlated')
-    .map((entry) => materialized.get(entry.view.sequence_id) ?? entry.view);
-  let attached: { attachments: P19SequenceAttachment[]; updatedCases: P19SequenceUpdatedCase[] } = {
-    attachments: [], updatedCases: [],
-  };
-  if (attach.kind !== 'none' && correlated.length > 0) {
-    const state = await loadOpenCases(db, labId);
-    let principalFor: (row: OpenCaseRow) => Promise<P19LabPrincipal | null>;
-    if (attach.kind === 'all') {
-      const principal = attach.principal;
-      principalFor = async () => principal;
-    } else if (attach.kind === 'case') {
-      const principal = attach.principal;
-      const target = state.cases.filter((row) => row.case_id === attach.caseId);
-      state.cases = target;
-      principalFor = async () => principal;
-    } else {
-      principalFor = await caseOwnerPrincipals(db, labId, new Map());
+  // Every continuing pass persists at least one new case attachment, and a
+  // case holds at most 20 evidence refs, so this loop terminates.
+  for (;;) {
+    const evaluated: P19EvaluatedSequence[] = evaluateP19Sequences({
+      labId, normal: loaded.normal, cases: caseLinksFromIndex(caseIndex),
+    });
+    lastEvaluated = evaluated;
+    for (const entry of evaluated) {
+      const sequenceId = entry.view.sequence_id;
+      const priorStored = stored.get(sequenceId);
+      const priorMaterialized = materialized.get(sequenceId);
+      const priorView = priorMaterialized?.view ?? priorStored?.view;
+      if (priorView && sameSequenceView(priorView, entry.view)) {
+        if (!priorMaterialized && priorStored) {
+          materialized.set(sequenceId, {
+            view: { ...priorStored.view, revision: priorStored.revision, pending_sync: false },
+            revision: priorStored.revision,
+          });
+        }
+        continue;
+      }
+      const nextRevision = (priorMaterialized?.revision ?? priorStored?.revision ?? 0) + 1;
+      const view: P19SequenceView = {
+        ...entry.view, revision: nextRevision, pending_sync: false,
+      };
+      if (!isP19SequenceView(view)) throw new Error('invalid_p19_sequence_view');
+      const syncReason = syncReasonFor(priorView ?? null, entry.view);
+      const evidenceRefs = JSON.stringify(view.evidence_refs);
+      const linkedCaseIds = JSON.stringify(view.linked_case_ids);
+      const viewJson = JSON.stringify(view);
+      await db.query(`
+        INSERT INTO p19_sequence_revisions(
+          lab_id, sequence_id, revision, kind, org_id, state, classification,
+          completeness, reported, rule_id, rule_revision, evidence_refs,
+          linked_case_ids, sync_reason, recorded_by, view)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16::jsonb)`, [
+        labId, view.sequence_id, nextRevision, view.kind, view.org_id, view.state,
+        view.classification, view.completeness, view.reported, view.rule_id,
+        view.rule_revision, evidenceRefs, linkedCaseIds, syncReason, recordedBy, viewJson,
+      ]);
+      await db.query(`
+        INSERT INTO p19_sequences(
+          lab_id, sequence_id, kind, org_id, revision, state, classification,
+          completeness, reported, rule_id, rule_revision, evidence_refs,
+          linked_case_ids, view, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,clock_timestamp())
+        ON CONFLICT (lab_id, sequence_id) DO UPDATE SET
+          revision=EXCLUDED.revision, state=EXCLUDED.state,
+          classification=EXCLUDED.classification, completeness=EXCLUDED.completeness,
+          reported=EXCLUDED.reported, evidence_refs=EXCLUDED.evidence_refs,
+          linked_case_ids=EXCLUDED.linked_case_ids, view=EXCLUDED.view,
+          updated_at=clock_timestamp()`, [
+        labId, view.sequence_id, view.kind, view.org_id, nextRevision, view.state,
+        view.classification, view.completeness, view.reported, view.rule_id,
+        view.rule_revision, evidenceRefs, linkedCaseIds, viewJson,
+      ]);
+      createdCount += 1;
+      if (revisions.length < 100) {
+        revisions.push({
+          sequence_id: view.sequence_id, revision: nextRevision,
+          state: view.state, classification: view.classification,
+        });
+      }
+      materialized.set(sequenceId, { view, revision: nextRevision });
+      created.push({ view, behavior: entry.behavior, revision: nextRevision });
+      createdBySequence.set(sequenceId, nextRevision);
     }
-    attached = await attachSequenceEvidence(
-      db, labId, correlated, state, principalFor, caseIndex.byCase);
+
+    // Auto-attach only for correlated sequences from the live evaluation;
+    // split and withdrawn sequences never extend a case.
+    const correlated = evaluated
+      .filter((entry) => entry.view.state === 'correlated')
+      .map((entry) => materialized.get(entry.view.sequence_id)?.view ?? entry.view);
+    let attachedThisPass = 0;
+    if (attach.kind !== 'none' && correlated.length > 0) {
+      const state = await loadOpenCases(db, labId);
+      let principalFor: (row: OpenCaseRow) => Promise<P19LabPrincipal | null>;
+      if (attach.kind === 'all') {
+        const principal = attach.principal;
+        principalFor = async () => principal;
+      } else if (attach.kind === 'case') {
+        const principal = attach.principal;
+        const target = state.cases.filter((row) => row.case_id === attach.caseId);
+        state.cases = target;
+        principalFor = async () => principal;
+      } else {
+        principalFor = await caseOwnerPrincipals(db, labId, new Map());
+      }
+      const attached = await attachSequenceEvidence(
+        db, labId, correlated, state, principalFor, caseIndex.byCase);
+      attachedThisPass = attached.attachments.length;
+      for (const item of attached.attachments) {
+        if (attachedEvidence.length < 200) attachedEvidence.push(item);
+      }
+      for (const item of attached.updatedCases) caseUpdates.set(item.case_id, item);
+    }
+    if (attachedThisPass === 0) break;
   }
 
   // Record actual qualification per saved revision after same-transaction
@@ -685,43 +719,70 @@ export async function runP19SequenceSync(
   // case refs could have changed this sync (created revisions or a case attach
   // happened) and its recorded qualification is known. Legacy null rows stay
   // unknown. Merges, unrelated uploads and replays skip this whole pass.
-  const caseRefsMayHaveChanged = created.length > 0 || attached.attachments.length > 0 ||
+  const caseRefsMayHaveChanged = created.length > 0 || attachedEvidence.length > 0 ||
     attach.kind === 'case';
   const hasKnownQualification = [...stored.values()].some((row) => row.qualification !== null);
   if (caseRefsMayHaveChanged && (created.length > 0 || hasKnownQualification)) {
     const observationsByRef = new Map(loaded.normal.map((entry) => [entry.ref, entry]));
-    const createdById = new Map(created.map((entry) => [entry.view.sequence_id, entry]));
-    for (const entry of evaluated) {
+    for (const entry of created) {
       const sequenceId = entry.view.sequence_id;
-      const prior = stored.get(sequenceId);
-      const createdEntry = createdById.get(sequenceId);
-      if (!createdEntry && !prior) continue;
-      if (!createdEntry && prior?.qualification === null) continue;
-      const revision = createdEntry ? createdEntry.revision : prior!.revision;
-      const qualification = qualificationForView({
-        view: materialized.get(sequenceId) ?? entry.view, behavior: entry.behavior,
-        observations: observationsByRef, cases: caseIndex.byCase,
-      });
-      if (!createdEntry && qualification === prior!.qualification) continue;
+      const latestRevision = createdBySequence.get(sequenceId);
+      const qualification = latestRevision === entry.revision
+        ? qualificationForView({
+          view: entry.view, behavior: entry.behavior,
+          observations: observationsByRef, cases: caseIndex.byCase,
+        })
+        : 'unqualified';
       await db.query(`
         UPDATE p19_sequence_revisions SET qualification=$4
         WHERE lab_id=$1 AND sequence_id=$2 AND revision=$3`, [
-        labId, sequenceId, revision, qualification,
+        labId, sequenceId, entry.revision, qualification,
+      ]);
+      if (latestRevision === entry.revision) {
+        await db.query(`
+          UPDATE p19_sequences SET qualification=$3
+          WHERE lab_id=$1 AND sequence_id=$2 AND revision=$4`, [
+          labId, sequenceId, qualification, entry.revision,
+        ]);
+      }
+    }
+    for (const entry of lastEvaluated) {
+      const sequenceId = entry.view.sequence_id;
+      if (createdBySequence.has(sequenceId)) continue;
+      const prior = stored.get(sequenceId);
+      if (!prior || prior.qualification === null) continue;
+      const qualification = qualificationForView({
+        view: materialized.get(sequenceId)?.view ?? entry.view, behavior: entry.behavior,
+        observations: observationsByRef, cases: caseIndex.byCase,
+      });
+      if (qualification === prior.qualification) continue;
+      await db.query(`
+        UPDATE p19_sequence_revisions SET qualification=$4
+        WHERE lab_id=$1 AND sequence_id=$2 AND revision=$3`, [
+        labId, sequenceId, prior.revision, qualification,
       ]);
       await db.query(`
         UPDATE p19_sequences SET qualification=$3
         WHERE lab_id=$1 AND sequence_id=$2 AND revision=$4`, [
-        labId, sequenceId, qualification, revision,
+        labId, sequenceId, qualification, prior.revision,
       ]);
     }
   }
 
+  let unchanged = 0;
+  for (const entry of lastEvaluated) {
+    const sequenceId = entry.view.sequence_id;
+    if (createdBySequence.has(sequenceId)) continue;
+    const prior = stored.get(sequenceId);
+    if (prior && sameSequenceView(prior.view, entry.view)) unchanged += 1;
+  }
+
   return {
-    evaluatedSequences: evaluated.length,
+    evaluatedSequences: lastEvaluated.length,
     createdRevisions: createdCount,
     unchangedSequences: unchanged,
     sequenceRevisions: revisions,
-    attachedEvidence: attached.attachments,
-    casesUpdated: attached.updatedCases,
+    attachedEvidence,
+    casesUpdated: [...caseUpdates.values()].slice(0, 50),
   };
 }

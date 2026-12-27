@@ -46,7 +46,7 @@ const META: Readonly<Record<string, ReconciliationMeta>> = {
       { kind: 'operation', name: 'agent.instruction.executed' },
       { kind: 'field', name: 'instruction_source' },
     ],
-    detail: 'Deployed ai-agent emits work steps, coordinator requests, queue transitions, assignments and tool decisions. No agent instruction execution or retrieved-document source field is recorded.',
+    detail: 'Deployed ai-agent emits work steps, coordinator requests, queue transitions, assignments, tool decisions with input observation refs and committed-action receipts. No agent instruction execution or retrieved-document source field is recorded.',
   },
   'atlas-context-poisoning': {
     classification: 'missing_field',
@@ -82,7 +82,7 @@ const META: Readonly<Record<string, ReconciliationMeta>> = {
       { kind: 'field', name: 'destination' },
       { kind: 'field', name: 'items_sent' },
     ],
-    detail: 'Deployed ai-agent tool-decision receipts record authorization decisions on named tools for a case; they do not record completed outbound webhook calls, destination or item counts.',
+    detail: 'Deployed ai-agent tool-decision receipts record decisions on named bill tools for a case and committed-action receipts record bounded bill outcomes and readbacks; they do not record completed outbound webhook calls, destination or item counts.',
   },
   'atlas-cost-harvesting': {
     classification: 'source_absent',
@@ -97,7 +97,7 @@ const META: Readonly<Record<string, ReconciliationMeta>> = {
       { kind: 'field', name: 'to_scope' },
       { kind: 'field', name: 'subsequent_action' },
     ],
-    detail: 'Deployed ai-agent emits authoritative P04 assignment revisions and P08 tool decision receipts. No tool-scope grant change event or subsequent newly permitted action field is recorded.',
+    detail: 'Deployed ai-agent emits authoritative P04 assignment revisions, P08 tool decision receipts and committed-action snapshots. No tool-scope grant change event or subsequent newly permitted action field is recorded.',
   },
   'atlas-agent-config-credential': {
     classification: 'missing_field',
@@ -143,7 +143,7 @@ const META: Readonly<Record<string, ReconciliationMeta>> = {
       { kind: 'field', name: 'readback' },
       { kind: 'predicate_semantics', name: 'snapshot_not_change_event' },
     ],
-    detail: 'Deployed ERP emits erp.purchase_invoice.revision_recorded snapshots with invoice_revision and amount_minor. It does not emit amount-modified events or a confirmed readback field; a change is only derivable by comparing successive revisions of the same org and invoice.',
+    detail: 'Deployed ERP emits erp.purchase_invoice.revision_recorded snapshots with invoice_revision and amount_minor. P08 committed-action readbacks confirm bounded bill state but emit no erp.invoice.amount_modified event; a change is only derivable by comparing successive ERP revisions of the same org and invoice.',
   },
   'enterprise-web-service-exfiltration': {
     classification: 'source_absent',

@@ -26,6 +26,7 @@ export const DEPLOYED_OPERATIONS: readonly DeployedOperation[] = [
   { source: 'ai-agent', operation: 'agent.queue_transition.recorded', mode: 'exact' },
   { source: 'ai-agent', operation: 'agent.assignment.recorded', mode: 'exact' },
   { source: 'ai-agent', operation: 'agent.tool_decision.recorded', mode: 'exact' },
+  { source: 'ai-agent', operation: 'agent.action.recorded', mode: 'exact' },
   { source: 'settlement', operation: 'settlement.', mode: 'prefix' },
 ];
 

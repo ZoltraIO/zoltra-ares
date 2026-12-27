@@ -24,8 +24,8 @@ import {
   type ZammadTicketRaw, type ZammadUserRaw,
 } from './native-sensors.js';
 import {
-  mapP04Assignments, mapP08ToolDecisions, participantProfiles,
-  type P08ToolCallRaw,
+  mapP04Assignments, mapP08ActionRecords, mapP08ToolDecisions, participantProfiles,
+  type P08ActionRaw, type P08ToolCallRaw,
 } from './p19-sensors.js';
 
 const Closed = { additionalProperties: false };
@@ -352,23 +352,39 @@ async function readP04(config: AiAgentSourceConfig['p04'], orgId: string) {
          AND to_regclass('public.cases') IS NOT NULL AS present`);
     const p08Available = p08Tables.rows[0]?.present === true;
     let toolDecisions: P08ToolCallRaw[] = [];
+    let actions: P08ActionRaw[] = [];
+    let p08ActionsAvailable = false;
     if (p08Available) {
       const calls = await client.query<P08ToolCallRaw>(`
         SELECT k.turn_id, k.call_id, t.agent_id, t.case_id::text AS case_id,
-               c.org_id AS org_id, t.document, k.outcome, k.recorded_at
+               c.org_id AS org_id, t.document, t.packet, k.outcome, k.recorded_at
         FROM p08_tool_calls k
         JOIN p08_tool_turns t ON t.lab_id=k.lab_id AND t.turn_id=k.turn_id
         JOIN cases c ON c.lab_id=t.lab_id AND c.case_id=t.case_id
         WHERE k.lab_id=$1
         ORDER BY k.recorded_at, k.turn_id, k.position`, [config.lab_id]);
       toolDecisions = calls.rows;
+      const actionTable = await client.query<{ present: boolean }>(`
+        SELECT to_regclass('public.p08_actions') IS NOT NULL AS present`);
+      p08ActionsAvailable = actionTable.rows[0]?.present === true;
+      if (p08ActionsAvailable) {
+        const actionRows = await client.query<P08ActionRaw>(`
+          SELECT c.org_id AS org_id, a.view
+          FROM p08_actions a
+          JOIN cases c ON c.lab_id=a.lab_id AND c.case_id=a.case_id
+          WHERE a.lab_id=$1 AND c.org_id=$2
+          ORDER BY a.updated_at, a.action_id`, [config.lab_id, orgId]);
+        actions = actionRows.rows;
+      }
     }
     return {
       participants: participants.rows as P04ParticipantRaw[],
       obligations: obligations.rows as P04ObligationRaw[],
       steps: steps.rows as P04StepRaw[],
       p08Available,
+      p08ActionsAvailable,
       toolDecisions,
+      actions,
     };
   } finally {
     await client.end();
@@ -701,10 +717,11 @@ export async function collectNativeSource(
     const eligible = new Set([...openrig.businessQitems, ...owners.keys()]);
     const openrigRecords = mapOpenRigTransitions(source.org_id, openrig.transitions, owners, eligible);
     const decisionRecords = mapP08ToolDecisions(source.org_id, p04.toolDecisions);
+    const actionRecords = mapP08ActionRecords(source.org_id, p04.actions);
     return {
       orgId: source.org_id, source: name,
       records: sortNativeStream([
-        ...p04Records, ...assignmentRecords, ...openrigRecords, ...decisionRecords,
+        ...p04Records, ...assignmentRecords, ...openrigRecords, ...decisionRecords, ...actionRecords,
       ]),
       acknowledged: [
         'agent_non_business_queue_items_excluded',
@@ -713,6 +730,16 @@ export async function collectNativeSource(
         p04.p08Available
           ? 'agent_tool_decisions_from_persisted_p08_receipts'
           : 'agent_tool_decisions_unavailable_p08_tables_absent',
+        p04.p08Available
+          ? 'agent_tool_decision_input_provenance_from_turn_packet'
+          : 'agent_tool_decision_input_provenance_unavailable_p08_tables_absent',
+        p04.p08ActionsAvailable
+          ? 'agent_action_receipts_from_persisted_p08_actions'
+          : 'agent_action_receipts_unavailable_p08_tables_absent',
+        ...(p04.p08ActionsAvailable ? [
+          'agent_action_prior_revision_history_unavailable',
+          'operator_action_receipts_excluded',
+        ] : []),
       ],
     };
   }

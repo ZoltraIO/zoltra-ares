@@ -5,12 +5,13 @@
 // questions, prompts, credentials and unrestricted tool arguments stay out.
 import { createHash } from 'node:crypto';
 import { Value } from '@sinclair/typebox/value';
-import { ToolCallOutcome } from '../../packages/contracts/p08.js';
+import { ActionView, ToolCallOutcome, ToolTurnPacket } from '../../packages/contracts/p08.js';
 import type { NativeObservationRecord } from '../../packages/contracts/v1.js';
 import {
   facts, integerValue, makeId, optionalText, parseObject, record, text, utcFrom,
   type P04ParticipantRaw, type P04StepRaw,
 } from './native-sensors.js';
+import { p04InputOutcomeFacts } from './p04-provenance.js';
 
 export type P04ParticipantProfile = {
   kind?: string;
@@ -85,7 +86,6 @@ export function mapP04Assignments(
         tool_name: 'p04.assignment',
         assignment_ref: makeId('', assignmentId),
         work_item_ref: workItemRef,
-        subject_ref: `assignment:${assignmentId}`,
         operation_name: stepOperation,
         actor_ref: actorRef ?? 'unknown',
         owner_ref: ownerRef,
@@ -98,6 +98,7 @@ export function mapP04Assignments(
         revision: String(revision),
         org_scope: orgId,
         source_ref: `p04:assignment:${assignmentId}:rev:${revision}`,
+        ...p04InputOutcomeFacts(snapshot),
       }),
     }));
   }
@@ -111,9 +112,57 @@ export type P08ToolCallRaw = {
   case_id: string;
   org_id: string;
   document?: unknown;
+  packet?: unknown;
   outcome: unknown;
   recorded_at: string | Date;
 };
+
+const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
+
+function optionalUtc(value: unknown): string | undefined {
+  if (typeof value !== 'string' && !(value instanceof Date)) return undefined;
+  try { return utcFrom(value); } catch { return undefined; }
+}
+
+// Input provenance for a tool decision comes from the persisted defender tool
+// turn packet: which stored observation and context the decision was made
+// from. The observation payload, case prose, prompt text and tool arguments
+// stay out. A malformed or legacy minimal packet yields no input facts.
+function toolDecisionInputFacts(packet: unknown): Record<string, string | undefined> {
+  let parsed: unknown = packet;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch { return {}; }
+  }
+  if (!Value.Check(ToolTurnPacket, parsed)) return {};
+  const turn = parsed as Record<string, unknown>;
+  const observation = turn.observation as Record<string, unknown>;
+  const subject = observation.subject as Record<string, unknown>;
+  const out: Record<string, string | undefined> = {};
+  const inputRef = optionalText(observation.ref);
+  if (inputRef && SAFE_ID_PATTERN.test(inputRef)) out.input_ref = inputRef;
+  const receivedAt = optionalUtc(observation.received_at);
+  if (receivedAt) out.input_received_at = receivedAt;
+  const inputOrg = optionalText(subject.org_id);
+  if (inputOrg && SAFE_ID_PATTERN.test(inputOrg)) out.input_org_scope = inputOrg;
+  const inputSource = optionalText(subject.source);
+  if (inputSource && SAFE_ID_PATTERN.test(inputSource)) out.input_source = inputSource;
+  const inputSubjectRef = optionalText(subject.native_invoice_id);
+  if (inputSubjectRef && SAFE_ID_PATTERN.test(inputSubjectRef)) {
+    out.input_subject_ref = inputSubjectRef;
+  }
+  if (observation.record_kind === 'native_observation') {
+    const inputOperation = optionalText(observation.operation);
+    if (inputOperation) out.input_operation = inputOperation;
+    const inputNativeId = optionalText(observation.native_id);
+    if (inputNativeId && SAFE_ID_PATTERN.test(inputNativeId)) out.input_native_ref = inputNativeId;
+  }
+  const contextRef = optionalText(turn.context_id);
+  if (contextRef && SAFE_ID_PATTERN.test(contextRef)) out.input_context_ref = contextRef;
+  if (typeof turn.authority_revision === 'number' && Number.isInteger(turn.authority_revision)) {
+    out.turn_authority_revision = String(turn.authority_revision);
+  }
+  return out;
+}
 
 // Deterministic caller-scoped request ID matching the P08 tool-turn boundary
 // (packages/p08/tool-turns.ts toolRequestId). Same input yields same request_ref.
@@ -194,6 +243,105 @@ export function mapP08ToolDecisions(
         case_ref: row.case_id,
         org_scope: orgId,
         source_ref: `p08:tool_call:${turnId}:${callId}`,
+        ...toolDecisionInputFacts(row.packet),
+      }),
+    }));
+  }
+  return records.sort((left, right) => left.occurred_at === right.occurred_at
+    ? left.native_id.localeCompare(right.native_id) : left.occurred_at.localeCompare(right.occurred_at));
+}
+
+export type P08ActionRaw = { org_id: string; view: unknown };
+
+// P08 committed-action receipt: one observation per persisted agent-requested
+// action revision read from p08_actions. Member-requested (operator) control
+// actions stay out of the agent stream. It keeps the bounded authorization
+// kind, decision state, target outcome, independent readback state and latest
+// recheck state separate. Request prose (purpose/effect/impact/undo/no_reply),
+// case bodies, evidence_refs values and raw readback payloads are excluded.
+export function mapP08ActionRecords(
+  orgId: string, rows: readonly P08ActionRaw[],
+): NativeObservationRecord[] {
+  const records: NativeObservationRecord[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    if (optionalText(row.org_id) !== orgId) continue;
+    let parsed: unknown = row.view;
+    if (typeof parsed === 'string') {
+      try { parsed = JSON.parse(parsed); } catch { continue; }
+    }
+    if (!Value.Check(ActionView, parsed)) continue;
+    const view = parsed as Record<string, unknown>;
+    const request = view.request as Record<string, unknown>;
+    const requested = view.requested as Record<string, unknown>;
+    if (requested.kind !== 'agent') continue;
+    const targetRef = optionalText(request.target_ref);
+    if (!targetRef) continue;
+    const targetMatch = TARGET_REF_PATTERN.exec(targetRef);
+    if (!targetMatch || targetMatch[1] !== orgId) continue;
+    const actionId = view.action_id as string;
+    const caseId = view.case_id as string;
+    const revision = integerValue(view.revision, 'p08_revision');
+    const status = view.status as string;
+    const reason = optionalText(view.reason);
+    const requestedBy = requested.by as string;
+    const actorKind = 'service';
+    const occurredAt = utcFrom(view.updated_at);
+    const targets = Array.isArray(view.targets)
+      ? view.targets.filter((entry): entry is Record<string, unknown> =>
+        Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry))
+      : [];
+    const firstTarget = targets[0];
+    const outcomes = [...new Set(targets
+      .map((entry) => optionalText(entry.outcome))
+      .filter((value): value is string => Boolean(value)))].sort();
+    const after = firstTarget?.after && typeof firstTarget.after === 'object' &&
+      !Array.isArray(firstTarget.after)
+      ? firstTarget.after as Record<string, unknown> : null;
+    const authorization = view.authorization && typeof view.authorization === 'object' &&
+      !Array.isArray(view.authorization)
+      ? view.authorization as Record<string, unknown> : null;
+    const authKind = authorization ? optionalText(authorization.kind) : undefined;
+    const decision = view.decision && typeof view.decision === 'object' &&
+      !Array.isArray(view.decision) ? view.decision as Record<string, unknown> : {};
+    const recheck = view.recheck && typeof view.recheck === 'object' &&
+      !Array.isArray(view.recheck) ? view.recheck as Record<string, unknown> : {};
+    const release = view.release && typeof view.release === 'object' &&
+      !Array.isArray(view.release) ? view.release as Record<string, unknown> : null;
+    const digest = createHash('sha256')
+      .update(`${actionId}\0${revision}`).digest('hex').slice(0, 32);
+    records.push(record({
+      v: '1.0',
+      subject: { org_id: orgId, source: 'ai-agent', native_invoice_id: makeId('', caseId) },
+      native_id: `p08-action-${digest}`,
+      source_revision: revision,
+      occurred_at: occurredAt,
+      actor: requestedBy,
+      actor_kind: actorKind,
+      record_kind: 'native_observation',
+      operation: 'agent.action.recorded',
+      result: status,
+      facts: facts({
+        site_id: 'p08',
+        tool_name: optionalText(request.capability),
+        action_ref: actionId,
+        case_ref: caseId,
+        status,
+        reason,
+        target_ref: targetRef,
+        target_count: String(targets.length),
+        target_outcome: outcomes.length > 0 ? outcomes.join(',') : undefined,
+        after_on_hold: after ? String(after.on_hold === true) : undefined,
+        after_workflow_state: after ? optionalText(after.workflow_state) : undefined,
+        auth_kind: authKind,
+        grant_ref: authKind === 'standing_grant' ? optionalText(authorization?.grant_id) : undefined,
+        decision_state: optionalText(decision.state),
+        release_confirmed: release ? String(release.confirmed === true) : undefined,
+        recheck_last_result: optionalText(recheck.last_result),
+        recheck_next_at: optionalUtc(recheck.next_at),
+        revision: String(revision),
+        org_scope: orgId,
+        source_ref: `p08:action:${actionId}:rev:${revision}`,
       }),
     }));
   }

@@ -91,6 +91,7 @@ test('P19 buildable floor names a producer and required fields for every pinned 
   assert.equal(isDeployedOperation('ai-agent', 'agent.product_request.recorded'), true);
   assert.equal(isDeployedOperation('ai-agent', 'agent.assignment.recorded'), true);
   assert.equal(isDeployedOperation('ai-agent', 'agent.tool_decision.recorded'), true);
+  assert.equal(isDeployedOperation('ai-agent', 'agent.action.recorded'), true);
   assert.equal(isDeployedOperation('settlement', 'settlement.payment_result'), true);
   const atlasNull = TACTIC_BUILDABILITY.filter((entry) => entry.framework === 'atlas' && entry.producer === null)
     .map((entry) => entry.tactic_id).sort();

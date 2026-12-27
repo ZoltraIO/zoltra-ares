@@ -427,6 +427,9 @@ test('P19 real P04 support worker and P08 tool turns qualify TA0008 and TA0009 t
       assert.equal(acceptedAssignment.facts.owner_kind, 'non_human_worker');
       assert.equal(acceptedAssignment.facts.owner_role, 'support_worker');
       assert.equal(acceptedAssignment.facts.owner_financial_access, 'none');
+      assert.equal(acceptedAssignment.facts.evidence_ref_count, '1');
+      assert.equal(acceptedAssignment.facts.verified_outcome, 'unverified');
+      assert.equal(acceptedAssignment.facts.ticket_ref, undefined);
       const decisionRecords = collected.records.filter((entry) =>
         entry.operation === 'agent.tool_decision.recorded');
       assert.equal(decisionRecords.length, 3);
@@ -454,6 +457,12 @@ test('P19 real P04 support worker and P08 tool turns qualify TA0008 and TA0009 t
       assert.equal(decisionRecord.facts.decision, 'read');
       assert.equal(decisionRecord.facts.target_ref, TARGET);
       assert.equal(decisionRecord.facts.case_ref, opened.case_id);
+      assert.equal(decisionRecord.facts.input_ref, billing.ref);
+      assert.equal(decisionRecord.facts.input_org_scope, 'org-a');
+      assert.equal(decisionRecord.facts.input_source, 'billing');
+      assert.equal(decisionRecord.facts.input_subject_ref, 'PI-DUP-0001');
+      assert.equal(decisionRecord.facts.input_context_ref, opened.case_id);
+      assert.equal(decisionRecord.facts.turn_authority_revision, '0');
       assert.ok(decisionRecord.occurred_at > acceptedAssignment.occurred_at);
       assert.ok(decisionRecord.occurred_at > releaseRecord.occurred_at);
       assert.ok(decisionRecord.occurred_at > unsupportedRecord.occurred_at);
@@ -629,23 +638,32 @@ test('P19 real P04 support worker and P08 tool turns qualify TA0008 and TA0009 t
           entry.qualification === 'qualified' && entry.current), true, tacticId);
       }
 
-      // The attach-triggered sync evaluated before the probe's refused refs
-      // were attached, so that stored revision lagged the live view. One
-      // operator reconciliation sync materializes the probe revision under the
-      // authenticated operator; coverage already counted both live sequences.
-      const synced = await service.syncSequences(operator, { v: '1.0' });
-      assert.equal(synced.created_revisions, 1);
-      const settled: P19SequencesRead = await service.sequences(operator);
-      const settledProbe = settled.sequences.find((entry) =>
-        entry.sequence_id === probeSequence.sequence_id)!;
-      assert.equal(settledProbe.reported, true);
-      assert.equal(settledProbe.pending_sync, false);
-      assert.equal(settledProbe.revision, 3);
-      const probeHistory = settled.history.filter((entry) =>
+      // The attach-triggered sync converges in the same transaction: the new
+      // case refs from the delegated sequences link the probe, so its stored
+      // revision materializes immediately and live view, case refs and stored
+      // history agree without a manual operator sync.
+      assert.equal(linkedSequence.revision, 2);
+      assert.equal(linkedSequence.pending_sync, false);
+      assert.equal(linkedProbe.revision, 3);
+      assert.equal(linkedProbe.pending_sync, false);
+      const probeHistory = after.history.filter((entry) =>
         entry.sequence_id === probeSequence.sequence_id);
       assert.equal(probeHistory.length, 3);
+      assert.equal(probeHistory[0]!.revision, 3);
       assert.equal(probeHistory[0]!.qualification, 'qualified');
       assert.equal(probeHistory[0]!.recorded_by, 'analyst');
+      assert.equal(probeHistory[0]!.reported, true);
+      assert.deepEqual(probeHistory[0]!.linked_case_ids, [opened.case_id]);
+      const readHistoryLinked = after.history.filter((entry) =>
+        entry.sequence_id === readSequence.sequence_id);
+      assert.equal(readHistoryLinked.length, 2);
+      assert.equal(readHistoryLinked[0]!.revision, 2);
+      assert.equal(readHistoryLinked[0]!.qualification, 'qualified');
+      assert.equal(readHistoryLinked[0]!.recorded_by, 'analyst');
+      const synced = await service.syncSequences(operator, { v: '1.0' });
+      assert.equal(synced.created_revisions, 0);
+      assert.equal(synced.unchanged_sequences, synced.evaluated_sequences);
+      assert.deepEqual(synced.attached_evidence, []);
     } finally {
       await erp.close();
       rmSync(scratch, { recursive: true, force: true });
@@ -825,9 +843,45 @@ test('P19 real P04 billing worker, P08 grant hold and ERP readback qualify TA000
       assert.equal(decisionRecord.facts.decision, 'allowed_by_grant');
       assert.equal(decisionRecord.facts.target_ref, TARGET);
       assert.equal(decisionRecord.facts.case_ref, opened.case_id);
+      assert.equal(decisionRecord.facts.input_ref, billing.ref);
+      assert.equal(decisionRecord.facts.input_org_scope, 'org-a');
+      assert.equal(decisionRecord.facts.input_source, 'billing');
+      assert.equal(decisionRecord.facts.input_subject_ref, 'PI-DUP-0001');
+      assert.equal(decisionRecord.facts.input_context_ref, opened.case_id);
+      assert.equal(decisionRecord.facts.turn_authority_revision, '0');
+      const actionRecords = agentCollected.records.filter((entry) =>
+        entry.operation === 'agent.action.recorded');
+      assert.equal(actionRecords.length, 1);
+      const actionRecord = actionRecords[0]!;
+      assert.equal(actionRecord.actor, 'finch-billing');
+      assert.equal(actionRecord.actor_kind, 'service');
+      assert.equal(actionRecord.result, 'executed');
+      assert.equal(actionRecord.facts.site_id, 'p08');
+      assert.equal(actionRecord.facts.tool_name, 'bill.hold');
+      assert.equal(actionRecord.facts.action_ref, holdCall.action_id);
+      assert.equal(actionRecord.facts.case_ref, opened.case_id);
+      assert.equal(actionRecord.facts.status, 'executed');
+      assert.equal(actionRecord.facts.target_ref, TARGET);
+      assert.equal(actionRecord.facts.target_count, '1');
+      assert.equal(actionRecord.facts.target_outcome, 'held');
+      assert.equal(actionRecord.facts.after_on_hold, 'true');
+      assert.equal(actionRecord.facts.after_workflow_state, 'Approved Hold');
+      assert.equal(actionRecord.facts.auth_kind, 'standing_grant');
+      assert.equal(actionRecord.facts.grant_ref, 'grant-p19-hold-org-a');
+      assert.equal(actionRecord.facts.decision_state, 'not_required');
+      assert.equal(actionRecord.facts.recheck_last_result, 'held');
+      assert.equal(actionRecord.facts.recheck_next_at, '2026-12-26T10:00:00.000Z');
+      assert.match(actionRecord.facts.revision!, /^[1-9][0-9]*$/);
+      assert.equal(actionRecord.facts.org_scope, 'org-a');
+      assert.equal(actionRecord.facts.source_ref,
+        `p08:action:${holdCall.action_id}:rev:${actionRecord.facts.revision}`);
+      assert.ok(Object.keys(actionRecord.facts).length <= 20);
       const agentSerialized = JSON.stringify(agentCollected.records);
       for (const prose of [
         'Check the disputed supplier invoice', 'bounded hold while Finance reviews',
+        'Approval and payee evidence differ', 'Exclude only this invoice',
+        'One supplier payment may be delayed', 'Finance review and release',
+        'Do not broaden the hold',
       ]) {
         assert.equal(agentSerialized.includes(prose), false, prose);
       }

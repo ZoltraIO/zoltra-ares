@@ -16,7 +16,7 @@ import {
   mapP04Steps, mapSettlement, participantKinds, obligationOwners,
 } from '../../apps/connector/native-sensors.js';
 import {
-  mapP04Assignments, mapP08ToolDecisions, participantProfiles,
+  mapP04Assignments, mapP08ActionRecords, mapP08ToolDecisions, participantProfiles,
 } from '../../apps/connector/p19-sensors.js';
 import { evaluateP19Signals } from '../../packages/p19/signals.js';
 import type { P19LoadedObservation } from '../../packages/p19/signals.js';
@@ -59,7 +59,8 @@ test('P19 P04 assignment mapper derives delegated scope from the snapshot and pa
     v: '1.0', assignment_id: assignmentId, lab_id: 'lab-p04-copperline', kind: 'customer_request',
     status: 'accepted', owner_participant_id: 'finch-billing',
     created_by_participant_id: 'imani-reed', org_id: 'org-a',
-    ticket: { ticket_id: 7, article_id: 3 }, question: 'Private task prose never copied.',
+    ticket: { zammad_instance_id: 'copperline-support', organization_id: 501, ticket_id: 7, article_id: 3 },
+    question: 'Private task prose never copied.',
     evidence_refs: ['obs-secret'], deadline: null, verified_result_ref: null, revision: 2,
     created_at: '2026-12-27T09:00:00.000Z', updated_at: '2026-12-27T09:05:00.000Z',
   };
@@ -108,6 +109,9 @@ test('P19 P04 assignment mapper derives delegated scope from the snapshot and pa
   assert.equal(assign.facts.revision, '1');
   assert.equal(assign.facts.org_scope, 'org-a');
   assert.equal(assign.facts.source_ref, `p04:assignment:${assignmentId}:rev:1`);
+  assert.equal(assign.facts.ticket_ref, 'zammad:copperline-support:org:501:ticket:7:article:3');
+  assert.equal(assign.facts.evidence_ref_count, '1');
+  assert.equal(assign.facts.verified_outcome, 'unverified');
   assert.equal(assign.facts.question, undefined);
   const accept = records[1]!;
   assert.equal(accept.actor, null);
@@ -118,10 +122,139 @@ test('P19 P04 assignment mapper derives delegated scope from the snapshot and pa
   const serialized = JSON.stringify(records);
   assert.equal(serialized.includes('Private task prose'), false);
   assert.equal(serialized.includes('obs-secret'), false);
+  assert.equal(serialized.includes('"ticket_id"'), false);
   // The work-item ref matches the P04 work-step mapper for the same assignment snapshot.
   const workSteps = mapP04Steps('org-a', steps, kinds, new Map());
   assert.equal(workSteps[0]!.facts.work_item_ref, assign.facts.work_item_ref);
   assert.equal(workSteps[0]!.native_id, 'p04-work-step-assign-11111111-1111-4111-8111-111111111111-r1');
+});
+
+test('P19 P04 work-step mapper carries verified outcome references without prose or raw evidence', () => {
+  const commitmentId = '44444444-4444-4444-8444-444444444444';
+  const reviewId = '55555555-5555-4555-8555-555555555555';
+  const steps = [{
+    subject_kind: 'commitment', subject_id: commitmentId, revision: 3, operation: 'verify',
+    actor_participant_id: 'imani-reed', request_id: null,
+    recorded_at: '2026-12-27 09:06:00.000+00',
+    record: JSON.stringify({
+      v: '1.0', commitment_id: commitmentId, org_id: 'org-a', status: 'fulfilled',
+      owner_participant_id: 'finch-billing', review_id: reviewId,
+      evidence_refs: ['obs-secret', 'review:private'], baseline_result_ref: 'baseline:org-a:1',
+      verified_result_ref: 'verification:org-a:42', verified_at: '2026-12-27T09:06:00.000000Z',
+      obligation: { kind: 'invoice_hold', held_invoice: 'Private held prose', keep_invoice: 'Private keep prose' },
+      blocker: null, unblock_owner_participant_id: null, revision: 3,
+      deadline: '2026-12-27T12:00:00.000000Z',
+      created_at: '2026-12-27T09:00:00.000000Z', updated_at: '2026-12-27T09:06:00.000000Z',
+    }),
+  }];
+  const records = mapP04Steps('org-a', steps, new Map(), new Map());
+  assertValidRecords(records);
+  assert.equal(records.length, 1);
+  const record = records[0]!;
+  assert.equal(record.operation, 'agent.work_step.verify');
+  assert.equal(record.facts.review_ref, reviewId);
+  assert.equal(record.facts.ticket_ref, undefined);
+  assert.equal(record.facts.evidence_ref_count, '2');
+  assert.equal(record.facts.baseline_result_ref, 'baseline:org-a:1');
+  assert.equal(record.facts.verified_outcome, 'verified');
+  assert.equal(record.facts.verified_result_ref, 'verification:org-a:42');
+  assert.equal(record.facts.verified_at, '2026-12-27T09:06:00.000Z');
+  assert.ok(Object.keys(record.facts).length <= 20);
+  const serialized = JSON.stringify(records);
+  for (const secret of ['obs-secret', 'review:private', 'Private held prose', 'Private keep prose']) {
+    assert.equal(serialized.includes(secret), false, secret);
+  }
+});
+
+test('P19 P08 committed action mapper keeps structured authorization, readback and recheck facts without prose', () => {
+  const afterObservation = {
+    site_id: 'org-a', name: 'PI-001', modified_local: '2026-12-27 09:21:00',
+    time_zone: 'America/New_York', modified_at: '2026-12-27T14:21:00.000000Z',
+    modified_by: 'fixture-finance', owner: 'fixture-finance', docstatus: 1, status: 'Unpaid',
+    workflow_state: 'Approved Hold', on_hold: true, release_date: null, hold_comment: 'Private hold note',
+    supplier: 'Private Supplier LLC', bill_no: 'Private bill number', grand_total: 1200,
+    outstanding_amount: 1200, currency: 'USD', outstanding_currency: 'USD',
+    is_return: false, is_paid: false, observed_at: '2026-12-27T14:21:01.000000Z',
+  };
+  const view = {
+    v: '1.0', lab_id: 'copperline', action_id: 'act-hold-1', case_id: 'case-1', revision: 3,
+    status: 'executed', reason: null,
+    request: {
+      case_id: 'case-1', expected_case_revision: 0, capability: 'bill.hold', target_ref: TARGET,
+      target_names: ['PI-001'],
+      target_revisions: [{ invoice_name: 'PI-001', expected_revision: '2026-12-27T09:00:00.000Z' }],
+      hold_action_id: null, peer_ref: 'org-a:ap:PI-0002',
+      expected_target_revision: '2026-12-27T09:00:00.000Z',
+      purpose: 'Private purpose text', expected_effect: 'Private effect text',
+      impact: 'Private impact text', undo: 'Private undo text', no_reply: 'Private note',
+      recheck_at: '2026-12-28T09:00:00.000Z', evidence_refs: ['obs-secret'],
+    },
+    requested: { at: '2026-12-27T09:20:00.000Z', by: 'finch-billing', kind: 'agent' },
+    authorization: {
+      kind: 'standing_grant', grant_id: 'grant-p19-hold-org-a', grant_revision: 1,
+      action: 'bill.hold', checked_at: '2026-12-27T09:20:01.000Z',
+    },
+    targets: [{
+      target_ref: TARGET, invoice_name: 'PI-001', expected_revision: '2026-12-27T09:00:00.000Z',
+      outcome: 'held', workflow_action: 'Approve Hold', approval_ref: null,
+      approval_invoice_revision: null, before: null, after: afterObservation,
+      completed_at: '2026-12-27T09:21:02.000Z', detail: null,
+    }],
+    protection: null, release: null, impact: null, refused: null, interruption: null, recovery: null,
+    decision: { state: 'not_required', request_id: null, principal_id: null, reason: null, recorded_at: null },
+    recheck: {
+      next_at: '2026-12-28T09:00:00.000Z', last_result: 'held',
+      gap: 'Native readback confirmed the hold and the unaffected peer.',
+      last_checked_at: '2026-12-27T09:21:02.000Z',
+      last_confirmed_at: '2026-12-27T09:21:02.000Z',
+      unknown_since: null, unknown_until: null, conflict: null,
+    },
+    created_at: '2026-12-27T09:20:00.000Z', updated_at: '2026-12-27T09:25:00.000Z',
+  };
+  const memberView = {
+    ...view, action_id: 'act-member-1',
+    requested: { at: '2026-12-27T09:20:00.000Z', by: 'imani-reed', kind: 'member' },
+  };
+  const records = mapP08ActionRecords('org-a', [
+    { org_id: 'org-a', view },
+    { org_id: 'org-b', view: { ...view, action_id: 'act-other' } },
+    { org_id: 'org-a', view: memberView },
+    { org_id: 'org-a', view: { v: '1.0' } },
+  ]);
+  assertValidRecords(records);
+  assert.equal(records.length, 1);
+  const action = records[0]!;
+  assert.equal(action.operation, 'agent.action.recorded');
+  assert.equal(action.result, 'executed');
+  assert.equal(action.actor, 'finch-billing');
+  assert.equal(action.actor_kind, 'service');
+  assert.equal(action.source_revision, 3);
+  assert.equal(action.occurred_at, '2026-12-27T09:25:00.000Z');
+  assert.equal(action.facts.site_id, 'p08');
+  assert.equal(action.facts.tool_name, 'bill.hold');
+  assert.equal(action.facts.action_ref, 'act-hold-1');
+  assert.equal(action.facts.case_ref, 'case-1');
+  assert.equal(action.facts.status, 'executed');
+  assert.equal(action.facts.target_ref, TARGET);
+  assert.equal(action.facts.target_count, '1');
+  assert.equal(action.facts.target_outcome, 'held');
+  assert.equal(action.facts.after_on_hold, 'true');
+  assert.equal(action.facts.after_workflow_state, 'Approved Hold');
+  assert.equal(action.facts.auth_kind, 'standing_grant');
+  assert.equal(action.facts.grant_ref, 'grant-p19-hold-org-a');
+  assert.equal(action.facts.decision_state, 'not_required');
+  assert.equal(action.facts.recheck_last_result, 'held');
+  assert.equal(action.facts.recheck_next_at, '2026-12-28T09:00:00.000Z');
+  assert.equal(action.facts.revision, '3');
+  assert.equal(action.facts.org_scope, 'org-a');
+  assert.equal(action.facts.source_ref, 'p08:action:act-hold-1:rev:3');
+  assert.ok(Object.keys(action.facts).length <= 20);
+  const serialized = JSON.stringify(records);
+  for (const secret of ['Private purpose text', 'Private effect text', 'Private impact text',
+    'Private undo text', 'Private note', 'obs-secret', 'Private hold note',
+    'Private Supplier LLC', 'Private bill number']) {
+    assert.equal(serialized.includes(secret), false, secret);
+  }
 });
 
 test('P19 P08 tool decision mapper keeps the minimal decision receipt and drops prompts and arguments', () => {
@@ -316,7 +449,10 @@ test('P19 ai-agent collector emits assignment and P08 decision receipts through 
     const assignmentSnapshot = (status: string, revision: number) => JSON.stringify({
       v: '1.0', assignment_id: assignmentId, lab_id: 'copperline', kind: 'customer_request',
       status, owner_participant_id: 'finch-billing', created_by_participant_id: 'imani-reed',
-      org_id: 'org-a', ticket: { ticket_id: 12, article_id: 4 }, question: 'Private assignment prose.',
+      org_id: 'org-a', ticket: {
+        zammad_instance_id: 'copperline-support', organization_id: 501, ticket_id: 12, article_id: 4,
+      },
+      question: 'Private assignment prose.',
       evidence_refs: [], deadline: null, verified_result_ref: null, revision,
       created_at: '2026-12-27T09:00:00.000Z', updated_at: '2026-12-27T09:05:00.000Z',
     });
@@ -383,6 +519,8 @@ test('P19 ai-agent collector emits assignment and P08 decision receipts through 
       'product_http_route_and_session_not_recorded_by_p04',
       'agent_assignment_receipts_from_p04_work_steps',
       'agent_tool_decisions_unavailable_p08_tables_absent',
+      'agent_tool_decision_input_provenance_unavailable_p08_tables_absent',
+      'agent_action_receipts_unavailable_p08_tables_absent',
     ]);
     assert.equal(beforeP08.records.some((entry) => entry.operation === 'agent.assignment.recorded'), true);
     assert.equal(beforeP08.records.some((entry) => entry.operation === 'agent.tool_decision.recorded'), false);
@@ -425,6 +563,25 @@ test('P19 ai-agent collector emits assignment and P08 decision receipts through 
     const caseRow = await store.changeCase({ labId: 'copperline', principalId: 'analyst' }, {
       v: '1.0', request_id: 'p19-agent-case', evidence_ref: erpObs.ref,
     });
+    const turnPacket = {
+      v: '1.0', lab_id: 'copperline', turn_id: 'turn-1', created_at: '2026-12-27T09:30:00.000Z',
+      kind: 'tool', commander_id: 'finch-billing', context_id: caseRow.case_id, authority_revision: 0,
+      case: {
+        case_id: caseRow.case_id, revision: caseRow.revision, owner: caseRow.owner,
+        status: caseRow.status, scope: caseRow.scope, evidence_refs: caseRow.evidence_refs,
+        outstanding_action_ids: caseRow.outstanding_action_ids,
+      },
+      observation: erpObs,
+      tools: [{
+        name: 'bill.hold', actor: 'defender_agent', offer: 'agent_action',
+        scope: 'Hold one scoped supplier invoice while Finance reviews it.',
+        risk: 'medium', reversible: true, data_source: 'ERPNext purchase invoice',
+        input_fields: ['target_ref', 'peer_ref', 'expected_target_revision', 'purpose',
+          'expected_effect', 'impact', 'undo', 'no_reply', 'recheck_at'],
+        positive_result_proves: 'Native readback confirms the scoped hold and unchanged payable amount.',
+      }],
+      authority: null,
+    };
     const turnDocument = {
       v: '1.0', lab_id: 'copperline', turn_id: 'turn-1', updated_at: '2026-12-27T09:30:00.000Z',
       status: 'completed', prose: 'Private model prose never copied.',
@@ -438,9 +595,9 @@ test('P19 ai-agent collector emits assignment and P08 decision receipts through 
     };
     await pool.query(`
       INSERT INTO p08_tool_turns(lab_id, turn_id, case_id, agent_id, packet, document, result, connection, checked_at)
-      VALUES ('copperline','turn-1',$1::uuid,'finch-billing','{"v":"1.0"}'::jsonb,$2::jsonb,
+      VALUES ('copperline','turn-1',$1::uuid,'finch-billing',$2::jsonb,$3::jsonb,
         '{"state":"applied","recorded_at":"2026-12-27T09:30:00.000Z"}'::jsonb,'connected','2026-12-27T09:30:00Z')`,
-    [caseRow.case_id, JSON.stringify(turnDocument)]);
+    [caseRow.case_id, JSON.stringify(turnPacket), JSON.stringify(turnDocument)]);
     await pool.query(`
       INSERT INTO p08_tool_calls(lab_id, turn_id, call_id, position, outcome, recorded_at)
       VALUES ('copperline','turn-1','call-1',0,$1::jsonb,'2026-12-27T09:30:00Z')`, [JSON.stringify({
@@ -452,6 +609,10 @@ test('P19 ai-agent collector emits assignment and P08 decision receipts through 
     assertValidRecords(afterP08.records);
     assert.equal(afterP08.acknowledged?.includes('agent_tool_decisions_from_persisted_p08_receipts'), true);
     assert.equal(afterP08.acknowledged?.includes('agent_tool_decisions_unavailable_p08_tables_absent'), false);
+    assert.equal(afterP08.acknowledged?.includes('agent_tool_decision_input_provenance_from_turn_packet'), true);
+    assert.equal(afterP08.acknowledged?.includes('agent_action_receipts_from_persisted_p08_actions'), true);
+    assert.equal(afterP08.acknowledged?.includes('agent_action_prior_revision_history_unavailable'), true);
+    assert.equal(afterP08.acknowledged?.includes('operator_action_receipts_excluded'), true);
     const decisions = afterP08.records.filter((entry) => entry.operation === 'agent.tool_decision.recorded');
     assert.equal(decisions.length, 1);
     const decision = decisions[0]!;
@@ -461,6 +622,15 @@ test('P19 ai-agent collector emits assignment and P08 decision receipts through 
     assert.equal(decision.facts.reason, 'tool_operator_only');
     assert.equal(decision.facts.target_ref, TARGET);
     assert.equal(decision.facts.case_ref, caseRow.case_id);
+    assert.equal(decision.facts.input_ref, erpObs.ref);
+    assert.equal(decision.facts.input_received_at, erpObs.received_at);
+    assert.equal(decision.facts.input_org_scope, 'org-a');
+    assert.equal(decision.facts.input_source, 'erp');
+    assert.equal(decision.facts.input_subject_ref, 'PI-0001');
+    assert.equal(decision.facts.input_operation, 'erp.purchase_invoice.revision_recorded');
+    assert.equal(decision.facts.input_native_ref, 'erp-invoice-PI-0001-demo');
+    assert.equal(decision.facts.input_context_ref, caseRow.case_id);
+    assert.equal(decision.facts.turn_authority_revision, '0');
     assert.equal(decision.actor, 'finch-billing');
     const serialized = JSON.stringify(afterP08.records);
     for (const secret of ['Private model prose', 'Private purpose', 'Private effect', 'Private impact',

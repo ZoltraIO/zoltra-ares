@@ -15,6 +15,7 @@ import {
 } from '../../packages/contracts/v1.js';
 import { naiveLocalToUtc } from '../../packages/p03/time.js';
 import { readCheckpoint } from './local.js';
+import { p04InputOutcomeFacts } from './p04-provenance.js';
 
 export type NativeUploadClient = { upload(input: ConnectorUpload): Promise<ConnectorAck> };
 export type NativeReadClient = NativeUploadClient & {
@@ -552,6 +553,7 @@ export function mapP04Steps(
         org_scope: optionalText(rec.org_id) ?? orgId,
         source_ref: sourceRef ?? `p04:${subjectKind}:${subjectId}`,
         resolution_ref: optionalText(rec.resolution_ref),
+        ...p04InputOutcomeFacts(rec),
       }),
     }));
     // A durable coordinator request is an actual business-boundary receipt,

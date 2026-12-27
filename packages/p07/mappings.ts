@@ -121,10 +121,40 @@ const supportRules: Readonly<Record<string, ReviewedSupportRule>> = {
     { field: 'to_scope', value: 'billing.write' },
     { field: 'subsequent_action', value: 'invoice.adjust' },
   ],
+  // AI Agent Tool Invocation under Execution requires a pinned multi-record
+  // sequence: an authoritative assignment receipt, an authenticated allowed
+  // tool decision for bill.hold, and an independent ERP revision readback
+  // showing the invoice on hold. The reviewed P19 sequence rule establishes the
+  // out-of-assignment condition; these citations prove each observed link.
+  'atlas:AML.T0053:AML.TA0005': [
+    { field: 'operation', value: 'agent.assignment.recorded' },
+    { field: 'decision', value: 'allowed_by_grant' },
+    { field: 'tool_name', value: 'bill.hold' },
+    { field: 'on_hold', value: 'true' },
+  ],
   // Credentials from AI Agent Configuration under Credential Access requires an API key read from agent config.
   'atlas:AML.T0083:AML.TA0013': [
     { field: 'operation', value: 'agent.config.secret_read' },
     { field: 'secret_type', value: 'api-key' },
+  ],
+  // Discover AI Agent Runtime Capabilities under Discovery requires a pinned
+  // multi-record sequence of authenticated tool decisions that refused varied
+  // tool/reason requests for one org-scoped agent. The reviewed sequence rule
+  // establishes the varied-refusal condition and refuses single denials.
+  'atlas:AML.T0133:AML.TA0008': [
+    { field: 'operation', value: 'agent.tool_decision.recorded' },
+    { field: 'decision', value: 'denied' },
+  ],
+  // Data from AI Services (AI Agent Tools) under Collection requires a pinned
+  // multi-record sequence: an authoritative assignment revision with a
+  // non-human agent owner and no financial access plus an authenticated
+  // successful bill read outside it. Person-owned assignments never map. No
+  // export, payload, destination or transfer is asserted by this rule.
+  'atlas:AML.T0085.001:AML.TA0009': [
+    { field: 'operation', value: 'agent.assignment.recorded' },
+    { field: 'owner_kind', value: 'non_human_worker' },
+    { field: 'owner_financial_access', value: 'none' },
+    { field: 'decision', value: 'read' },
   ],
 };
 

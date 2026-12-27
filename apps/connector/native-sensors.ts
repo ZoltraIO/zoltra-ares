@@ -31,16 +31,16 @@ function digest(parts: readonly (string | number)[]): string {
   return createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 10);
 }
 
-function clip(value: string, max: number): string {
+export function clip(value: string, max: number): string {
   return value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
-function text(value: unknown, what: string): string {
+export function text(value: unknown, what: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`native_source_invalid_${what}`);
   return value.trim();
 }
 
-function optionalText(value: unknown): string | undefined {
+export function optionalText(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
@@ -50,7 +50,7 @@ function numberValue(value: unknown, what: string): number {
   return numeric;
 }
 
-function integerValue(value: unknown, what: string): number {
+export function integerValue(value: unknown, what: string): number {
   const numeric = numberValue(value, what);
   if (!Number.isInteger(numeric) || numeric < 0 || numeric > 2147483647) {
     throw new Error(`native_source_invalid_${what}`);
@@ -77,7 +77,7 @@ function boolString(value: unknown, what: string): 'true' | 'false' {
   throw new Error(`native_source_invalid_${what}`);
 }
 
-function utcFrom(value: unknown): string {
+export function utcFrom(value: unknown): string {
   const date = value instanceof Date ? value : new Date(typeof value === 'string' ? value : '');
   if (Number.isNaN(date.getTime())) throw new Error('native_source_invalid_time');
   return date.toISOString();
@@ -95,7 +95,7 @@ export function makeId(prefix: string, raw: string): string {
   return /^[A-Za-z0-9]/.test(combined) ? combined : `x-${combined}`.slice(0, 80);
 }
 
-function facts(entries: Record<string, string | undefined>): Record<string, string> {
+export function facts(entries: Record<string, string | undefined>): Record<string, string> {
   const output: Record<string, string> = {};
   for (const [key, value] of Object.entries(entries)) {
     if (value === undefined) continue;
@@ -109,7 +109,7 @@ function facts(entries: Record<string, string | undefined>): Record<string, stri
   return output;
 }
 
-function record(input: NativeObservationRecord): NativeObservationRecord {
+export function record(input: NativeObservationRecord): NativeObservationRecord {
   if (!Value.Check(NativeObservationSchema, input) || !isUtc(input.occurred_at)) {
     throw new Error('native_record_invalid');
   }
@@ -463,7 +463,7 @@ export type P04ObligationRaw = {
   owner_participant_id?: string | null;
 };
 
-function parseObject(value: unknown): Record<string, unknown> {
+export function parseObject(value: unknown): Record<string, unknown> {
   if (typeof value === 'string') {
     try {
       const parsed: unknown = JSON.parse(value);
@@ -651,6 +651,7 @@ export function mapOpenRigTransitions(
 export type SettlementPaymentRaw = {
   business_payment_ref: string;
   org_id: string;
+  case_id?: string | null;
   amount_minor: number | string;
   currency: string;
   kill_bill_payment_status?: string | null;
@@ -668,11 +669,24 @@ export type SettlementStepRaw = {
   recorded_at: string | Date;
 };
 
+// P09 records a `_recovered` variant when a write succeeded but its reply was
+// lost and the result was confirmed by readback. Both are valid persisted
+// receipts for the same business result.
 export const SETTLEMENT_RESULT_STEPS = [
-  'erp_sales_invoice_mirrored', 'payment_result', 'formance_charge_posted',
-  'erp_payment_entry_posted', 'formance_settlement_posted',
-  'erp_journal_entry_posted', 'settlement_completed',
+  'erp_sales_invoice_mirrored', 'erp_sales_invoice_recovered', 'payment_result',
+  'formance_charge_posted', 'formance_charge_recovered',
+  'erp_payment_entry_posted', 'erp_payment_entry_recovered',
+  'formance_settlement_posted', 'formance_settlement_recovered',
+  'erp_journal_entry_posted', 'erp_journal_entry_recovered', 'settlement_completed',
 ] as const;
+
+const SETTLEMENT_STEP_ALIASES = {
+  mirrored: ['erp_sales_invoice_mirrored', 'erp_sales_invoice_recovered'],
+  charge: ['formance_charge_posted', 'formance_charge_recovered'],
+  paymentEntry: ['erp_payment_entry_posted', 'erp_payment_entry_recovered'],
+  settlement: ['formance_settlement_posted', 'formance_settlement_recovered'],
+  journalEntry: ['erp_journal_entry_posted', 'erp_journal_entry_recovered'],
+} as const;
 
 // Settlement bridge receipts for the org's payments: the business result
 // (invoice mirror, payment result, ledger postings, ERP journal and settlement
@@ -707,11 +721,13 @@ export function mapSettlement(
     const allSteps = (stepsByPayment.get(paymentRef) ?? [])
       .map((step) => ({ ...step, parsed: parseObject(step.detail ?? {}) }))
       .sort((left, right) => integerValue(left.seq, 'settlement_seq') - integerValue(right.seq, 'settlement_seq'));
-    const mirrored = allSteps.find((step) => step.step === 'erp_sales_invoice_mirrored');
-    const paymentEntry = allSteps.find((step) => step.step === 'erp_payment_entry_posted');
-    const journalEntry = allSteps.find((step) => step.step === 'erp_journal_entry_posted');
-    const charge = allSteps.find((step) => step.step === 'formance_charge_posted');
-    const settlement = allSteps.find((step) => step.step === 'formance_settlement_posted');
+    const findResult = (names: readonly string[]) =>
+      allSteps.find((step) => names.includes(step.step));
+    const mirrored = findResult(SETTLEMENT_STEP_ALIASES.mirrored);
+    const paymentEntry = findResult(SETTLEMENT_STEP_ALIASES.paymentEntry);
+    const journalEntry = findResult(SETTLEMENT_STEP_ALIASES.journalEntry);
+    const charge = findResult(SETTLEMENT_STEP_ALIASES.charge);
+    const settlement = findResult(SETTLEMENT_STEP_ALIASES.settlement);
     const paymentResult = allSteps.find((step) => step.step === 'payment_result');
     const invoiceRef = optionalText(mirrored?.parsed.name) ?? optionalText(paymentEntry?.parsed.erp_sales_invoice);
     const journalEntryRef = optionalText(journalEntry?.parsed.name);
@@ -721,6 +737,7 @@ export function mapSettlement(
     const settlementTransactionRef = settlement?.parsed.transaction_id !== undefined
       ? String(settlement.parsed.transaction_id) : undefined;
     const paymentResultValue = optionalText(paymentResult?.parsed.status);
+    const linkedCaseRef = optionalText(payment.case_id);
     const amountMinor = exactMinor(payment.amount_minor, 'settlement_amount_minor');
     const currency = text(payment.currency, 'settlement_currency');
     if (!/^[A-Z]{3}$/.test(currency)) throw new Error('native_source_invalid_settlement_currency');
@@ -746,6 +763,7 @@ export function mapSettlement(
           site_id: 'p09_bridge',
           org_id: orgId,
           payment_ref: paymentRef,
+          case_ref: linkedCaseRef,
           invoice_ref: invoiceRef,
           payment_status: optionalText(payment.kill_bill_payment_status) ?? 'unknown',
           settlement_status: optionalText(payment.formance_settlement_status) ?? 'unknown',

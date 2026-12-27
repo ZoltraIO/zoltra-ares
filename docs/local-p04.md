@@ -14,6 +14,8 @@ Five distinct named participants register once per lab in `p04_participants`, ea
 - **Northbank Studio** — customer agent for `org-a`.
 - **Cinder Works** — customer agent for `org-b`.
 
+The fixture seeds those five. A lab may additionally register a supervised Support worker: `kind: non_human_worker`, `role: support_worker`, `financial_access: none`, no customer organization, and a registered Support person as `supervisor_participant_id`. It can own internal assignments like any other employee, while existing coordinator gates still require `hold_and_release` financial access for Finance hold delegation and the `support` person role for Support replies. `tests/p04/roles.test.ts` covers registration, supervisor validation and assignment ownership.
+
 Customers are denied all employee work views (`403 employee_required`): they cannot list participants, assignments or commitments, and cannot own or message work. Staff do not gain a cross-org shortcut through the P04 coordinator: Organization A/B separation is enforced at the existing P03 Zammad/ERP boundaries and each organization's fixture is kept separate.
 
 ## Contract, state and behavior

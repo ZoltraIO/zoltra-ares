@@ -425,6 +425,12 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .agent-note { margin: 8px 0; font-size: 13px; line-height: 18px; }
 .agent-note p { margin: 0; }
 .agent-note p + p { margin-top: 6px; }
+.store-refs { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--rule); }
+.store-refs .facts { margin: 4px 0 0; }
+.read-limits { margin-top: 4px; color: var(--second); font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+.read-limits p { margin: 0; }
+.read-limits p + p { margin-top: 2px; }
+.read-limits strong { font-weight: 600; }
 .reversing { display: grid; gap: 4px; margin-top: 8px; }
 .seq-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
 .seq-why { padding: 10px 12px; border: 1px solid var(--rule); border-left: 2px solid var(--caution); border-radius: 5px; background: var(--recess); }
@@ -541,7 +547,9 @@ h1:focus, h2:focus { outline: none; }
 .h-sources p { margin: 0; }
 .h-sources summary { cursor: pointer; }
 .h-sources ul { margin: 6px 0 0; padding: 0; list-style: none; }
+.h-sources li + li { margin-top: 8px; }
 .h-sources strong { color: var(--text); font-weight: 600; }
+.h-sources strong.warn-text { color: var(--caution); }
 .h-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 20px; color: var(--second); font-size: 13px; line-height: 18px; }
 .h-list .empty .button { margin-top: 12px; }
 #hunt-later { margin-top: 8px; }

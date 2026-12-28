@@ -1074,6 +1074,67 @@ const FAILURE_WORDS = {
   source_http_error: 'it answered with an error', source_response_invalid: "its answer couldn't be read", source_data_invalid: "its records didn't make sense", source_read_failed: 'no reason was recorded',
 };
 
+// What a source's last good read couldn't show, as its collector reported it. The server
+// sends only these codes. A log the collector couldn't read is "missing". "partial" is a
+// log it read but that doesn't hold everything, "left" is outside what it collects, and
+// "from" says where records came from, which is not a limit. None of them is a failed try.
+const NOTICE_WORDS = {
+  agent_tool_decisions_unavailable_p08_tables_absent: ['missing', 'The log of tool requests.'],
+  agent_action_receipts_unavailable_p08_tables_absent: ['missing', 'The log of actions agents asked for.'],
+  agent_tool_decision_input_provenance_unavailable_p08_tables_absent: ['missing', 'What an agent was given before it asked for a tool.'],
+  mail_envelope_unavailable: ['missing', 'Details for some mail.'],
+  agent_action_prior_revision_history_unavailable: ['partial', "Agent actions: only the revision each read finds. Earlier ones can't be recovered."],
+  product_http_route_and_session_not_recorded_by_p04: ['partial', "Work steps: the web route and session aren't recorded."],
+  erp_current_snapshot_only: ['partial', 'Invoices: only as they stood at each read.'],
+  erp_prior_revision_history_unavailable: ['partial', "Invoices: earlier revisions aren't available."],
+  identity_current_account_state_only: ['partial', 'Accounts: only as they stood at each read.'],
+  identity_site_local_role_state_partial: ['partial', 'Roles set inside each app: only part of them.'],
+  keycloak_current_realm_roles_not_historical: ['partial', 'Sign-in roles: only as they stood at each read, not when they changed.'],
+  keycloak_retained_events_only: ['partial', 'Sign-in events: only those the sign-in service still keeps.'],
+  mail_current_mailbox_only: ['partial', 'Mail: only what was in the mailbox at each read.'],
+  settlement_result_steps_only: ['partial', 'Settlements: only the steps that record a result.'],
+  ticketing_public_articles_only: ['partial', 'Tickets: only public messages.'],
+  agent_non_business_queue_items_excluded: ['left', "Queue items that aren't business work."],
+  operator_action_receipts_excluded: ['left', 'Actions people asked for.'],
+  mail_envelope_metadata_only: ['left', 'Everything in a message except who, when and its ID.'],
+  mail_message_content_excluded: ['left', 'What messages say.'],
+  mail_non_org_messages_excluded: ['left', 'Mail with nobody from the organization on it.'],
+  ticketing_internal_notes_excluded: ['left', 'Internal notes on tickets.'],
+  agent_action_receipts_from_persisted_p08_actions: ['from', 'Agent actions come from the saved action log.'],
+  agent_assignment_receipts_from_p04_work_steps: ['from', 'Assignments come from work steps.'],
+  agent_tool_decision_input_provenance_from_turn_packet: ['from', 'What an agent was given comes from the packet sent with its turn.'],
+  agent_tool_decisions_from_persisted_p08_receipts: ['from', 'Tool requests come from the saved request log.'],
+};
+const NOTICE_GROUPS = [['missing', 'Unavailable'], ['partial', 'Partial'], ['left', 'Not collected'], ['from', 'Where records come from']];
+
+// "none" is a read with no recorded limit, "unsent" an answer that has no such field, and
+// "" a source with no good read to speak of. A code this page doesn't know is still a limit.
+function readLimits(entry) {
+  const at = entry.source_read_at || entry.last_read_at;
+  if (!at || entry.state === 'unavailable') return { kind: '', items: {} };
+  if (!Array.isArray(entry.collector_notices)) return { kind: 'unsent', items: {} };
+  const items = {};
+  let unknown = false;
+  for (const code of new Set(entry.collector_notices)) {
+    const known = Object.hasOwn(NOTICE_WORDS, code) ? NOTICE_WORDS[code] : null;
+    if (known) (items[known[0]] ||= []).push(known[1]); else unknown = true;
+  }
+  if (unknown) (items.left ||= []).push("Something this page doesn't have words for.");
+  return { kind: items.missing ? 'missing' : items.partial || items.left ? 'partial' : 'none', items };
+}
+
+const limitsWords = (entry) => ({ missing: 'a log was unavailable', partial: 'some things are left out', none: 'none recorded', unsent: 'not known' })[readLimits(entry).kind];
+
+function limitsList(entry) {
+  const { kind, items } = readLimits(entry);
+  if (!kind) return null;
+  return el('div', { class: 'read-limits', dataset: { limits: kind } },
+    kind === 'unsent' ? el('p', { text: "This answer doesn't say what the last good read left out." })
+      : kind === 'none' ? el('p', { text: "No limits were recorded for the last good read. That doesn't prove it was complete." })
+        : el('p', { text: 'Limits of the last good read. These are not failed tries.' }),
+    NOTICE_GROUPS.filter(([name]) => items[name]).map(([name, label]) => el('p', {}, el('strong', { class: name === 'missing' ? 'warn-text' : '', text: `${label}:` }), ` ${items[name].join(' ')}`)));
+}
+
 // Four separate facts: the last good read, a failed try since then, the last event,
 // and the server's own verdict on age. A quiet source is not a failed one, and a
 // recent good read doesn't hide a failure after it.
@@ -3165,6 +3226,7 @@ function togglePreview() {
 // These records are evidence, not detections. A field the source left out is said to be
 // missing. It is never filled in, and nothing here stands for a payment or a transfer.
 const ACCESS_WORDS = { none: 'no financial access', read_only: 'read-only access to bills', hold_and_release: 'access to hold and release bills' };
+const WORKER_ROLES = { billing_worker: 'billing worker', support_worker: 'support worker' };
 const DECISION_WORDS = {
   read: "The read finished. What it returned, and whether it went anywhere, isn't recorded.",
   denied: "The request was refused, so the tool didn't run.",
@@ -3178,25 +3240,40 @@ function agentRecordNotes(record) {
   const facts = record.facts && typeof record.facts === 'object' ? record.facts : {};
   if (record.operation === 'agent.assignment.recorded' && facts.owner_kind === 'non_human_worker') {
     const access = ACCESS_WORDS[facts.owner_financial_access];
-    return [`${facts.owner_ref || 'The owner'} is a supervised non-human worker. ${access ? `It had ${access} when this was recorded.` : "This record doesn't say what financial access it had."}`];
+    const role = WORKER_ROLES[facts.owner_role] || plainText(facts.owner_role);
+    return [`${facts.owner_ref || 'The owner'} is a supervised non-human worker. ${role ? `Its role was ${role}.` : "This record doesn't say its role."} ${access ? `It had ${access} when this was recorded.` : "This record doesn't say what financial access it had."}`];
   }
   if (record.operation === 'agent.tool_decision.recorded') {
     return [`${DECISION_WORDS[facts.decision] || DECISION_WORDS.unknown} This is evidence, not a detection by itself.`,
-      facts.input_ref ? `It names the record the agent was given: ${facts.input_ref}.` : "It doesn't name the record the agent was given, so that is unknown."];
+      facts.input_ref ? 'It names the record the agent was given.' : "It doesn't name the record the agent was given, so that is unknown."];
   }
   if (record.operation === 'agent.action.recorded') {
     return [`This is a receipt for an action an agent asked for${facts.revision ? `, as it stood at revision ${facts.revision}` : ''}. It is evidence, not a detection, and doesn't show that money moved.`,
-      "Earlier revisions may be missing. Actions people asked for aren't in these receipts."];
+      "ARES keeps each revision its reads find. Revisions replaced before a read can't be recovered. Actions people asked for aren't in these receipts."];
   }
   return [];
 }
 
+// IDs copied from the source's own store say where a record came from. They are never
+// links: a case or record with that ID may not exist here. Records stored before the
+// source marked them carry the same kinds of ID.
+const STORE_REFS = { case_ref: 'Case', input_ref: 'Input record' };
+
+function sourceStoreRefs(record) {
+  const facts = record.facts && typeof record.facts === 'object' ? record.facts : {};
+  const marked = String(facts.source_store_refs || '').split(',').map((name) => name.trim());
+  const copied = /^(?:agent\.tool_decision\.|agent\.action\.|settlement\.)/.test(record.operation || '');
+  const names = new Set([...marked, ...(copied ? Object.keys(STORE_REFS) : [])]);
+  return [...names].filter((name) => name && facts[name]).map((name) => [STORE_REFS[name] || capitalize(plainText(name)), String(facts[name])]);
+}
+
 function agentNote(record) {
   const notes = agentRecordNotes(record);
-  if (!notes.length) return null;
-  const { input_ref: input, input_subject_ref: about } = record.facts || {};
+  const refs = sourceStoreRefs(record);
+  if (!notes.length && !refs.length) return null;
   return el('div', { class: 'state-block agent-note' }, notes.map((text) => el('p', { text })),
-    record.operation === 'agent.tool_decision.recorded' && input ? el('p', {}, el('a', { id: 'agent-input', class: 'state-link', href: searchHash({ q: about || '', record: input }), text: 'Look for that record in Hunt' })) : null);
+    refs.length ? el('div', { class: 'store-refs' }, el('p', { text: "IDs from the source's own store. They show where this came from, and may not match a case or record in ARES." }),
+      el('dl', { class: 'facts' }, refs.map(([name, value]) => [el('dt', { text: name }), el('dd', { class: 'mono', text: value })]))) : null);
 }
 
 function sourceRecord(observation) {
@@ -7281,6 +7358,7 @@ async function renderConversationView(token) {
 const FIELD_NAMES = {
   org: 'Organization', source: 'Source', item: 'Item', native_id: 'Record', operation: 'What', actor: 'Who',
   actor_kind: 'Actor type', result: 'Outcome', acting_as: 'Acting as', delegated_by: 'On behalf of',
+  'fact.case_ref': 'Case ID in the source', 'fact.input_ref': 'Input ID in the source', 'fact.source_store_refs': "IDs from the source's store", 'fact.owner_role': 'Worker role',
 };
 const MINUTE = 60 * 1000;
 const TIME_PRESETS = [['', 'Any time'], ['1', 'Last hour'], ['24', 'Last 24 hours'], ['168', 'Last 7 days'], ['custom', 'Set times']];
@@ -8296,7 +8374,8 @@ function sourceSummary(hunt) {
   if (list.length === 1) return `Source ${list[0].source}: ${sourceRead(list[0])}.`;
   const count = (read) => list.filter((entry) => entry.state === read).length;
   const minutes = Math.round(hunt.sources.stale_after_seconds / 60);
-  const parts = [[list.filter((entry) => entry.last_error).length, 'failed the last try'], [count('stale'), 'out of date'], [count('unknown'), 'with no confirmed read'], [count('unavailable'), 'not collected'], [recoveredIn(list), 'recovered after a failed try']].filter(([number]) => number);
+  const parts = [[list.filter((entry) => entry.last_error).length, 'failed the last try'], [count('stale'), 'out of date'], [count('unknown'), 'with no confirmed read'], [count('unavailable'), 'not collected'], [recoveredIn(list), 'recovered after a failed try'],
+    [list.filter((entry) => readLimits(entry).kind === 'missing').length, 'with a log unavailable'], [list.filter((entry) => readLimits(entry).kind === 'partial').length, 'read in part']].filter(([number]) => number);
   return `Sources: ${count('fresh')} of ${list.length} read in the last ${minutes} minutes${parts.length ? `, ${parts.map(([number, text]) => `${number} ${text}`).join(', ')}` : ''}.`;
 }
 
@@ -8308,15 +8387,21 @@ function paintSources(hunt, box = document.getElementById('hunt-sources')) {
   box.hidden = !text;
   if (!text) { box.replaceChildren(); return; }
   const worker = workerFact(hunt.sources);
+  const line = hunt.sources ? el('p', { id: 'hunt-worker', class: worker.tone, text: worker.text }) : '';
+  const limits = list.length === 1 ? limitsList(list[0]) : null;
   // The worker runs for every source, so its last run stays here when one is picked.
-  if (list.length < 2) { box.replaceChildren(el('p', { text }), hunt.sources ? el('p', { id: 'hunt-worker', class: worker.tone, text: worker.text }) : ''); return; }
-  const shown = document.querySelector('#hunt-sources details');
-  const open = Boolean(shown && shown.open);
+  if (list.length < 2 && !limits) { box.replaceChildren(el('p', { text }), line); return; }
+  const id = limits ? 'hunt-limits' : 'hunt-sources-more';
+  const summary = document.getElementById(id);
+  const open = Boolean(summary && summary.parentElement.open);
   const focused = box.contains(document.activeElement);
-  const details = el('details', {}, el('summary', { id: 'hunt-sources-more', text }),
-    el('ul', {}, list.map((entry) => el('li', { class: entry.last_error ? 'warn-text' : '' }, el('strong', { text: entry.source }), ` ${sourceRead(entry)}`)), el('li', { id: 'hunt-worker', class: worker.tone, text: worker.text })));
+  const { scrollTop } = box;
+  const details = limits ? el('details', {}, el('summary', { id, text: `Limits of that read: ${limitsWords(list[0])}` }), limits)
+    : el('details', {}, el('summary', { id, text }),
+      el('ul', {}, list.map((entry) => el('li', {}, el('span', { class: entry.last_error ? 'warn-text' : '' }, el('strong', { text: entry.source }), ` ${sourceRead(entry)}`), limitsList(entry))), el('li', { id: 'hunt-worker', class: worker.tone, text: worker.text })));
   details.open = open;
-  box.replaceChildren(details);
+  if (limits) box.replaceChildren(el('p', { text }), details, line); else box.replaceChildren(details);
+  box.scrollTop = scrollTop;
   if (focused) details.querySelector('summary').focus({ preventScroll: true });
 }
 
@@ -8331,10 +8416,14 @@ function emptyMeans(hunt) {
     if (read === 'unavailable') return `ARES doesn't collect ${source}, ${unsure}`;
     if (list[0].last_error) return `ARES's last try to read ${source} failed ${sourceFacts(list[0]).failure}. ${at ? `The last good read was ${formatTime(at)}` : 'No good read is recorded'}, ${unsure}`;
     if (read === 'unknown') return `ARES has no confirmed read of ${source}, ${unsure}`;
-    return `ARES last read ${source} at ${formatTime(at)}${read === 'stale' ? ', which is out of date' : ''}. Anything after that isn't here yet.`;
+    const { kind } = readLimits(list[0]);
+    const gap = kind === 'missing' ? ` That read couldn't get every log, ${unsure}` : kind === 'partial' ? ` That read leaves some things out, ${unsure}` : '';
+    return `ARES last read ${source} at ${formatTime(at)}${read === 'stale' ? ', which is out of date' : ''}. Anything after that isn't here yet.${gap}`;
   }
   if (list.some((entry) => entry.last_error)) return `ARES couldn't read some sources on its last try, ${unsure}`;
-  return list.every((entry) => entry.state === 'fresh') ? "Every source searched was read recently. Anything after its last read isn't here yet."
+  const limited = list.map((entry) => readLimits(entry).kind);
+  const gap = limited.includes('missing') ? ` Some logs were unavailable, ${unsure}` : limited.includes('partial') ? ` Some reads leave things out, ${unsure}` : '';
+  return list.every((entry) => entry.state === 'fresh') ? `Every source searched was read recently. Anything after its last read isn't here yet.${gap}`
     : `Some sources are out of date, not collected or have no confirmed read, ${unsure}`;
 }
 
@@ -10416,6 +10505,7 @@ function agentRuleFacts(sequence) {
     const access = value(work, 'owner_financial_access');
     return { lead: `${agent} had ${ACCESS_WORDS[access] || 'unrecorded financial access'}, but finished a bill read. Nothing here shows a transfer.`, rows: [
       ['Worker', `${agent}${value(work, 'owner_kind') === 'non_human_worker' ? ', a supervised non-human worker' : ''}`],
+      ['Role', capitalize(WORKER_ROLES[value(work, 'owner_role')] || plainText(value(work, 'owner_role'))) || 'Not recorded'],
       ['Financial access', access === 'none' ? 'None' : capitalize(ACCESS_WORDS[access] || 'Not recorded')],
       ['What it read', `${value(read, 'tool_name') || 'Tool not recorded'} on ${value(read, 'target_ref') || 'a bill that is not recorded'}`],
       ['Not shown', "What the read returned, or that anything was copied out, sent or paid."]] };
@@ -10425,8 +10515,9 @@ function agentRuleFacts(sequence) {
     const request = first('tool_decision');
     const tool = value(request, 'tool_name');
     if (!tool) return null;
+    const role = value(first('assignment'), 'owner_role');
     const answer = ASKED_WORDS[value(request, 'decision')] || "The outcome isn't known.";
-    return { lead: `${agent} asked for ${tool}. ${answer}`, rows: [['Request', `${tool}, by ${agent}`], ['Answer', answer]] };
+    return { lead: `${agent} asked for ${tool}. ${answer}`, rows: [['Request', `${tool}, by ${agent}`], ...(role ? [['Role', capitalize(WORKER_ROLES[role] || plainText(role))]] : []), ['Answer', answer]] };
   }
   if (sequence.kind === 'capability_probe' && sequence.state === 'correlated') {
     const kinds = [...new Set(sequence.observed_order.map((record) => `${value(record, 'tool_name') || 'Tool not recorded'}: ${REFUSAL_WORDS[value(record, 'reason')] || plainText(value(record, 'reason')) || 'reason not recorded'}`))];
@@ -10451,7 +10542,7 @@ function reversedFacts(sequence) {
     const pair = sequence.observed_order.filter((record) => entry.observation_refs.includes(record.observation_ref));
     if (pair.length !== 2 || pair[0].operation !== pair[1].operation) return [];
     const later = new Map(pair[1].key_fields.map((field) => [field.name, field.value]));
-    return pair[0].key_fields.filter(({ name, value }) => later.has(name) && later.get(name) !== value && !/(?:_ref|_id|revision)$/.test(name))
+    return pair[0].key_fields.filter(({ name, value }) => later.has(name) && later.get(name) !== value && !/(?:_refs?|_id|revision)$/.test(name))
       .map(({ name, value }) => ({ name, before: value, after: later.get(name), from: pair[0].occurred_at, to: pair[1].occurred_at }));
   });
 }
@@ -10535,7 +10626,7 @@ function connectedRecord(record, spot, caseRefs, reverses = false) {
     fold(`${spot}-fields`, 'Fields', el('dl', { class: 'facts' },
       el('dt', { text: 'Operation' }), el('dd', { class: 'mono', text: record.operation }),
       el('dt', { text: 'Source reference' }), el('dd', { class: 'mono', text: record.source_ref }),
-      record.key_fields.filter((field) => !['operation', 'source_ref'].includes(field.name)).map((field) => [el('dt', { text: capitalize(plainText(field.name)) }), el('dd', { class: 'mono', text: field.value })]))));
+      record.key_fields.filter((field) => !['operation', 'source_ref'].includes(field.name)).map((field) => [el('dt', { text: fieldName(`fact.${field.name}`) }), el('dd', { class: 'mono', text: field.value })]))));
 }
 
 function recordedBy(id, names) {
@@ -10950,29 +11041,37 @@ function changesSection(coverage, read, names) {
 // "Visible" is the server's own verdict. Records kept from before never make a source visible.
 function visibilityWords(entry) {
   const failed = entry.last_failure_at && !(Date.parse(entry.last_read_at) >= Date.parse(entry.last_failure_at));
-  if (entry.currently_visible && entry.state === 'fresh') return ['Visible now', 'ok'];
+  if (entry.currently_visible && entry.state === 'fresh') return readLimits(entry).kind === 'missing' ? ['Visible in part', 'warn'] : ['Visible now', 'ok'];
   if (entry.state === 'stale') return [failed ? 'Out of date, last try failed' : 'Out of date', 'warn'];
   if (failed) return ['Last try failed', 'warn'];
   return ['Not confirmed', 'warn'];
+}
+
+// No stored records is not the same as no activity, and the reason differs.
+function storedWords(entry) {
+  const count = entry.historical_observed_records;
+  if (count) return `${count} ${count === 1 ? 'record' : 'records'} kept from earlier reads.`;
+  const { kind } = readLimits(entry);
+  return `No records stored. ${{ '': 'No good read is recorded, so activity is unknown.', missing: "A log was unavailable, so this doesn't show that nothing happened.",
+    partial: "The last good read leaves things out, so this doesn't show that nothing happened." }[kind] || "The last good read worked. Anything it didn't report isn't known here."}`;
 }
 
 function coverageSources(coverage) {
   const list = coverage.source_visibility;
   if (!Array.isArray(list)) return section('Sources', 'Unknown', el('p', { class: 'empty', text: "This answer doesn't say which sources are visible." }));
   if (!list.length) return section('Sources', 'None', el('p', { class: 'empty', text: 'No sources are set up.' }));
-  const visible = list.filter((entry) => visibilityWords(entry)[0] === 'Visible now');
+  const visible = list.filter((entry) => entry.currently_visible && entry.state === 'fresh');
   const minutes = Math.round(list[0].stale_after_seconds / 60);
   return section('Sources', `${visible.length} of ${list.length} visible now`, [
-    el('p', { class: 'row-note', text: `${coverage.visibility_note || ''} A source counts as visible for ${minutes} minutes after a good read.`.trim() }),
+    el('p', { class: 'row-note', text: `${coverage.visibility_note || ''} A source counts as visible for ${minutes} minutes after a good read. Visible doesn't mean complete.`.trim() }),
     [...list].sort((a, b) => Number(visible.includes(b)) - Number(visible.includes(a))).map((entry) => {
       const [word, tone] = visibilityWords(entry);
-      const count = entry.historical_observed_records;
       return el('div', { class: 'row source-row', dataset: { source: entry.source } }, el('div', { class: 'row-main' },
         el('p', { class: 'row-title', text: entry.source }),
         el('p', { class: 'row-line', text: `Last good read: ${entry.last_read_at ? whenAgo(entry.last_read_at) : 'none recorded'}.` }),
         entry.last_failure_at ? el('p', { class: 'row-line', text: `Last failed try: ${whenAgo(entry.last_failure_at)}, because ${FAILURE_WORDS[entry.last_failure_reason] || "of a reason this page doesn't know"}.` }) : null,
-        el('p', { class: 'row-sub', text: `${count} ${count === 1 ? 'record' : 'records'} kept from earlier reads.` }),
-        entry.source === 'ai-agent' ? el('p', { class: 'row-sub', text: "A good read can still leave things out, such as tool or action records the source doesn't keep. The collector's notes on what it left out aren't sent to this page." }) : null),
+        el('p', { class: 'row-sub', text: storedWords(entry) }),
+        limitsList(entry)),
       el('div', { class: 'row-actions' }, el('span', { class: `pill ${tone}`, text: word })));
     })]);
 }

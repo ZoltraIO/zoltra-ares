@@ -16,10 +16,11 @@ function take(names: string[], globals: Record<string, unknown>): Record<string,
   return vm.runInNewContext(`${code}\n({ ${names.join(', ')} })`, { ...globals }) as never;
 }
 
-const connectedRules = () => take(['readsDisagree', 'countedNow', 'sequenceStanding', 'reversedFacts', 'receiptGroups', 'historyCut', 'everCounted', 'countedWords', 'visibilityWords', 'sequencesOf', 'coverageOf'], { UNMATCHED_READS: 'unmatched', HISTORY_MOST: 100 });
+const connectedRules = () => take(['readsDisagree', 'countedNow', 'sequenceStanding', 'reversedFacts', 'receiptGroups', 'historyCut', 'everCounted', 'countedWords', 'visibilityWords', 'readLimits', 'storedWords', 'sequencesOf', 'coverageOf'], { UNMATCHED_READS: 'unmatched', HISTORY_MOST: 100, NOTICE_WORDS });
 
 const between = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
-const agentRules = () => take(['agentRecordNotes', 'agentRuleFacts', 'awaitsRecord', 'plainText', 'capitalize'], vm.runInNewContext(`${between('const ACCESS_WORDS', 'function agentRecordNotes')}${between('const REFUSAL_WORDS', 'function agentRuleFacts')}({ ACCESS_WORDS, DECISION_WORDS, REFUSAL_WORDS, ASKED_WORDS })`) as Record<string, unknown>);
+const { NOTICE_WORDS } = vm.runInNewContext(`${between('const NOTICE_WORDS', 'const NOTICE_GROUPS')}({ NOTICE_WORDS })`) as { NOTICE_WORDS: object };
+const agentRules = () => take(['agentRecordNotes', 'sourceStoreRefs', 'agentRuleFacts', 'awaitsRecord', 'plainText', 'capitalize'], vm.runInNewContext(`${between('const ACCESS_WORDS', 'function agentRecordNotes')}${between('const REFUSAL_WORDS', 'function agentRuleFacts')}${between('const STORE_REFS', 'function sourceStoreRefs')}({ ACCESS_WORDS, WORKER_ROLES, DECISION_WORDS, REFUSAL_WORDS, ASKED_WORDS, STORE_REFS })`) as Record<string, unknown>);
 
 test('only the coverage answer makes a detection current, whatever the sequence still says about itself', () => {
   const { sequenceStanding } = connectedRules();
@@ -155,11 +156,11 @@ test('agent records are called evidence, and a missing input is unknown', () => 
   const { agentRecordNotes } = agentRules();
   const notes = (operation: string, facts: object) => (agentRecordNotes!({ operation, facts }) as string[]).join(' ');
   for (const decision of ['read', 'denied', 'waiting', 'allowed_by_grant', 'approved_by_operator', 'unknown', 'later']) assert.match(notes('agent.tool_decision.recorded', { decision }), /evidence, not a detection by itself.*so that is unknown/);
-  assert.match(notes('agent.tool_decision.recorded', { decision: 'read', input_ref: 'obs-1' }), /names the record the agent was given: obs-1/);
+  assert.match(notes('agent.tool_decision.recorded', { decision: 'read', input_ref: 'obs-1' }), /names the record the agent was given\./);
   assert.match(notes('agent.tool_decision.recorded', { decision: 'allowed_by_grant' }), /doesn't show what happened next/);
-  for (const facts of [{ status: 'executed', target_outcome: 'held', revision: '3' }, {}]) assert.match(notes('agent.action.recorded', facts), /receipt.*evidence, not a detection, and doesn't show that money moved.*Earlier revisions may be missing/);
-  assert.equal(notes('agent.assignment.recorded', { owner_kind: 'non_human_worker', owner_ref: 'ari', owner_financial_access: 'none' }), 'ari is a supervised non-human worker. It had no financial access when this was recorded.');
-  assert.match(notes('agent.assignment.recorded', { owner_kind: 'non_human_worker', owner_ref: 'ari' }), /doesn't say what financial access/);
+  for (const facts of [{ status: 'executed', target_outcome: 'held', revision: '3' }, {}]) assert.match(notes('agent.action.recorded', facts), /receipt.*evidence, not a detection, and doesn't show that money moved.*ARES keeps each revision its reads find\. Revisions replaced before a read can't be recovered/);
+  assert.equal(notes('agent.assignment.recorded', { owner_kind: 'non_human_worker', owner_ref: 'ari', owner_role: 'support_worker', owner_financial_access: 'none' }), 'ari is a supervised non-human worker. Its role was support worker. It had no financial access when this was recorded.');
+  assert.match(notes('agent.assignment.recorded', { owner_kind: 'non_human_worker', owner_ref: 'ari' }), /doesn't say its role\. .*doesn't say what financial access/);
   // People and customer agents are never described as supervised workers.
   for (const owner_kind of ['person', 'customer_agent', undefined]) assert.equal(notes('agent.assignment.recorded', { owner_kind, owner_financial_access: 'none' }), '');
   assert.equal(notes('erp.purchase_invoice.revision_recorded', {}), '');
@@ -176,4 +177,30 @@ test('each request under one title is named, and only a story that can still gro
   assert.equal(awaitsRecord!(story('read')), false);
   assert.equal(awaitsRecord!(story('allowed_by_grant', { completeness: 'complete' })), false);
   for (const classification of ['capability_probe_single_refusal', 'request_identity_conflict']) assert.equal(awaitsRecord!(story('denied', { classification })), false);
+});
+
+test('an ID copied from the source store is shown as text, only when the record carries it', () => {
+  const { sourceStoreRefs } = agentRules();
+  const refs = (operation: string, facts: object) => JSON.parse(JSON.stringify(sourceStoreRefs!({ operation, facts }))) as string[][];
+  assert.deepEqual(refs('agent.tool_decision.recorded', { case_ref: 'c1', input_ref: 'i1', source_store_refs: 'case_ref,input_ref' }), [['Case', 'c1'], ['Input record', 'i1']]);
+  // Marked but absent is not shown. Older unmarked records are treated the same way.
+  assert.deepEqual(refs('agent.action.recorded', { case_ref: 'c1', source_store_refs: 'case_ref,input_ref' }), [['Case', 'c1']]);
+  assert.deepEqual(refs('settlement.payment_result', { case_ref: 'c1' }), [['Case', 'c1']]);
+  assert.deepEqual(refs('erp.purchase_invoice.revision_recorded', { case_ref: 'c1' }), []);
+  const note = source.slice(source.indexOf('function agentNote('), source.indexOf('function sourceRecord('));
+  assert.doesNotMatch(note, /href|searchHash|caseHash/);
+});
+
+test('a visible source with an unavailable log, a failed one and a quiet one read differently', () => {
+  const { visibilityWords, storedWords } = connectedRules();
+  const base = { state: 'fresh', currently_visible: true, last_read_at: '2026-12-24T11:00:00Z', last_failure_at: null, historical_observed_records: 0, collector_notices: [] as string[] };
+  const word = (change: object) => (visibilityWords!({ ...base, ...change }) as string[])[0];
+  const stored = (change: object) => storedWords!({ ...base, ...change }) as string;
+  const gone = ['agent_tool_decisions_unavailable_p08_tables_absent'];
+  assert.deepEqual([word({}), word({ collector_notices: gone }), word({ collector_notices: ['erp_current_snapshot_only'] })], ['Visible now', 'Visible in part', 'Visible now']);
+  assert.equal(word({ currently_visible: false, last_failure_at: '2026-12-24T11:30:00Z', collector_notices: gone }), 'Last try failed');
+  assert.match(stored({ collector_notices: gone }), /A log was unavailable, so this doesn't show that nothing happened/);
+  assert.match(stored({}), /^No records stored\. The last good read worked\./);
+  assert.match(stored({ state: 'unknown', last_read_at: null }), /No good read is recorded, so activity is unknown/);
+  assert.equal(stored({ historical_observed_records: 1, collector_notices: gone }), '1 record kept from earlier reads.');
 });

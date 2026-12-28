@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { COLLECTOR_NOTICES } from '../../packages/contracts/v1.js';
 
 const source = readFileSync(new URL('../../../apps/web-hosted/console.js', import.meta.url), 'utf8');
 
@@ -23,7 +24,7 @@ const words = {
 // The later check of an invoice that was edited under a hold, and what it needs.
 const EDITED = ['editedCheck', 'editedCleared', 'editedOpen', 'editedRead', 'editedFound', 'editedSaid'];
 const between = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
-const sourceWords = () => vm.runInNewContext(`${between('const SOURCE_WORDS = {', '// Why the last try')}${between('const FAILURE_WORDS = {', '// Four separate facts')}({ SOURCE_WORDS, FAILURE_WORDS })`) as object;
+const sourceWords = () => vm.runInNewContext(`${between('const SOURCE_WORDS = {', '// Why the last try')}${between('const FAILURE_WORDS = {', '// Four separate facts')}({ SOURCE_WORDS, FAILURE_WORDS, NOTICE_WORDS })`) as object;
 const NOW = Date.parse('2026-12-24T12:00:00Z');
 const LEVELS = ['informational', 'low', 'medium', 'high', 'critical'];
 
@@ -490,21 +491,53 @@ test('open work is placed only by its exact case links, and counted once per lis
   assert.deepEqual([got.open, got.failed], [2, 1]);
 });
 
+test('a read limit is never a failed try, no activity, or a complete read', () => {
+  const { readLimits, emptyMeans, sourceSummary } = take(['readLimits', 'emptyMeans', 'sourceSummary', 'searchSources', 'sourceRead', 'sourceFacts', 'pastFailure'], { ...words, ...sourceWords(), recoveredIn: () => 0, splitFilter: (value: string) => value.split(':') });
+  const entry = (collector_notices: unknown, change: object = {}) => ({ source: 'ai-agent', state: 'fresh', source_read_at: 'READ', last_error: null, last_event_at: null, last_failure_at: null, collector_notices, ...change });
+  const kind = (...args: Parameters<typeof entry>) => (readLimits!(entry(...args)) as { kind: string }).kind;
+  const [gone, part, from] = ['agent_tool_decisions_unavailable_p08_tables_absent', 'erp_current_snapshot_only', 'agent_assignment_receipts_from_p04_work_steps'];
+  assert.deepEqual([kind([gone, part]), kind([part]), kind([from]), kind([]), kind(undefined)], ['missing', 'partial', 'none', 'none', 'unsent']);
+  // A code from a later server is a limit in plain words, never the raw code. Object names aren't codes.
+  for (const code of ['later_code', 'constructor']) {
+    assert.equal(kind([code]), 'partial');
+    assert.doesNotMatch(JSON.stringify(readLimits!(entry([code]))), new RegExp(code));
+  }
+  // With no good read there is nothing to describe.
+  assert.deepEqual([kind([gone], { state: 'unknown', source_read_at: null }), kind([], { state: 'unavailable', source_read_at: null })], ['', '']);
+  const hunt = (...sources: object[]) => ({ source: '', only: [], not: [], sources: { stale_after_seconds: 900, sources } });
+  const empty = (...sources: object[]) => emptyMeans!(hunt(...sources)) as string;
+  assert.match(empty(entry([gone])), /couldn't get every log, so this doesn't show that nothing happened/);
+  assert.match(empty(entry([part])), /leaves some things out, so this doesn't show that nothing happened/);
+  assert.doesNotMatch(empty(entry([])), /log|leaves|nothing happened/);
+  assert.match(empty(entry([part]), entry([gone])), /read recently.*Some logs were unavailable, so/);
+  // A failed try keeps its own words and is not joined to a limit.
+  const failed = empty(entry([gone], { last_error: 'source_timeout', last_attempt_at: 'TRY' }));
+  assert.match(failed, /last try to read ai-agent failed/);
+  assert.doesNotMatch(failed, /log/);
+  assert.match(sourceSummary!(hunt(entry([gone]), entry([part]), entry([]))) as string, /1 with a log unavailable, 1 read in part\.$/);
+});
+
+test('every notice the server can send has words here', () => {
+  const { NOTICE_WORDS } = sourceWords() as { NOTICE_WORDS: Record<string, string[]> };
+  assert.deepEqual(Object.keys(NOTICE_WORDS).sort(), [...COLLECTOR_NOTICES].sort());
+  for (const [group, text] of Object.values(NOTICE_WORDS)) assert.ok(['missing', 'partial', 'left', 'from'].includes(group!) && /^[A-Z][^_]*\.$/.test(text!), text);
+});
+
 test('Hunt keeps the worker apart from the source poll when one source is picked', () => {
   type Node = { props: { id?: string; class?: string; text?: string } };
-  const { paintSources } = take(['paintSources', 'searchSources', 'sourceSummary', 'sourceRead', 'sourceFacts', 'pastFailure', 'workerFact'], { ...words, ...sourceWords(), recoveredIn: () => 0,
-    el: (tag: string, props: object) => ({ tag, props }), splitFilter: (value: string) => value.split(':'), document: {} });
+  const { paintSources } = take(['paintSources', 'searchSources', 'sourceSummary', 'sourceRead', 'sourceFacts', 'pastFailure', 'workerFact', 'readLimits', 'limitsList'], { ...words, ...sourceWords(), recoveredIn: () => 0,
+    el: (tag: string, props: object) => ({ tag, props: props || {} }), splitFilter: (value: string) => value.split(':'), NOTICE_GROUPS: [], limitsWords: () => '', document: { getElementById: () => null } });
   const shown = (last_result: string, last_error: string | null) => {
-    const box = { hidden: false, kids: [] as Node[], replaceChildren(...kids: Node[]) { this.kids = kids; } };
+    const box = { hidden: false, contains: () => false, kids: [] as Node[], replaceChildren(...kids: Node[]) { this.kids = kids; } };
     const erp = { source: 'erp', state: 'fresh', source_read_at: 'READ', last_event_at: 'EVENT', last_attempt_at: 'TRY', last_error };
     paintSources!({ source: 'erp', only: [], not: [], sources: { stale_after_seconds: 900, worker: { last_run_at: 'RUN', last_result }, sources: [erp, { ...erp, source: 'billing' }] } }, box);
     return [...box.kids].map((node) => node.props);
   };
-  const [poll, worker] = shown('ok', 'source_timeout');
+  const [poll, , worker] = shown('ok', 'source_timeout');
   assert.match(poll!.text!, /^Source erp: last try failed TRY.*last good read READ; last event EVENT\.$/);
   assert.deepEqual([worker!.id, worker!.class, worker!.text], ['hunt-worker', '', 'Background worker last ran RUN.']);
   // A failed worker run doesn't change what is said about the source.
-  const [good, failed] = shown('error', null);
+  const [good, , failed] = shown('error', null);
   assert.equal(good!.text, 'Source erp: last good read READ; past failures not reported; last event EVENT.');
   assert.deepEqual([failed!.class, failed!.text], ['warn-text', 'Background worker last ran RUN, and that run failed.']);
 });

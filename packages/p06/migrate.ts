@@ -19,6 +19,7 @@ export async function migrateP06(pool: Pool): Promise<void> {
       [18, '018-p06-inquiries.sql'],
       [19, '019-p06-observation-arrivals.sql'],
       [24, '024-p06-inquiry-answer-source.sql'],
+      [25, '025-p06-defender-turn-findings.sql'],
     ] as const;
     for (const [version, file] of migrations) {
       if (!(await db.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version])).rowCount) {

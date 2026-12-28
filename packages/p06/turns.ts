@@ -5,13 +5,16 @@ import { Value } from '@sinclair/typebox/value';
 import { samplePacket } from '../contracts/fixture.js';
 import {
   isUtc, MessagePacket, ObservePacket, TurnDocument,
-  type CaseSnapshot, type DefenderPacket, type Observation, type SourceRecord,
+  type CaseFinding, type CaseSnapshot, type DefenderPacket, type Observation, type SourceRecord,
 } from '../contracts/v1.js';
 import type {
   DefenderConnection, DefenderStatus, DefenderTurnResult, DefenderTurnView, ObservationTurnRequest,
 } from '../contracts/p06.js';
 import { Rejection, type Member } from '../core/store.js';
-import { loadCaseFindings, packetCaseOf, caseSnapshotOf } from './packet-cases.js';
+import {
+  caseSnapshotOf, embeddedCaseFindings, loadCaseFindings, parseFindingsSnapshot,
+  packetWithFindings, snapshotOf as snapshotRecord,
+} from './packet-cases.js';
 
 export type DefenderReply = { status: number; body?: unknown };
 export type DefenderAdapter = {
@@ -24,11 +27,12 @@ type CaseRow = {
   case_id: string; revision: number; owner: string; status: CaseSnapshot['status'];
   org_id: string; source: string; native_invoice_id: string; evidence_ref: string;
 };
-type TurnRow = {
+type StoredTurnRow = {
   lab_id: string; turn_id: string; packet: DefenderPacket; document: TurnDocument | null;
   result: DefenderTurnResult | null; connection: DefenderConnection; checked_at: Date | null;
-  cancel_requested: boolean;
+  cancel_requested: boolean; case_findings: unknown | null;
 };
+type TurnRow = StoredTurnRow & { snapshot: Map<string, CaseFinding[]> };
 
 function isTerminal(document: TurnDocument): boolean {
   return document.status === 'completed' || document.status === 'cancelled' || document.status === 'failed';
@@ -82,12 +86,27 @@ export class DefenderTurns {
     return membership.role;
   }
 
+  // Stored snapshot wins. Rows from before migration 25 may carry findings
+  // embedded by the short-lived candidate shape, otherwise reconstruct the
+  // immutable p10 findings as of packet.created_at for legacy old-code rows.
+  private async snapshotFor(
+    db: PoolClient, row: StoredTurnRow,
+  ): Promise<Map<string, CaseFinding[]>> {
+    if (row.case_findings !== null && row.case_findings !== undefined)
+      return parseFindingsSnapshot(row.case_findings);
+    const embedded = embeddedCaseFindings(row.packet);
+    if (embedded !== null) return embedded;
+    return loadCaseFindings(
+      db, row.lab_id, row.packet.cases.map((view) => view.case_id), row.packet.created_at);
+  }
+
   private async row(db: PoolClient, labId: string, turnId: string, lock = false): Promise<TurnRow | undefined> {
-    const { rows: [row] } = await db.query<TurnRow>(`
-      SELECT lab_id,turn_id,packet,document,result,connection,checked_at,cancel_requested
+    const { rows: [row] } = await db.query<StoredTurnRow>(`
+      SELECT lab_id,turn_id,packet,document,result,connection,checked_at,cancel_requested,case_findings
       FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2${lock ? ' FOR UPDATE' : ''}`,
     [labId, turnId]);
-    return row;
+    if (!row) return undefined;
+    return { ...row, snapshot: await this.snapshotFor(db, row) };
   }
 
   private view(row: TurnRow): DefenderTurnView {
@@ -95,7 +114,8 @@ export class DefenderTurns {
       v: '1.0', lab_id: row.lab_id, turn_id: row.turn_id, created_at: row.packet.created_at,
       live: false, connection: row.connection,
       checked_at: row.checked_at ? row.checked_at.toISOString() : null,
-      packet: row.packet, document: row.document ?? null, result: row.result ?? null,
+      packet: packetWithFindings(row.packet, row.snapshot),
+      document: row.document ?? null, result: row.result ?? null,
     };
   }
 
@@ -162,10 +182,11 @@ export class DefenderTurns {
       const { rows: [currentCase] } = await db.query<CaseRow>(`
         SELECT case_id,revision,owner,status,org_id,source,native_invoice_id,evidence_ref
         FROM cases WHERE lab_id=$1 AND case_id::text=$2`, [row.lab_id, view.case_id]);
-      const { findings: viewFindings, ...viewSnapshot } = view;
+      const { findings: _stored, ...viewSnapshot } = view;
       if (!currentCase || !isDeepStrictEqual(caseSnapshotOf(currentCase), viewSnapshot))
         return true;
-      if (!isDeepStrictEqual(findings.get(view.case_id) ?? [], viewFindings ?? []))
+      if (!isDeepStrictEqual(
+        findings.get(view.case_id) ?? [], row.snapshot.get(view.case_id) ?? []))
         return true;
     }
     return false;
@@ -240,7 +261,8 @@ export class DefenderTurns {
   private async sendPutLocked(db: PoolClient, row: TurnRow): Promise<void> {
     let reply: unknown;
     try {
-      reply = await this.adapter!.handle('PUT', row.lab_id, row.turn_id, row.packet);
+      reply = await this.adapter!.handle(
+        'PUT', row.lab_id, row.turn_id, packetWithFindings(row.packet, row.snapshot));
     } catch {
       await this.markConnectionLocked(db, row.lab_id, row.turn_id, 'disconnected');
       return;
@@ -279,15 +301,16 @@ export class DefenderTurns {
       await db.query('SELECT id FROM labs WHERE id=$1 FOR NO KEY UPDATE', [actor.labId]);
       const record = JSON.stringify(request);
       const key = [actor.labId, actor.principalId, request.request_id];
-      const { rows: [prior] } = await db.query<TurnRow & { matches: boolean }>(`
+      const { rows: [prior] } = await db.query<StoredTurnRow & { matches: boolean }>(`
         SELECT t.lab_id,t.turn_id,t.packet,t.document,t.result,t.connection,t.checked_at,
-               t.cancel_requested,r.request = $4::jsonb AS matches
+               t.cancel_requested,t.case_findings,r.request = $4::jsonb AS matches
         FROM p06_defender_turn_requests r
         JOIN p06_defender_turns t ON t.lab_id=r.lab_id AND t.turn_id=r.turn_id
         WHERE r.lab_id=$1 AND r.principal_id=$2 AND r.request_id=$3`, [...key, record]);
       if (prior) {
         if (!prior.matches) throw new Rejection(409, 'request_conflict');
-        return { replay: true as const, view: this.view(prior) };
+        const priorRow: TurnRow = { ...prior, snapshot: await this.snapshotFor(db, prior) };
+        return { replay: true as const, view: this.view(priorRow) };
       }
 
       const { rows: [observationRow] } = await db.query<ObservationRow>(`
@@ -306,8 +329,7 @@ export class DefenderTurns {
         db, actor.labId, caseRows.map((caseRow) => caseRow.case_id));
       const turnId = `turn-${randomUUID()}`;
       const packet: ObservePacket = {
-        ...samplePacket(actor.labId, observation, caseRows.map((caseRow) =>
-          packetCaseOf(caseRow, findings.get(caseRow.case_id) ?? []))),
+        ...samplePacket(actor.labId, observation, caseRows.map(caseSnapshotOf)),
         turn_id: turnId,
         created_at: this.now(),
         commander_id: this.commanderId,
@@ -315,8 +337,10 @@ export class DefenderTurns {
       };
       if (!Value.Check(ObservePacket, packet) || !isUtc(packet.created_at))
         throw new Error('Generated observation packet is invalid');
-      await db.query('INSERT INTO p06_defender_turns(lab_id,turn_id,packet) VALUES ($1,$2,$3)',
-        [actor.labId, turnId, JSON.stringify(packet)]);
+      await db.query(`
+        INSERT INTO p06_defender_turns(lab_id,turn_id,packet,case_findings)
+        VALUES ($1,$2,$3,$4)`, [actor.labId, turnId, JSON.stringify(packet),
+        JSON.stringify(snapshotRecord(findings))]);
       await db.query(`INSERT INTO p06_defender_turn_requests(lab_id,principal_id,request_id,turn_id,request)
         VALUES ($1,$2,$3,$4,$5)`, [...key, turnId, record]);
       return { replay: false as const, labId: actor.labId, turnId, packet };
@@ -375,7 +399,7 @@ export class DefenderTurns {
       const packet: MessagePacket = {
         v: '1.0', lab_id: input.labId, turn_id: turnId, created_at: this.now(), kind: 'message',
         commander_id: this.commanderId, context_id: input.caseId, authority_revision: 0,
-        cases: [packetCaseOf(caseRow, findings.get(caseRow.case_id) ?? [])],
+        cases: [caseSnapshotOf(caseRow)],
         observations: observationRows.map(observationOf),
         inputs: [], precedents: [], grants: [], capabilities: [], gaps: [],
         conversation: {
@@ -385,8 +409,10 @@ export class DefenderTurns {
       };
       if (!Value.Check(MessagePacket, packet) || !isUtc(packet.created_at))
         throw new Error('Generated message packet is invalid');
-      await db.query('INSERT INTO p06_defender_turns(lab_id,turn_id,packet) VALUES ($1,$2,$3)',
-        [input.labId, turnId, JSON.stringify(packet)]);
+      await db.query(`
+        INSERT INTO p06_defender_turns(lab_id,turn_id,packet,case_findings)
+        VALUES ($1,$2,$3,$4)`, [input.labId, turnId, JSON.stringify(packet),
+        JSON.stringify(snapshotRecord(findings))]);
       return turnId;
     });
   }

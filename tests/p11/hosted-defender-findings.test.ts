@@ -198,6 +198,13 @@ test('P16C defender work packets carry immutable case findings and corrections w
       assert.deepEqual(Object.keys(beforeView.packet.cases[0]!).sort(),
         ['case_id', 'evidence_refs', 'outstanding_action_ids', 'owner', 'revision', 'scope', 'status']);
       assert.equal(Object.hasOwn(beforeView.packet.cases[0]!, 'findings'), false);
+      const beforeStored = (await pool.query<{
+        packet: { cases: Array<Record<string, unknown>> }; case_findings: Record<string, unknown>;
+      }>('SELECT packet, case_findings FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2',
+      [HOSTED_LAB, beforeView.turn_id])).rows[0]!;
+      assert.deepEqual(Object.keys(beforeStored.packet.cases[0]!).sort(),
+        ['case_id', 'evidence_refs', 'outstanding_action_ids', 'owner', 'revision', 'scope', 'status']);
+      assert.deepEqual(beforeStored.case_findings, {});
 
       // Operator records an elevated finding, then a linked correction. The
       // original remains unchanged and the correction is separately attributed.
@@ -315,6 +322,23 @@ test('P16C defender work packets carry immutable case findings and corrections w
       assert.equal(packetCorrection.why, correctionInput.why);
       assert.equal(packetCorrection.severity, correctionInput.severity);
 
+      // Storage keeps the closed legacy packet for old readers while the
+      // per-case snapshot carries findings to the defender and new view.
+      const afterStored = (await pool.query<{
+        packet: { cases: Array<Record<string, unknown>> };
+        case_findings: Record<string, CaseFinding[]>;
+      }>('SELECT packet, case_findings FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2',
+      [HOSTED_LAB, afterView.turn_id])).rows[0]!;
+      assert.deepEqual(Object.keys(afterStored.packet.cases[0]!).sort(),
+        ['case_id', 'evidence_refs', 'outstanding_action_ids', 'owner', 'revision', 'scope', 'status']);
+      assert.equal(Object.hasOwn(afterStored.packet.cases[0]!, 'findings'), false);
+      assert.deepEqual(afterStored.case_findings[caseId], packetFindings);
+      const afterViewRead = await get(`/api/v1/defender/turns/${encodeURIComponent(afterView.turn_id)}`);
+      assert.equal(afterViewRead.statusCode, 200, afterViewRead.body);
+      assert.deepEqual(afterViewRead.json<{
+        packet: { cases: Array<{ findings?: CaseFinding[] }> };
+      }>().packet.cases[0]!.findings, packetFindings);
+
       // Completing the fresh turn applies it; the defender reply/read never
       // edits or rewrites the stored findings.
       defender.complete(afterView.turn_id);
@@ -353,6 +377,15 @@ test('P16C defender work packets carry immutable case findings and corrections w
         const sent = packet.cases?.[0]?.findings;
         assert.equal(sent?.length, 2, `${packet.kind} packet carries findings`);
         assert.deepEqual(sent, packetFindings);
+        const stored = (await pool.query<{
+          packet: { cases: Array<Record<string, unknown>> };
+          case_findings: Record<string, CaseFinding[]>;
+        }>('SELECT packet, case_findings FROM p06_defender_turns WHERE lab_id=$1 AND turn_id=$2',
+        [HOSTED_LAB, turnId])).rows[0]!;
+        assert.deepEqual(Object.keys(stored.packet.cases[0]!).sort(),
+          ['case_id', 'evidence_refs', 'outstanding_action_ids', 'owner', 'revision', 'scope', 'status']);
+        assert.equal(Object.hasOwn(stored.packet.cases[0]!, 'findings'), false);
+        assert.deepEqual(stored.case_findings[caseId], packetFindings);
       }
       const messagePacket = defender.packets.get(messageTurn!.turn_id) as {
         conversation: { message_id: string };
@@ -374,6 +407,52 @@ test('P16C defender work packets carry immutable case findings and corrections w
       assert.deepEqual(await dbRows(), baselineRows);
       assert.deepEqual((await get(`/api/v1/cases/${caseId}/findings`)).json(), baseline);
 
+      // A pending turn created by old code has a legacy packet and a NULL
+      // snapshot column. New code reconstructs the findings that existed at
+      // packet.created_at: an unchanged turn with existing findings applies.
+      const legacyPending = await post('/api/v1/defender/turns', operator, {
+        v: '1.0', request_id: 'packet-finding-legacy-pending', evidence_ref: ref,
+      });
+      assert.equal(legacyPending.statusCode, 202, legacyPending.body);
+      const legacyView = legacyPending.json<{ turn_id: string }>();
+      await pool.query(
+        'UPDATE p06_defender_turns SET case_findings=NULL WHERE lab_id=$1 AND turn_id=$2',
+        [HOSTED_LAB, legacyView.turn_id]);
+      defender.complete(legacyView.turn_id);
+      await turns.processStoredTurn(HOSTED_LAB, legacyView.turn_id);
+      const legacyRead = await get(`/api/v1/defender/turns/${encodeURIComponent(legacyView.turn_id)}`);
+      assert.equal(legacyRead.statusCode, 200, legacyRead.body);
+      const legacyResult = legacyRead.json<{
+        result: { state: string };
+        packet: { cases: Array<{ findings?: CaseFinding[] }> };
+      }>();
+      assert.equal(legacyResult.result.state, 'applied');
+      assert.equal(legacyResult.packet.cases[0]!.findings?.length, 2);
+
+      // A legacy packet created before those findings existed reconstructs an
+      // empty snapshot and is marked stale once the findings are live.
+      const oldClockTurns = new DefenderTurns({
+        pool, now: () => '2026-12-22T00:00:00.000Z',
+        commanderId: 'lab-defender', contextId: 'copperline-lab',
+      });
+      const legacyOld = await oldClockTurns.createObservationTurn(
+        { labId: HOSTED_LAB, principalId: operatorId },
+        { v: '1.0', request_id: 'packet-finding-legacy-old', evidence_ref: ref },
+      );
+      await pool.query(
+        'UPDATE p06_defender_turns SET case_findings=NULL WHERE lab_id=$1 AND turn_id=$2',
+        [HOSTED_LAB, legacyOld.turn_id]);
+      await turns.dispatchStoredTurn(HOSTED_LAB, legacyOld.turn_id);
+      const legacyOldPacket = defender.packets.get(legacyOld.turn_id) as
+        { cases: Array<Record<string, unknown>> } | undefined;
+      assert.ok(legacyOldPacket);
+      assert.equal(Object.hasOwn(legacyOldPacket.cases[0]!, 'findings'), false);
+      defender.complete(legacyOld.turn_id);
+      await turns.processStoredTurn(HOSTED_LAB, legacyOld.turn_id);
+      const legacyOldRead = await get(`/api/v1/defender/turns/${encodeURIComponent(legacyOld.turn_id)}`);
+      assert.equal(legacyOldRead.statusCode, 200, legacyOldRead.body);
+      assert.equal(legacyOldRead.json<{ result: { state: string } }>().result.state, 'stale');
+
       // Closed-world validation rejects unreviewed extra finding fields or a
       // missing attribution field instead of passing them through.
       const tampered = structuredClone(defender.packets.get(afterView.turn_id)) as {
@@ -386,6 +465,50 @@ test('P16C defender work packets carry immutable case findings and corrections w
       };
       delete unattributed.cases[0]!.findings[0]!.authored_by;
       assert.equal(Value.Check(ObservePacket, unattributed), false);
+
+      // A genuine later correction invalidates a pending turn created before
+      // it: the defender keeps the creation snapshot and the turn is stale.
+      const pendingTurn = await post('/api/v1/defender/turns', operator, {
+        v: '1.0', request_id: 'packet-finding-turn-pending', evidence_ref: ref,
+      });
+      assert.equal(pendingTurn.statusCode, 202, pendingTurn.body);
+      const pendingView = pendingTurn.json<{
+        turn_id: string; packet: { cases: Array<{ findings?: CaseFinding[] }> };
+      }>();
+      assert.equal(pendingView.packet.cases[0]!.findings?.length, 2);
+      const pendingSent = defender.packets.get(pendingView.turn_id) as {
+        cases: Array<{ findings?: CaseFinding[] }>;
+      };
+      assert.equal(pendingSent.cases[0]!.findings?.length, 2);
+      const lateCorrection = await post(
+        `/api/v1/findings/${encodeURIComponent(original.finding_id)}/corrections`, operator, {
+          v: '1.0', request_id: 'packet-finding-correction-2',
+          subject: 'Second correction: a later finding changes the pending turn',
+          observed_behavior: 'A later correction was recorded after the pending turn was created.',
+          severity: 'low',
+          why: 'A later correction makes the earlier packet snapshot outdated.',
+          contrary_evidence: [],
+          uncertainty: 'The pending turn was not created with this later correction.',
+          evidence_refs: [ref],
+        });
+      assert.equal(lateCorrection.statusCode, 200, lateCorrection.body);
+      const late = lateCorrection.json<HostedFinding>();
+      defender.complete(pendingView.turn_id);
+      await turns.processStoredTurn(HOSTED_LAB, pendingView.turn_id);
+      const pendingCompleted = await get(`/api/v1/defender/turns/${encodeURIComponent(pendingView.turn_id)}`);
+      assert.equal(pendingCompleted.statusCode, 200, pendingCompleted.body);
+      assert.equal(pendingCompleted.json<{ result: { state: string } }>().result.state, 'stale');
+      assert.deepEqual((await get(`/api/v1/cases/${caseId}/findings`)).json<HostedFindingsRead>()
+        .findings[0]!.correction_ids.slice().sort(), [correction.finding_id, late.finding_id].sort());
+      const afterLateRows = await dbRows();
+      assert.deepEqual(afterLateRows.map((row) => row.finding_id),
+        [original.finding_id, correction.finding_id, late.finding_id]);
+      // The earlier applied turn keeps the two-finding creation snapshot.
+      const appliedView = await get(`/api/v1/defender/turns/${encodeURIComponent(afterView.turn_id)}`);
+      assert.equal(appliedView.statusCode, 200, appliedView.body);
+      assert.equal(appliedView.json<{
+        packet: { cases: Array<{ findings?: CaseFinding[] }> };
+      }>().packet.cases[0]!.findings?.length, 2);
     } finally {
       await hosted.close();
       await defender.close();

@@ -1,0 +1,11 @@
+-- Per-case analyst findings snapshot frozen when a defender turn is created.
+--
+-- The stored packet column keeps the closed seven-key CaseSnapshot shape so
+-- older web and worker deployments can still read history and apply pending
+-- turns during mixed-version rollout or rollback. New code merges this
+-- snapshot into the effective packet sent to the defender and compares it with
+-- live p10_findings at completion; a genuine later correction changes the live
+-- rows and marks the turn stale. Rows created before this migration have NULL
+-- and are resolved from the stored packet or the immutable p10 findings as of
+-- packet.created_at.
+ALTER TABLE p06_defender_turns ADD COLUMN IF NOT EXISTS case_findings jsonb;

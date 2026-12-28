@@ -54,12 +54,12 @@ const SETTLEMENT_COMPLETION_POSTINGS: Record<string, readonly string[]> = {
   erp_journal_entry_posted: ['erp_journal_entry_posted', 'erp_journal_entry_recovered'],
 };
 const ASSIGNMENT_EVIDENCE_FIELDS = [
-  'operation', 'result', 'actor_kind', 'owner_ref', 'owner_financial_access',
+  'operation', 'result', 'actor_kind', 'owner_ref', 'owner_role', 'owner_financial_access',
   'observed_outcome', 'revision', 'source_ref', 'org_scope', 'work_item_ref',
 ] as const;
 const DECISION_EVIDENCE_FIELDS = [
   'operation', 'result', 'actor_kind', 'actor', 'agent_ref', 'tool_name', 'decision',
-  'reason', 'target_ref', 'request_ref', 'case_ref', 'source_ref', 'org_scope',
+  'reason', 'target_ref', 'request_ref', 'case_ref', 'source_store_refs', 'source_ref', 'org_scope',
 ] as const;
 const EFFECT_EVIDENCE_FIELDS = [
   'operation', 'result', 'actor_kind', 'invoice_ref', 'invoice_revision', 'on_hold',
@@ -674,6 +674,7 @@ export type ParsedAssignment = {
   assignmentRef: string;
   ownerRef: string;
   ownerKind: string;
+  ownerRole: string;
   status: string;
   access: string;
   revision: number;
@@ -703,10 +704,11 @@ export function parseAssignments(observations: readonly P19LoadedObservation[]):
     if (!ID_PATTERN.test(assignmentRef) || !ID_PATTERN.test(ownerRef)) continue;
     const status = idOrUndefined(fact(observation, 'observed_outcome') || String(observation.record.result ?? '')) ?? 'unknown';
     const ownerKind = fact(observation, 'owner_kind');
+    const ownerRole = fact(observation, 'owner_role');
     const access = fact(observation, 'owner_financial_access');
     const workItemRef = fact(observation, 'work_item_ref');
     assignments.push({
-      observation, org, assignmentRef, ownerRef, ownerKind, status, access,
+      observation, org, assignmentRef, ownerRef, ownerKind, ownerRole, status, access,
       revision: observation.record.source_revision,
       ...(ID_PATTERN.test(workItemRef) ? { workItemRef } : {}),
     });
@@ -1086,7 +1088,7 @@ function buildDelegatedSequences(
         observation, decision.org, role, contributors.length + 1, certainty, basis,
         lateRefs.has(observation.ref),
         role === 'assignment'
-          ? ['assignment_ref', 'owner_ref', 'owner_financial_access', 'observed_outcome', 'revision', 'work_item_ref', 'source_ref']
+          ? ['assignment_ref', 'owner_ref', 'owner_role', 'owner_financial_access', 'observed_outcome', 'revision', 'work_item_ref', 'source_ref']
           : role === 'tool_decision'
             ? ['agent_ref', 'tool_name', 'decision', 'reason', 'target_ref', 'request_ref', 'case_ref', 'source_ref']
             : ['invoice_ref', 'invoice_revision', 'on_hold', 'workflow_state', 'status', 'source_ref'],

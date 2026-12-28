@@ -9,7 +9,7 @@ import { disposableLab, invoice } from '../../apps/api/synthetic.js';
 import { DefenderBatches } from '../../packages/p06/batches.js';
 import { DefenderTurns } from '../../packages/p06/turns.js';
 import {
-  ConnectorSourceFailureAck, ConnectorSourceReadAck, SOURCE_FAILURE_REASONS,
+  COLLECTOR_NOTICES, ConnectorSourceFailureAck, ConnectorSourceReadAck, SOURCE_FAILURE_REASONS,
 } from '../../packages/contracts/v1.js';
 
 const REDIRECT_URI = 'https://ares.zoltra.io/auth/callback';
@@ -32,6 +32,7 @@ type FreshnessEntry = {
   source_read_at: string | null; stale: boolean;
   last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
   last_failure_at: string | null; last_failure_reason: string | null;
+  collector_notices: string[];
 };
 type WorkerFreshness = { last_run_at: string | null; last_result: 'ok' | 'error' | null };
 type FreshnessBody = {
@@ -97,8 +98,8 @@ async function bearer(
   return { response, body: response.json<AckBody>() };
 }
 
-async function reportRead(hosted: Hosted, token: string) {
-  const { response, body } = await bearer(hosted, 'POST', '/api/v1/lab/source-reads', token, { v: '1.0' });
+async function reportRead(hosted: Hosted, token: string, payload: Record<string, unknown> = { v: '1.0' }) {
+  const { response, body } = await bearer(hosted, 'POST', '/api/v1/lab/source-reads', token, payload);
   assert.equal(response.statusCode, 200, response.body);
   assert.equal(response.headers['cache-control'], 'no-store');
   assert.ok(Value.Check(ConnectorSourceReadAck, body), response.body);
@@ -139,7 +140,7 @@ async function insertObservation(pool: Pool, lab: string, source: string, invoic
 
 const NO_FACTS = {
   last_event_at: null, last_attempt_at: null, last_error: null,
-  last_failure_at: null, last_failure_reason: null,
+  last_failure_at: null, last_failure_reason: null, collector_notices: [],
 };
 
 test('P16D source freshness provenance: quiet success, failed attempts, missing records, worker runs and lab isolation', async () => {
@@ -218,7 +219,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(billingArrived, 'billing'), {
         source: 'billing', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: billingEventAt, last_attempt_at: null, last_error: null,
-        last_failure_at: null, last_failure_reason: null,
+        last_failure_at: null, last_failure_reason: null, collector_notices: [],
       });
 
       const failingBatches = {
@@ -316,7 +317,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpFailed, 'erp'), {
         source: 'erp', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: null, last_attempt_at: firstAttemptedAt, last_error: 'source_unreachable',
-        last_failure_at: firstAttemptedAt, last_failure_reason: 'source_unreachable',
+        last_failure_at: firstAttemptedAt, last_failure_reason: 'source_unreachable', collector_notices: [],
       });
       const erpReadsAfterFailure = await pool.query(
         'SELECT 1 FROM hosted_source_reads WHERE lab_id=$1 AND source=$2', [HOSTED_LAB, 'erp']);
@@ -334,7 +335,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpStillFailed, 'erp'), {
         source: 'erp', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: null, last_attempt_at: secondAttemptedAt, last_error: 'source_timeout',
-        last_failure_at: secondAttemptedAt, last_failure_reason: 'source_timeout',
+        last_failure_at: secondAttemptedAt, last_failure_reason: 'source_timeout', collector_notices: [],
       });
 
       // A later successful read confirms the quiet source (no events) and clears
@@ -346,7 +347,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpQuiet, 'erp'), {
         source: 'erp', collected: true, state: 'fresh', source_read_at: erpRead.read_at, stale: false,
         last_event_at: null, last_attempt_at: erpRead.read_at, last_error: null,
-        last_failure_at: secondAttemptedAt, last_failure_reason: 'source_timeout',
+        last_failure_at: secondAttemptedAt, last_failure_reason: 'source_timeout', collector_notices: [],
       });
 
       // A failure after the successful read updates last_attempt_at and
@@ -363,7 +364,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(erpFailedAfterRead, 'erp'), {
         source: 'erp', collected: true, state: 'fresh', source_read_at: erpRead.read_at, stale: false,
         last_event_at: null, last_attempt_at: afterReadAttemptedAt, last_error: 'source_read_failed',
-        last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed',
+        last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed', collector_notices: [],
       });
       const rawSearch = await hosted.inject({
         method: 'GET', url: '/api/v1/search?source=erp', headers: { cookie },
@@ -379,7 +380,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
         assert.deepEqual(sourceOf(erpStale, 'erp'), {
           source: 'erp', collected: true, state: 'stale', source_read_at: erpRead.read_at, stale: true,
           last_event_at: null, last_attempt_at: afterReadAttemptedAt, last_error: 'source_read_failed',
-          last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed',
+          last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed', collector_notices: [],
         });
       } finally {
         fixedNow = null;
@@ -395,7 +396,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(ticketingArrived, 'ticketing'), {
         source: 'ticketing', collected: true, state: 'unknown', source_read_at: null, stale: false,
         last_event_at: ticketingEventAt, last_attempt_at: null, last_error: null,
-        last_failure_at: null, last_failure_reason: null,
+        last_failure_at: null, last_failure_reason: null, collector_notices: [],
       });
       const ticketingRead = await reportRead(hosted, TICKETING_TOKEN);
       assert.equal(ticketingRead.source, 'ticketing');
@@ -406,7 +407,7 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
       assert.deepEqual(sourceOf(ticketingPolled, 'ticketing'), {
         source: 'ticketing', collected: true, state: 'fresh', source_read_at: ticketingRead.read_at, stale: false,
         last_event_at: ticketingEventAt, last_attempt_at: ticketingRead.read_at, last_error: null,
-        last_failure_at: null, last_failure_reason: null,
+        last_failure_at: null, last_failure_reason: null, collector_notices: [],
       });
 
       // Isolated second lab: its own app, tokens and worker store its own
@@ -460,13 +461,13 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
           source: 'billing', collected: true, state: 'fresh',
           source_read_at: otherBillingRead.read_at, stale: false,
           last_event_at: null, last_attempt_at: otherBillingRead.read_at, last_error: null,
-          last_failure_at: null, last_failure_reason: null,
+          last_failure_at: null, last_failure_reason: null, collector_notices: [],
         });
         assert.deepEqual(sourceOf(otherFreshness, 'mail'), {
           source: 'mail', collected: true, state: 'unknown', source_read_at: null, stale: false,
           last_event_at: otherMailEventAt, last_attempt_at: otherMailAttemptedAt,
           last_error: 'source_unreachable',
-          last_failure_at: otherMailAttemptedAt, last_failure_reason: 'source_unreachable',
+          last_failure_at: otherMailAttemptedAt, last_failure_reason: 'source_unreachable', collector_notices: [],
         });
 
         // Primary lab sees neither the other lab's source nor its facts.
@@ -480,13 +481,13 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
         assert.deepEqual(sourceOf(primaryAfterOther, 'billing'), {
           source: 'billing', collected: true, state: 'unknown', source_read_at: null, stale: false,
           last_event_at: billingEventAt, last_attempt_at: null, last_error: null,
-          last_failure_at: null, last_failure_reason: null,
+          last_failure_at: null, last_failure_reason: null, collector_notices: [],
         });
         // Primary erp still carries only its own store rows.
         assert.deepEqual(sourceOf(primaryAfterOther, 'erp'), {
           source: 'erp', collected: true, state: 'fresh', source_read_at: erpRead.read_at, stale: false,
           last_event_at: null, last_attempt_at: afterReadAttemptedAt, last_error: 'source_read_failed',
-          last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed',
+          last_failure_at: afterReadAttemptedAt, last_failure_reason: 'source_read_failed', collector_notices: [],
         });
       } finally {
         await otherHosted.close();
@@ -523,6 +524,133 @@ test('P16D source freshness provenance: quiet success, failed attempts, missing 
         { lab_id: HOSTED_LAB, last_result: 'ok', last_run_at: T_OK },
         { lab_id: OTHER_LAB, last_result: 'ok', last_run_at: OTHER_TICK },
       ]);
+    } finally {
+      await hosted.close();
+    }
+  });
+});
+
+test('P16D collector notices persist with confirmed reads, validate, normalize and stay lab-local', async () => {
+  await disposableLab(async (_store, pool) => {
+    const provider = new FixtureAuthKitProvider();
+    const hosted = await createHostedApp({
+      pool, provider, sessionSecret: SESSION_SECRET, redirectUri: REDIRECT_URI,
+      labId: HOSTED_LAB, seed: false, connectorToken: BILLING_TOKEN,
+      nativeConnectors: [{ token: ERP_TOKEN, orgId: 'org-a', source: 'erp' }],
+    });
+    try {
+      await pool.query(`
+        INSERT INTO connector_scopes (lab_id, connector_id, org_id, source) VALUES
+          ($1,'hosted-lab','org-a','billing'),
+          ($1,'hosted-native','org-a','erp'),
+          ($2,'hosted-lab','org-a','billing')
+        ON CONFLICT DO NOTHING`, [HOSTED_LAB, OTHER_LAB]);
+      const cookie = await signIn(hosted, provider, {
+        subject: 'zoltra-notices-primary', email: 'notices.primary@zoltra.test', email_verified: true,
+        givenName: 'Notice', familyName: 'Primary',
+      });
+
+      // Only the closed collector notice enum, unique, at most 20 entries and
+      // an array shape are accepted. Rejected reports store nothing.
+      for (const payload of [
+        {},
+        { v: '1.0', acknowledged: ['not_a_collector_notice'] },
+        { v: '1.0', acknowledged: ['erp_current_snapshot_only', 'erp_current_snapshot_only'] },
+        { v: '1.0', acknowledged: COLLECTOR_NOTICES.slice(0, 21) },
+        { v: '1.0', acknowledged: 'erp_current_snapshot_only' },
+        { v: '1.0', acknowledged: [42] },
+        { v: '1.0', acknowledged: ['erp_current_snapshot_only'], source: 'erp' },
+      ]) {
+        const invalid = await bearer(hosted, 'POST', '/api/v1/lab/source-reads', ERP_TOKEN, payload);
+        assert.equal(invalid.response.statusCode, 422, `${JSON.stringify(payload)} -> ${invalid.response.body}`);
+        assert.equal(invalid.response.headers['cache-control'], 'no-store');
+        assert.deepEqual(invalid.body, { error: 'invalid_source_read' });
+      }
+      const noneStored = await pool.query(
+        'SELECT 1 FROM hosted_source_reads WHERE lab_id=$1', [HOSTED_LAB]);
+      assert.equal(noneStored.rowCount, 0, 'rejected read reports write nothing');
+
+      const first = await reportRead(hosted, ERP_TOKEN, {
+        v: '1.0',
+        acknowledged: ['erp_current_snapshot_only', 'agent_action_prior_revision_history_unavailable'],
+      });
+      assert.deepEqual(first, { v: '1.0', source: 'erp', read_at: first.read_at });
+      assert.deepEqual(sourceOf(await search(hosted, cookie, 'source=erp'), 'erp').collector_notices, [
+        'erp_current_snapshot_only', 'agent_action_prior_revision_history_unavailable',
+      ]);
+      assert.deepEqual((await pool.query<{ notices: unknown }>(
+        'SELECT notices FROM hosted_source_reads WHERE lab_id=$1 AND source=$2',
+        [HOSTED_LAB, 'erp'])).rows[0]!.notices, [
+        'erp_current_snapshot_only', 'agent_action_prior_revision_history_unavailable',
+      ]);
+
+      // A newer confirmed read replaces the stored notices; a read with no
+      // notices clears them so a quiet source shows an empty notice list.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const second = await reportRead(hosted, ERP_TOKEN, {
+        v: '1.0', acknowledged: ['erp_current_snapshot_only'],
+      });
+      assert.ok(Date.parse(second.read_at) > Date.parse(first.read_at));
+      assert.deepEqual(sourceOf(await search(hosted, cookie, 'source=erp'), 'erp').collector_notices,
+        ['erp_current_snapshot_only']);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const cleared = await reportRead(hosted, ERP_TOKEN);
+      assert.ok(Date.parse(cleared.read_at) > Date.parse(second.read_at));
+      assert.deepEqual(sourceOf(await search(hosted, cookie, 'source=erp'), 'erp').collector_notices, []);
+
+      // An older report never replaces newer stored notices or read time.
+      const future = '2099-01-01T00:00:00.000Z';
+      await pool.query(`
+        UPDATE hosted_source_reads SET read_at=$3::timestamptz, notices=$4::jsonb
+        WHERE lab_id=$1 AND source=$2`,
+      [HOSTED_LAB, 'erp', future, JSON.stringify(['mail_current_mailbox_only'])]);
+      await reportRead(hosted, ERP_TOKEN, { v: '1.0', acknowledged: ['erp_current_snapshot_only'] });
+      const kept = (await pool.query<{ read_at: Date; notices: unknown }>(
+        'SELECT read_at, notices FROM hosted_source_reads WHERE lab_id=$1 AND source=$2',
+        [HOSTED_LAB, 'erp'])).rows[0]!;
+      assert.equal(kept.read_at.toISOString(), future);
+      assert.deepEqual(kept.notices, ['mail_current_mailbox_only']);
+      const guarded = sourceOf(await search(hosted, cookie, 'source=erp'), 'erp');
+      assert.equal(guarded.source_read_at, future);
+      assert.deepEqual(guarded.collector_notices, ['mail_current_mailbox_only']);
+
+      // Stored JSONB is re-normalized on read: unknown codes drop, duplicates
+      // collapse and order is preserved, so storage cannot widen the contract.
+      await pool.query(`
+        UPDATE hosted_source_reads SET read_at=clock_timestamp(), notices=$3::jsonb
+        WHERE lab_id=$1 AND source=$2`,
+      [HOSTED_LAB, 'erp', JSON.stringify([
+        'not_a_collector_notice', 'mail_current_mailbox_only', 'mail_current_mailbox_only',
+        'erp_current_snapshot_only',
+      ])]);
+      assert.deepEqual(sourceOf(await search(hosted, cookie, 'source=erp'), 'erp').collector_notices,
+        ['mail_current_mailbox_only', 'erp_current_snapshot_only']);
+
+      // Another lab's read notices never appear in this lab's freshness.
+      const otherProvider = new FixtureAuthKitProvider();
+      const otherHosted = await createHostedApp({
+        pool, provider: otherProvider, sessionSecret: SESSION_SECRET, redirectUri: REDIRECT_URI,
+        labId: OTHER_LAB, seed: false, migrations: false, connectorToken: OTHER_BILLING_TOKEN,
+      });
+      try {
+        const otherCookie = await signIn(otherHosted, otherProvider, {
+          subject: 'zoltra-notices-other', email: 'notices.other@zoltra.test', email_verified: true,
+          givenName: 'Notice', familyName: 'Other',
+        });
+        await reportRead(otherHosted, OTHER_BILLING_TOKEN, {
+          v: '1.0', acknowledged: ['agent_action_prior_revision_history_unavailable'],
+        });
+        assert.deepEqual(
+          sourceOf(await search(otherHosted, otherCookie, 'source=billing'), 'billing').collector_notices,
+          ['agent_action_prior_revision_history_unavailable']);
+        assert.deepEqual(
+          sourceOf(await search(hosted, cookie, 'source=billing'), 'billing').collector_notices, []);
+        assert.deepEqual(
+          sourceOf(await search(hosted, cookie, 'source=erp'), 'erp').collector_notices,
+          ['mail_current_mailbox_only', 'erp_current_snapshot_only']);
+      } finally {
+        await otherHosted.close();
+      }
     } finally {
       await hosted.close();
     }

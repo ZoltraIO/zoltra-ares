@@ -6,7 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import pg from 'pg';
 import { Value } from '@sinclair/typebox/value';
-import { NativeObservationRecord } from '../../packages/contracts/v1.js';
+import { disposableLab, operator, viewer } from '../../apps/api/synthetic.js';
+import { isNativeObservation, NativeObservationRecord } from '../../packages/contracts/v1.js';
 import { P19SequenceView } from '../../packages/contracts/p19.js';
 import { migrateP08 } from '../../packages/p08/migrate.js';
 import { migrateP04 } from '../../packages/p04/migrate.js';
@@ -19,6 +20,7 @@ import {
   mapP04Assignments, mapP08ActionRecords, mapP08ToolDecisions, participantProfiles,
 } from '../../apps/connector/p19-sensors.js';
 import { evaluateP19Signals } from '../../packages/p19/signals.js';
+import { P19Service } from '../../packages/p19/service.js';
 import type { P19LoadedObservation } from '../../packages/p19/signals.js';
 import { evaluateP19Sequences } from '../../packages/p19/sequences.js';
 import { sequenceQualifiesForCoverage } from '../../packages/p19/qualification.js';
@@ -234,6 +236,7 @@ test('P19 P08 committed action mapper keeps structured authorization, readback a
   assert.equal(action.facts.tool_name, 'bill.hold');
   assert.equal(action.facts.action_ref, 'act-hold-1');
   assert.equal(action.facts.case_ref, 'case-1');
+  assert.equal(action.facts.source_store_refs, 'case_ref');
   assert.equal(action.facts.status, 'executed');
   assert.equal(action.facts.target_ref, TARGET);
   assert.equal(action.facts.target_count, '1');
@@ -249,12 +252,131 @@ test('P19 P08 committed action mapper keeps structured authorization, readback a
   assert.equal(action.facts.org_scope, 'org-a');
   assert.equal(action.facts.source_ref, 'p08:action:act-hold-1:rev:3');
   assert.ok(Object.keys(action.facts).length <= 20);
+  // At the 20-fact bound, only the trailing lowest-priority target_count key
+  // is dropped; reason, release confirmation and provenance survive.
+  const capView = {
+    ...view, action_id: 'act-cap-1', status: 'declined', reason: 'operator_declined',
+    release: {
+      checked_at: '2026-12-27T09:21:03.000Z', target_ref: TARGET, invoice_name: 'PI-001',
+      hold_action_id: 'act-hold-1', released: false, on_hold: true,
+      workflow_state: 'Approved Hold', outstanding_unchanged: true, attributed_to_actor: true,
+      readback: afterObservation, peer_ref: 'org-a:ap:PI-0002', peer_readback: null,
+      peer_untouched: true, confirmed: true,
+    },
+  };
+  const capped = mapP08ActionRecords('org-a', [{ org_id: 'org-a', view: capView }]);
+  assertValidRecords(capped);
+  assert.equal(capped.length, 1);
+  assert.equal(Object.keys(capped[0]!.facts).length, 20);
+  assert.equal(capped[0]!.facts.target_count, undefined);
+  assert.equal(capped[0]!.facts.reason, 'operator_declined');
+  assert.equal(capped[0]!.facts.release_confirmed, 'true');
+  assert.equal(capped[0]!.facts.source_store_refs, 'case_ref');
   const serialized = JSON.stringify(records);
   for (const secret of ['Private purpose text', 'Private effect text', 'Private impact text',
     'Private undo text', 'Private note', 'obs-secret', 'Private hold note',
     'Private Supplier LLC', 'Private bill number']) {
     assert.equal(serialized.includes(secret), false, secret);
   }
+});
+
+function actionRecordView(revision: number, status: string, updatedAt: string) {
+  return {
+    v: '1.0', lab_id: 'copperline', action_id: 'act-rev-1', case_id: 'case-rev-1',
+    revision, status, reason: null,
+    request: {
+      case_id: 'case-rev-1', expected_case_revision: 0, capability: 'bill.hold',
+      target_ref: TARGET, target_names: ['PI-001'],
+      target_revisions: [{ invoice_name: 'PI-001', expected_revision: '2026-12-27T09:00:00.000Z' }],
+      hold_action_id: null, peer_ref: 'org-a:ap:PI-0002',
+      expected_target_revision: '2026-12-27T09:00:00.000Z',
+      purpose: 'Private purpose text', expected_effect: 'Private effect text',
+      impact: 'Private impact text', undo: 'Private undo text', no_reply: 'Private note',
+      recheck_at: '2026-12-28T09:00:00.000Z', evidence_refs: ['obs-secret'],
+    },
+    requested: { at: '2026-12-27T09:20:00.000Z', by: 'finch-billing', kind: 'agent' },
+    authorization: null, targets: [],
+    protection: null, release: null, impact: null, refused: null, interruption: null, recovery: null,
+    decision: {
+      state: 'awaiting_operator', request_id: 'req-1', principal_id: null,
+      reason: null, recorded_at: null,
+    },
+    recheck: {
+      next_at: '2026-12-28T09:00:00.000Z', last_result: 'unknown', gap: 'Awaiting operator decision.',
+      last_checked_at: null, last_confirmed_at: null, unknown_since: null, unknown_until: null,
+      conflict: null,
+    },
+    created_at: '2026-12-27T09:20:00.000Z', updated_at: updatedAt,
+  };
+}
+
+// Gap 4: p08_actions keeps one mutable row per action (saveLocked updates the
+// view and revision in place). Immutable P08 receipts cover the original
+// request, operator decision, grant/pause changes, rechecks and recoveries,
+// not intermediate action-view snapshots. Once collection runs, each observed
+// action revision has its own native identity and persists as a separate hosted
+// observation; prior observed revisions remain as evidence, and a later read of
+// an unchanged revision maps to the same native identity rather than inventing
+// a new observation. History from before the first collection cannot be
+// reconstructed and stays unavailable (acknowledged via collector notice).
+test('P19 successive observed P08 action revisions become distinct persisted observations', async () => {
+  await disposableLab(async (store, pool) => {
+    await pool.query(`INSERT INTO connector_scopes VALUES ('copperline','stub','org-a','ai-agent')`);
+    const revisionOne = mapP08ActionRecords('org-a', [{
+      org_id: 'org-a',
+      view: actionRecordView(1, 'awaiting_decision', '2026-12-27T09:21:00.000Z'),
+    }]);
+    const revisionThree = mapP08ActionRecords('org-a', [{
+      org_id: 'org-a',
+      view: actionRecordView(3, 'executed', '2026-12-27T09:25:00.000Z'),
+    }]);
+    assertValidRecords(revisionOne);
+    assertValidRecords(revisionThree);
+    assert.equal(revisionOne.length, 1);
+    assert.equal(revisionThree.length, 1);
+    const firstRecord = revisionOne[0]!;
+    const thirdRecord = revisionThree[0]!;
+    assert.notEqual(firstRecord.native_id, thirdRecord.native_id);
+    assert.equal(firstRecord.facts.action_ref, 'act-rev-1');
+    assert.equal(firstRecord.facts.revision, '1');
+    assert.equal(firstRecord.facts.source_ref, 'p08:action:act-rev-1:rev:1');
+    assert.equal(firstRecord.facts.status, 'awaiting_decision');
+    assert.equal(thirdRecord.facts.revision, '3');
+    assert.equal(thirdRecord.facts.source_ref, 'p08:action:act-rev-1:rev:3');
+    assert.equal(thirdRecord.facts.status, 'executed');
+    assert.equal(thirdRecord.facts.source_store_refs, 'case_ref');
+
+    const scope = { labId: 'copperline', connectorId: 'stub', orgId: 'org-a', source: 'ai-agent' };
+    const acceptedOne = await store.acceptObservation(scope, { v: '1.0', cursor: 1, record: firstRecord });
+    const acceptedThree = await store.acceptObservation(scope, { v: '1.0', cursor: 2, record: thirdRecord });
+    assert.equal(acceptedOne.duplicate, false);
+    assert.equal(acceptedThree.duplicate, false);
+    assert.notEqual(acceptedOne.observation.ref, acceptedThree.observation.ref);
+    const persistedOne = await store.observation(operator, acceptedOne.observation.ref);
+    const persistedThree = await store.observation(operator, acceptedThree.observation.ref);
+    assert.equal(isNativeObservation(persistedOne), true);
+    assert.equal(isNativeObservation(persistedThree), true);
+    if (!isNativeObservation(persistedOne) || !isNativeObservation(persistedThree)) {
+      throw new Error('expected persisted native action observations');
+    }
+    assert.equal(persistedOne.source_revision, 1);
+    assert.equal(persistedOne.facts.status, 'awaiting_decision');
+    assert.equal(persistedThree.source_revision, 3);
+    assert.equal(persistedThree.facts.status, 'executed');
+    assert.equal(persistedOne.ref, acceptedOne.observation.ref);
+    assert.equal(persistedThree.ref, acceptedThree.observation.ref);
+
+    // Re-observing the same persisted revision keeps one native identity.
+    const sameRevision = mapP08ActionRecords('org-a', [{
+      org_id: 'org-a',
+      view: actionRecordView(3, 'executed', '2026-12-27T09:25:00.000Z'),
+    }]);
+    assert.equal(sameRevision[0]!.native_id, thirdRecord.native_id);
+    assert.deepEqual(sameRevision[0]!.facts, thirdRecord.facts);
+    const count = await pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM observations WHERE lab_id=$1', ['copperline']);
+    assert.equal(count.rows[0]!.n, 2);
+  });
 });
 
 test('P19 P08 tool decision mapper keeps the minimal decision receipt and drops prompts and arguments', () => {
@@ -325,6 +447,7 @@ test('P19 P08 tool decision mapper keeps the minimal decision receipt and drops 
   assert.equal(hold.facts.reason, 'tool_operator_only');
   assert.equal(hold.facts.target_ref, TARGET);
   assert.equal(hold.facts.case_ref, 'case-1');
+  assert.equal(hold.facts.source_store_refs, 'case_ref');
   assert.equal(hold.facts.org_scope, 'org-a');
   assert.equal(hold.facts.action_ref, undefined);
   assert.equal(hold.facts.source_ref, 'p08:tool_call:turn-1:call-1');
@@ -334,11 +457,68 @@ test('P19 P08 tool decision mapper keeps the minimal decision receipt and drops 
   assert.equal(read.facts.target_ref, TARGET);
   assert.equal(read.facts.reason, undefined);
   assert.equal(read.facts.decision, 'read');
+  assert.equal(read.facts.source_store_refs, 'case_ref');
   const serialized = JSON.stringify(records);
   for (const secret of ['Private model prose', 'Private purpose', 'Private effect', 'Private impact',
     'Private undo', 'Private note', 'expected_target_revision', 'peer_ref']) {
     assert.equal(serialized.includes(secret), false, secret);
   }
+  assert.ok(Object.keys(hold.facts).length <= 20);
+
+  // A full tool-turn packet with a native observation fills every input fact
+  // plus a full decision receipt (21 keys before the bound). Only the lowest
+  // priority trailing key is dropped; the 20-fact bound and provenance survive.
+  const fullPacket = {
+    v: '1.0', lab_id: 'copperline', turn_id: 'turn-full', created_at: '2026-12-27T10:10:00.000Z',
+    kind: 'tool', commander_id: 'finch-billing', context_id: 'case-context-full',
+    authority_revision: 2,
+    case: {
+      case_id: 'case-1', revision: 1, owner: 'analyst', status: 'open',
+      scope: { org_id: 'org-a', source: 'erp', native_invoice_id: 'PI-0001' },
+      evidence_refs: ['obs-input-1'], outstanding_action_ids: [],
+    },
+    observation: {
+      v: '1.0',
+      subject: { org_id: 'org-a', source: 'erp', native_invoice_id: 'PI-0001' },
+      native_id: 'erp-invoice-PI-0001-r1', source_revision: 1,
+      occurred_at: '2026-12-27T09:00:00.000Z', actor: 'erp-user', actor_kind: 'service',
+      record_kind: 'native_observation', operation: 'erp.purchase_invoice.revision_recorded',
+      result: 'recorded', facts: { source_ref: 'erp-org-a:purchase_invoice:PI-0001:modified:1' },
+      ref: 'obs-input-1', received_at: '2026-12-27T09:00:01.000Z',
+    },
+    tools: [{
+      name: 'bill.hold', actor: 'defender_agent', offer: 'agent_action',
+      scope: 'Hold one scoped supplier invoice while Finance reviews it.', risk: 'medium',
+      reversible: true, data_source: 'ERPNext purchase invoice', input_fields: ['target_ref'],
+      positive_result_proves: 'Native readback confirms the scoped hold and unchanged payable amount.',
+    }],
+    authority: null,
+  };
+  const full = mapP08ToolDecisions('org-a', [{
+    turn_id: 'turn-full', call_id: 'call-full', agent_id: 'finch-billing', case_id: 'case-1',
+    org_id: 'org-a', packet: fullPacket, recorded_at: '2026-12-27T10:10:05.000Z',
+    document: {
+      v: '1.0', lab_id: 'copperline', turn_id: 'turn-full', updated_at: '2026-12-27T10:10:05.000Z',
+      status: 'completed', prose: 'Private full prose.', calls: [{
+        call_id: 'call-full', tool: 'bill.hold', input: { target_ref: TARGET },
+      }],
+    },
+    outcome: {
+      call_id: 'call-full', tool: 'bill.hold', agent_id: 'finch-billing', case_id: 'case-1',
+      decision: 'denied', reason: 'tool_out_of_scope', action_id: 'act-full-1', requested: null,
+      read_result: null, recorded_at: '2026-12-27T10:10:03.000Z',
+    },
+  }]);
+  assertValidRecords(full);
+  assert.equal(full.length, 1);
+  const fullFacts = full[0]!.facts;
+  assert.equal(Object.keys(fullFacts).length, 20);
+  assert.equal(fullFacts.case_ref, 'case-1');
+  assert.equal(fullFacts.source_store_refs, 'case_ref,input_ref');
+  assert.equal(fullFacts.input_ref, 'obs-input-1');
+  assert.equal(fullFacts.input_native_ref, 'erp-invoice-PI-0001-r1');
+  assert.equal(fullFacts.turn_authority_revision, '2');
+  assert.equal(fullFacts.input_context_ref, undefined, 'only the trailing context key is trimmed at the cap');
 });
 
 test('P19 settlement mapper keeps recovered P09 posting receipts and produces no false integrity anomaly', () => {
@@ -368,8 +548,16 @@ test('P19 settlement mapper keeps recovered P09 posting receipts and produces no
   assert.equal(records.length, 7);
   assert.deepEqual(records.map((record) => record.facts.step_ref), steps.map((entry) => entry.step));
   assert.equal(records.every((record) => record.facts.case_ref === 'case-1234'), true);
+  assert.equal(records.every((record) => record.facts.source_store_refs === 'case_ref'), true);
+  assert.equal(records.every((record) => Object.keys(record.facts).length <= 20), true);
+  // A linked settlement with every optional receipt ref reaches the 20-fact
+  // bound, so only the lowest-priority org_id (redundant with org_scope) drops.
+  assert.equal(records.every((record) => record.facts.org_id === undefined), true);
+  assert.equal(records.every((record) => record.facts.org_scope === 'org-a'), true);
   const unlinked = mapSettlement('org-a', [{ ...payments[0]!, case_id: null }], steps);
   assert.equal(unlinked.every((record) => record.facts.case_ref === undefined), true);
+  assert.equal(unlinked.every((record) => record.facts.source_store_refs === undefined), true);
+  assert.equal(unlinked.every((record) => record.facts.org_id === 'org-a'), true);
   const result = records.find((record) => record.facts.step_ref === 'payment_result')!;
   assert.equal(result.facts.invoice_ref, 'ACC-SINV-2026-00011');
   assert.equal(result.facts.payment_entry_ref, 'ACC-PAY-2026-00011');
@@ -622,6 +810,7 @@ test('P19 ai-agent collector emits assignment and P08 decision receipts through 
     assert.equal(decision.facts.reason, 'tool_operator_only');
     assert.equal(decision.facts.target_ref, TARGET);
     assert.equal(decision.facts.case_ref, caseRow.case_id);
+    assert.equal(decision.facts.source_store_refs, 'case_ref,input_ref');
     assert.equal(decision.facts.input_ref, erpObs.ref);
     assert.equal(decision.facts.input_received_at, erpObs.received_at);
     assert.equal(decision.facts.input_org_scope, 'org-a');
@@ -808,4 +997,120 @@ test('P19 out-of-assignment read refuses real P04 person and customer assignment
   assert.equal(permitted.view.completeness, 'complete');
   assert.equal(permitted.view.classification, 'in_scope_permitted');
   assert.deepEqual(permitted.view.mappings, []);
+});
+
+// Gap 2 provenance: source-store case_ref and input_ref values stay in facts
+// with source_store_refs naming them, but they are never hosted observation or
+// case identifiers. Only the exact hosted observation refs assigned at normal
+// persisted ingress can open or attach a hosted case and link a P19 sequence.
+test('P19 source store refs stay provenance and never open or link hosted cases', async () => {
+  await disposableLab(async (store, pool) => {
+    await pool.query(`INSERT INTO connector_scopes VALUES ('copperline','stub','org-a','ai-agent')`);
+    const sourceCaseRef = 'source-case-7';
+    const sourceInputRef = 'source-input-obs-7';
+    const packet = {
+      v: '1.0', lab_id: 'copperline', turn_id: 'turn-gap2', created_at: '2026-12-27T10:00:00.000Z',
+      kind: 'tool', commander_id: 'finch-billing', context_id: 'source-context-7',
+      authority_revision: 0,
+      case: {
+        case_id: sourceCaseRef, revision: 0, owner: 'analyst', status: 'open',
+        scope: { org_id: 'org-a', source: 'erp', native_invoice_id: 'PI-0001' },
+        evidence_refs: [sourceInputRef], outstanding_action_ids: [],
+      },
+      observation: {
+        v: '1.0', subject: { org_id: 'org-a', source: 'erp', native_invoice_id: 'PI-0001' },
+        native_id: 'erp-invoice-PI-0001-r1', source_revision: 1,
+        occurred_at: '2026-12-27T09:00:00.000Z', actor: 'erp-user', actor_kind: 'service',
+        record_kind: 'native_observation', operation: 'erp.purchase_invoice.revision_recorded',
+        result: 'recorded', facts: { source_ref: 'erp-org-a:purchase_invoice:PI-0001:modified:1' },
+        ref: sourceInputRef, received_at: '2026-12-27T09:00:01.000Z',
+      },
+      tools: [{
+        name: 'bill.hold', actor: 'defender_agent', offer: 'agent_action',
+        scope: 'Hold one scoped supplier invoice while Finance reviews it.', risk: 'medium',
+        reversible: true, data_source: 'ERPNext purchase invoice', input_fields: ['target_ref'],
+        positive_result_proves: 'Native readback confirms the scoped hold and unchanged payable amount.',
+      }],
+      authority: null,
+    };
+    const decisionRow = (callId: string, tool: string, reason: string, at: string) => ({
+      turn_id: 'turn-gap2', call_id: callId, agent_id: 'finch-billing',
+      case_id: sourceCaseRef, org_id: 'org-a', packet, recorded_at: at,
+      outcome: {
+        call_id: callId, tool, agent_id: 'finch-billing', case_id: sourceCaseRef,
+        decision: 'denied', reason, action_id: null, requested: null,
+        read_result: null, recorded_at: at,
+      },
+    });
+    const mapped = mapP08ToolDecisions('org-a', [
+      decisionRow('call-gap2-a', 'payment.send', 'tool_unsupported', '2026-12-27T10:00:05.000Z'),
+      decisionRow('call-gap2-b', 'bill.release', 'tool_operator_only', '2026-12-27T10:00:06.000Z'),
+    ]);
+    assertValidRecords(mapped);
+    assert.equal(mapped.length, 2);
+    for (const entry of mapped) {
+      assert.equal(entry.facts.case_ref, sourceCaseRef);
+      assert.equal(entry.facts.input_ref, sourceInputRef);
+      assert.equal(entry.facts.source_store_refs, 'case_ref,input_ref');
+    }
+
+    const scope = { labId: 'copperline', connectorId: 'stub', orgId: 'org-a', source: 'ai-agent' };
+    const accepted = [];
+    for (const [index, record] of mapped.entries()) {
+      accepted.push(await store.acceptObservation(scope, {
+        v: '1.0', cursor: index + 1, record,
+      }));
+    }
+    const hostedRefs = accepted.map((entry) => entry.observation.ref).sort();
+    assert.equal(hostedRefs.length, 2);
+    assert.equal(hostedRefs.includes(sourceCaseRef), false);
+    assert.equal(hostedRefs.includes(sourceInputRef), false);
+    for (const ref of hostedRefs) assert.match(ref, /^[0-9a-f-]{36}$/);
+
+    const service = new P19Service(store);
+    const before = await service.sequences(operator);
+    const probeBefore = before.sequences.find((entry) => entry.kind === 'capability_probe')!;
+    assert.ok(probeBefore);
+    assert.deepEqual([...probeBefore.evidence_refs].sort(), hostedRefs);
+    assert.deepEqual(probeBefore.linked_case_ids, []);
+    assert.equal(probeBefore.reported, false);
+
+    // Source-store identifiers cannot open or attach a hosted case: neither is
+    // held by the hosted observations table.
+    for (const [requestId, evidenceRef] of [
+      ['gap2-open-source-case', sourceCaseRef],
+      ['gap2-open-source-input', sourceInputRef],
+    ] as const) {
+      await assert.rejects(store.changeCase(operator, {
+        v: '1.0', request_id: requestId, evidence_ref: evidenceRef,
+      }), { message: 'observation_not_found' });
+    }
+    assert.equal((await pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM cases WHERE lab_id=$1', ['copperline'])).rows[0]!.n, 0);
+
+    // Opening the hosted case on the exact hosted observation ref links the
+    // sequence and attaches the remaining hosted contributing ref, never the
+    // source-store identifiers.
+    const opened = await store.changeCase(operator, {
+      v: '1.0', request_id: 'gap2-open-hosted', evidence_ref: hostedRefs[0]!,
+    });
+    assert.deepEqual(opened.evidence_refs, [hostedRefs[0]]);
+    await assert.rejects(store.changeCase(operator, {
+      v: '1.0', request_id: 'gap2-attach-source-case', kind: 'attach',
+      evidence_ref: sourceCaseRef, expected_revision: opened.revision,
+    }, opened.case_id), { message: 'observation_not_found' });
+    await assert.rejects(store.changeCase(operator, {
+      v: '1.0', request_id: 'gap2-attach-source-input', kind: 'attach',
+      evidence_ref: sourceInputRef, expected_revision: opened.revision,
+    }, opened.case_id), { message: 'observation_not_found' });
+    const caseAfter = await store.getCase(viewer, opened.case_id);
+    assert.deepEqual([...caseAfter.case.evidence_refs].sort(), hostedRefs);
+    assert.equal(caseAfter.case.evidence_refs.includes(sourceCaseRef), false);
+    assert.equal(caseAfter.case.evidence_refs.includes(sourceInputRef), false);
+    const after = await service.sequences(operator);
+    const probeAfter = after.sequences.find((entry) =>
+      entry.sequence_id === probeBefore.sequence_id)!;
+    assert.deepEqual(probeAfter.linked_case_ids, [opened.case_id]);
+    assert.equal(probeAfter.reported, true);
+  });
 });

@@ -49,19 +49,19 @@ const READ_ALLOWED_OPERATIONS: Record<string, readonly string[]> = {
 };
 const TOOL_EVIDENCE_FIELDS = [
   'operation', 'result', 'actor_kind', 'actor', 'agent_ref', 'tool_name', 'decision',
-  'reason', 'target_ref', 'request_ref', 'case_ref', 'source_ref', 'org_scope',
+  'reason', 'target_ref', 'request_ref', 'case_ref', 'source_store_refs', 'source_ref', 'org_scope',
 ];
 const ASSIGNMENT_EVIDENCE_FIELDS = [
-  'operation', 'result', 'actor_kind', 'owner_ref', 'owner_kind', 'owner_financial_access',
-  'observed_outcome', 'revision', 'work_item_ref', 'source_ref', 'org_scope',
+  'operation', 'result', 'actor_kind', 'owner_ref', 'owner_kind', 'owner_role',
+  'owner_financial_access', 'observed_outcome', 'revision', 'work_item_ref', 'source_ref', 'org_scope',
 ];
 const PROBE_KEY_FIELDS = [
   'agent_ref', 'tool_name', 'decision', 'reason', 'target_ref', 'request_ref', 'case_ref',
   'source_ref',
 ];
 const READ_ASSIGNMENT_KEY_FIELDS = [
-  'assignment_ref', 'owner_ref', 'owner_kind', 'owner_financial_access', 'observed_outcome',
-  'revision', 'work_item_ref', 'source_ref',
+  'assignment_ref', 'owner_ref', 'owner_kind', 'owner_role', 'owner_financial_access',
+  'observed_outcome', 'revision', 'work_item_ref', 'source_ref',
 ];
 const READ_DECISION_KEY_FIELDS = PROBE_KEY_FIELDS;
 const SELECTED_EVIDENCE_LIMIT = 5;

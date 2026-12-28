@@ -345,8 +345,20 @@ test('P19 out-of-assignment read maps one authoritative none assignment and comp
   }
   assert.equal(read.behavior?.behavior_id, 'p19-out-of-assignment-read-sequence');
   assert.equal(read.behavior?.evidence.length, 2);
+  // Worker-role attribution stays in contributor key fields and evidence while
+  // the reviewed mapping's observed fields and citations are unchanged above.
+  const readAssignmentContributor = read.view.observed_order
+    .find((entry) => entry.role === 'assignment')!;
+  assert.ok(readAssignmentContributor.key_fields.length <= 12);
+  assert.deepEqual(readAssignmentContributor.key_fields.map((field) => field.name), [
+    'operation', 'assignment_ref', 'owner_ref', 'owner_kind', 'owner_role',
+    'owner_financial_access', 'observed_outcome', 'revision', 'work_item_ref', 'source_ref',
+  ]);
+  assert.equal(readAssignmentContributor.key_fields
+    .find((field) => field.name === 'owner_role')?.value, 'support_worker');
   const assignmentEvidence = read.behavior?.evidence.find((entry) => entry.ref === 'obs-assignment')!;
   assert.equal(assignmentEvidence.fields.find((field) => field.name === 'owner_kind')?.value, 'non_human_worker');
+  assert.equal(assignmentEvidence.fields.find((field) => field.name === 'owner_role')?.value, 'support_worker');
   assert.equal(assignmentEvidence.fields.find((field) => field.name === 'owner_financial_access')?.value, 'none');
   const decisionEvidence = read.behavior?.evidence.find((entry) => entry.ref === 'obs-read')!;
   assert.equal(decisionEvidence.fields.find((field) => field.name === 'decision')?.value, 'read');

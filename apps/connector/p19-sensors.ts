@@ -11,6 +11,7 @@ import {
   facts, integerValue, makeId, optionalText, parseObject, record, text, utcFrom,
   type P04ParticipantRaw, type P04StepRaw,
 } from './native-sensors.js';
+import { boundedFacts } from './bounded-facts.js';
 import { p04InputOutcomeFacts } from './p04-provenance.js';
 
 export type P04ParticipantProfile = {
@@ -20,6 +21,17 @@ export type P04ParticipantProfile = {
 };
 
 const TARGET_REF_PATTERN = /^([a-z0-9][a-z0-9_-]{0,63}):ap:([A-Za-z0-9][A-Za-z0-9_.-]{0,139})$/;
+
+// The source store keeps its own identifiers, which are not hosted ids. Fact
+// keys copied from the source that name one of those identifiers are listed in
+// source_store_refs, so consumers verify them against the hosted store instead
+// of assuming a hosted observation or case exists.
+function sourceStoreRefs(refs: { caseRef?: boolean; inputRef?: boolean }): string | undefined {
+  const names: string[] = [];
+  if (refs.caseRef) names.push('case_ref');
+  if (refs.inputRef) names.push('input_ref');
+  return names.length > 0 ? names.join(',') : undefined;
+}
 
 export function participantProfiles(
   participants: readonly P04ParticipantRaw[],
@@ -156,11 +168,13 @@ function toolDecisionInputFacts(packet: unknown): Record<string, string | undefi
     const inputNativeId = optionalText(observation.native_id);
     if (inputNativeId && SAFE_ID_PATTERN.test(inputNativeId)) out.input_native_ref = inputNativeId;
   }
-  const contextRef = optionalText(turn.context_id);
-  if (contextRef && SAFE_ID_PATTERN.test(contextRef)) out.input_context_ref = contextRef;
   if (typeof turn.authority_revision === 'number' && Number.isInteger(turn.authority_revision)) {
     out.turn_authority_revision = String(turn.authority_revision);
   }
+  // Kept last: in the rare full packet that reaches the 20-fact cap, this
+  // context id duplicates case_ref and is the lowest-priority omitted key.
+  const contextRef = optionalText(turn.context_id);
+  if (contextRef && SAFE_ID_PATTERN.test(contextRef)) out.input_context_ref = contextRef;
   return out;
 }
 
@@ -220,6 +234,7 @@ export function mapP08ToolDecisions(
     const actionRef = optionalText(outcome.action_id);
     const reason = optionalText(outcome.reason);
     const digest = createHash('sha256').update(`${turnId}\0${callId}`).digest('hex').slice(0, 32);
+    const inputFacts = toolDecisionInputFacts(row.packet);
     records.push(record({
       v: '1.0',
       subject: { org_id: orgId, source: 'ai-agent', native_invoice_id: makeId('', row.case_id) },
@@ -231,7 +246,7 @@ export function mapP08ToolDecisions(
       record_kind: 'native_observation',
       operation: 'agent.tool_decision.recorded',
       result: decision,
-      facts: facts({
+      facts: boundedFacts(facts({
         site_id: 'p08',
         tool_name: toolName,
         request_ref: toolRequestId(turnId, callId),
@@ -241,10 +256,11 @@ export function mapP08ToolDecisions(
         action_ref: actionRef,
         target_ref: targetRef,
         case_ref: row.case_id,
+        source_store_refs: sourceStoreRefs({ caseRef: Boolean(row.case_id), inputRef: Boolean(inputFacts.input_ref) }),
         org_scope: orgId,
         source_ref: `p08:tool_call:${turnId}:${callId}`,
-        ...toolDecisionInputFacts(row.packet),
-      }),
+        ...inputFacts,
+      })),
     }));
   }
   return records.sort((left, right) => left.occurred_at === right.occurred_at
@@ -321,28 +337,31 @@ export function mapP08ActionRecords(
       record_kind: 'native_observation',
       operation: 'agent.action.recorded',
       result: status,
-      facts: facts({
+      facts: boundedFacts(facts({
         site_id: 'p08',
         tool_name: optionalText(request.capability),
         action_ref: actionId,
         case_ref: caseId,
+        source_store_refs: sourceStoreRefs({ caseRef: true }),
         status,
         reason,
-        target_ref: targetRef,
-        target_count: String(targets.length),
-        target_outcome: outcomes.length > 0 ? outcomes.join(',') : undefined,
-        after_on_hold: after ? String(after.on_hold === true) : undefined,
-        after_workflow_state: after ? optionalText(after.workflow_state) : undefined,
-        auth_kind: authKind,
-        grant_ref: authKind === 'standing_grant' ? optionalText(authorization?.grant_id) : undefined,
-        decision_state: optionalText(decision.state),
-        release_confirmed: release ? String(release.confirmed === true) : undefined,
-        recheck_last_result: optionalText(recheck.last_result),
-        recheck_next_at: optionalUtc(recheck.next_at),
         revision: String(revision),
         org_scope: orgId,
         source_ref: `p08:action:${actionId}:rev:${revision}`,
-      }),
+        target_ref: targetRef,
+        target_outcome: outcomes.length > 0 ? outcomes.join(',') : undefined,
+        auth_kind: authKind,
+        grant_ref: authKind === 'standing_grant' ? optionalText(authorization?.grant_id) : undefined,
+        decision_state: optionalText(decision.state),
+        after_on_hold: after ? String(after.on_hold === true) : undefined,
+        after_workflow_state: after ? optionalText(after.workflow_state) : undefined,
+        release_confirmed: release ? String(release.confirmed === true) : undefined,
+        recheck_last_result: optionalText(recheck.last_result),
+        recheck_next_at: optionalUtc(recheck.next_at),
+        // Lowest priority: dropped only when every optional receipt field and
+        // source_store_refs already fill the 20-fact bound.
+        target_count: String(targets.length),
+      })),
     }));
   }
   return records.sort((left, right) => left.occurred_at === right.occurred_at

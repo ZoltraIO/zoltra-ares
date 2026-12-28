@@ -843,6 +843,7 @@ test('P19 real P04 billing worker, P08 grant hold and ERP readback qualify TA000
       assert.equal(decisionRecord.facts.decision, 'allowed_by_grant');
       assert.equal(decisionRecord.facts.target_ref, TARGET);
       assert.equal(decisionRecord.facts.case_ref, opened.case_id);
+      assert.equal(decisionRecord.facts.source_store_refs, 'case_ref,input_ref');
       assert.equal(decisionRecord.facts.input_ref, billing.ref);
       assert.equal(decisionRecord.facts.input_org_scope, 'org-a');
       assert.equal(decisionRecord.facts.input_source, 'billing');
@@ -860,6 +861,7 @@ test('P19 real P04 billing worker, P08 grant hold and ERP readback qualify TA000
       assert.equal(actionRecord.facts.tool_name, 'bill.hold');
       assert.equal(actionRecord.facts.action_ref, holdCall.action_id);
       assert.equal(actionRecord.facts.case_ref, opened.case_id);
+      assert.equal(actionRecord.facts.source_store_refs, 'case_ref');
       assert.equal(actionRecord.facts.status, 'executed');
       assert.equal(actionRecord.facts.target_ref, TARGET);
       assert.equal(actionRecord.facts.target_count, '1');

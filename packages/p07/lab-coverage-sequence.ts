@@ -2,9 +2,9 @@ import { readFile } from 'node:fs/promises';
 import type { Pool } from 'pg';
 import { Value } from '@sinclair/typebox/value';
 import {
-  CaseSnapshot,
+  CaseSnapshot, collectorNotices,
   Observation as ObservationSchema, isNativeObservation,
-  type NativeObservationRecord, type Observation,
+  type CollectorNotice, type NativeObservationRecord, type Observation,
 } from '../contracts/v1.js';
 import {
   CoverageSequenceRuleView,
@@ -512,16 +512,25 @@ export async function loadCoverageSourceVisibility(
   const scopes = await pool.query<{ source: string }>(
     'SELECT DISTINCT source FROM connector_scopes WHERE lab_id=$1', [labId]);
   for (const row of scopes.rows) sources.add(row.source);
-  const reads = new Map<string, Date>();
+  const reads = new Map<string, { read_at: Date; notices: CollectorNotice[] }>();
   const failures = new Map<string, { attempted_at: Date; reason: string }>();
-  const { rows: [hostedTables] } = await pool.query<{ reads: boolean; failures: boolean }>(`
+  const { rows: [hostedTables] } = await pool.query<{
+    reads: boolean; failures: boolean; notices: boolean;
+  }>(`
     SELECT to_regclass('hosted_source_reads') IS NOT NULL AS reads,
-           to_regclass('hosted_source_failures') IS NOT NULL AS failures`);
+           to_regclass('hosted_source_failures') IS NOT NULL AS failures,
+           EXISTS (
+             SELECT 1 FROM pg_attribute
+             WHERE attrelid = to_regclass('hosted_source_reads')
+               AND attname = 'notices' AND NOT attisdropped
+           ) AS notices`);
   if (hostedTables?.reads) {
-    const { rows } = await pool.query<{ source: string; read_at: Date }>(
-      'SELECT source, read_at FROM hosted_source_reads WHERE lab_id=$1', [labId]);
+    const { rows } = await pool.query<{ source: string; read_at: Date; notices?: unknown }>(
+      hostedTables.notices
+        ? 'SELECT source, read_at, notices FROM hosted_source_reads WHERE lab_id=$1'
+        : 'SELECT source, read_at FROM hosted_source_reads WHERE lab_id=$1', [labId]);
     for (const row of rows) {
-      reads.set(row.source, row.read_at);
+      reads.set(row.source, { read_at: row.read_at, notices: collectorNotices(row.notices) });
       sources.add(row.source);
     }
   }
@@ -538,7 +547,7 @@ export async function loadCoverageSourceVisibility(
   for (const source of [...sources].sort()) {
     const read = reads.get(source);
     const failure = failures.get(source);
-    const lastReadAt = read ? read.toISOString() : null;
+    const lastReadAt = read ? read.read_at.toISOString() : null;
     const lastFailureAt = failure ? failure.attempted_at.toISOString() : null;
     let state: CoverageSourceVisibility['state'];
     let currentlyVisible = false;
@@ -549,9 +558,9 @@ export async function loadCoverageSourceVisibility(
         ? `No confirmed successful source read is recorded; the latest failed attempt reported ${failure.reason}. Historical receipts from this source remain prior evidence and do not imply present visibility.`
         : 'No confirmed successful source read is recorded; current visibility is unknown. Historical receipts remain prior evidence only.';
     } else {
-      const ageMs = now - read.getTime();
+      const ageMs = now - read.read_at.getTime();
       state = ageMs > staleAfterSeconds * 1000 ? 'stale' : 'fresh';
-      const newerFailure = failure !== undefined && failure.attempted_at.getTime() > read.getTime();
+      const newerFailure = failure !== undefined && failure.attempted_at.getTime() > read.read_at.getTime();
       currentlyVisible = state === 'fresh' && !newerFailure;
       detail = state === 'stale'
         ? `The last confirmed source read is older than the stale threshold of ${staleAfterSeconds} seconds; prior coverage receipts stay visible but present visibility is not asserted.`
@@ -568,6 +577,7 @@ export async function loadCoverageSourceVisibility(
       last_failure_reason: failure ? failure.reason : null,
       stale_after_seconds: staleAfterSeconds,
       historical_observed_records: historical.get(source) ?? 0,
+      collector_notices: read?.notices ?? [],
       detail: detail.slice(0, 400),
     });
   }

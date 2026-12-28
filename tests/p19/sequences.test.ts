@@ -461,6 +461,19 @@ test('P19 delegated effect resolves one pinned ATLAS technique only from a real 
   }
   assert.equal(entry.behavior?.behavior_id, 'p19-delegated-effect-sequence');
   assert.equal(entry.behavior?.evidence.length, 3);
+  // Worker-role attribution is preserved in contributor key fields and
+  // evidence without adding fields to the reviewed mapping citations.
+  const assignmentContributor = entry.view.observed_order.find((item) => item.role === 'assignment')!;
+  assert.ok(assignmentContributor.key_fields.length <= 12);
+  assert.deepEqual(assignmentContributor.key_fields.map((field) => field.name), [
+    'operation', 'assignment_ref', 'owner_ref', 'owner_role', 'owner_financial_access',
+    'observed_outcome', 'revision', 'work_item_ref', 'source_ref',
+  ]);
+  assert.equal(assignmentContributor.key_fields.find((field) => field.name === 'owner_role')?.value,
+    'billing_worker');
+  const assignmentEvidence = entry.behavior?.evidence.find((item) => item.ref === 'obs-assignment')!;
+  assert.equal(assignmentEvidence.fields.find((field) => field.name === 'owner_role')?.value,
+    'billing_worker');
   // Event order is preserved even though the assignment arrived last.
   assert.deepEqual(entry.view.observed_order.map((item) => item.role),
     ['assignment', 'tool_decision', 'erp_effect']);
@@ -892,12 +905,28 @@ test('P19 sequence sync links an existing open case, advances coverage one tacti
       assert.equal(freshAi.state, 'fresh');
       assert.equal(freshAi.currently_visible, true);
       assert.equal(freshAi.last_read_at !== null, true);
+      assert.deepEqual(freshAi.collector_notices, []);
       assert.equal(staleErp.state, 'stale');
       assert.equal(staleErp.currently_visible, false);
       assert.equal(staleErp.stale_after_seconds, 900);
       assert.equal(staleErp.historical_observed_records, 1);
+      assert.deepEqual(staleErp.collector_notices, []);
       assert.ok(visibleAtlas.current_visibility?.fresh_sources.includes('ai-agent'));
       assert.ok(visibleAtlas.current_visibility?.stale_sources.includes('erp'));
+      // Collector notices persisted with a read stay visible on coverage source
+      // visibility: a quiet source whose collector log was partial is not
+      // mistaken for a complete quiet read; a source without notices stays empty.
+      await pool.query(`
+        ALTER TABLE hosted_source_reads
+          ADD COLUMN IF NOT EXISTS notices jsonb NOT NULL DEFAULT '[]'::jsonb;
+        UPDATE hosted_source_reads SET notices='["erp_current_snapshot_only"]'::jsonb
+          WHERE lab_id='copperline' AND source='erp';`);
+      const noticedCoverage = await coverage.coverageFor(viewer);
+      assert.equal(Value.Check(CoverageRead, noticedCoverage), true);
+      assert.deepEqual(noticedCoverage.source_visibility!
+        .find((entry) => entry.source === 'erp')!.collector_notices, ['erp_current_snapshot_only']);
+      assert.deepEqual(noticedCoverage.source_visibility!
+        .find((entry) => entry.source === 'ai-agent')!.collector_notices, []);
       await pool.query(`INSERT INTO hosted_source_failures(lab_id, source, attempted_at, reason)
         VALUES ('copperline','ai-agent', clock_timestamp(), 'source_unreachable')
         ON CONFLICT (lab_id, source) DO UPDATE SET attempted_at=EXCLUDED.attempted_at, reason=EXCLUDED.reason`);

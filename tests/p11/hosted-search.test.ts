@@ -75,6 +75,7 @@ type SourceFreshnessEntry = {
   source_read_at: string | null; stale: boolean;
   last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
   last_failure_at: string | null; last_failure_reason: string | null;
+  collector_notices: string[];
 };
 type WorkerFreshness = { last_run_at: string | null; last_result: 'ok' | 'error' | null };
 
@@ -83,11 +84,12 @@ type SourceReadAck = { v: string; source: string; read_at: string; error?: strin
 function sourceEntry(
   entry: Pick<SourceFreshnessEntry, 'source' | 'collected' | 'state' | 'source_read_at' | 'stale'>
     & Partial<Pick<SourceFreshnessEntry,
-      'last_event_at' | 'last_attempt_at' | 'last_error' | 'last_failure_at' | 'last_failure_reason'>>,
+      'last_event_at' | 'last_attempt_at' | 'last_error' | 'last_failure_at'
+      | 'last_failure_reason' | 'collector_notices'>>,
 ): SourceFreshnessEntry {
   return {
     last_event_at: null, last_attempt_at: null, last_error: null,
-    last_failure_at: null, last_failure_reason: null, ...entry,
+    last_failure_at: null, last_failure_reason: null, collector_notices: [], ...entry,
   };
 }
 

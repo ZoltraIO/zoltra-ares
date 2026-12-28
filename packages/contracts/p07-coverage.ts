@@ -1,6 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import {
-  CaseRead, CaseSnapshot, Id, Observation,
+  CaseRead, CaseSnapshot, CollectorNoticeSchema, Id, Observation,
 } from './v1.js';
 import {
   CatalogPinView, Framework, MappingObjectRef, ObservedCitation, ObservedEvidence,
@@ -238,6 +238,11 @@ export const CoverageSourceVisibility = Type.Object({
   last_failure_reason: Type.Union([Id, Type.Null()]),
   stale_after_seconds: Type.Integer({ minimum: 1 }),
   historical_observed_records: Type.Integer({ minimum: 0 }),
+  // Closed collector notices persisted with the last confirmed read for this
+  // source. Empty when no notices were stored (or the source has no read yet);
+  // non-empty notices keep collector limits/unavailability visible so a quiet
+  // source is not mistaken for a complete observation log.
+  collector_notices: Type.Array(CollectorNoticeSchema, { maxItems: 20, uniqueItems: true }),
   detail: Reason,
 }, Closed);
 export type CoverageSourceVisibility = Static<typeof CoverageSourceVisibility>;

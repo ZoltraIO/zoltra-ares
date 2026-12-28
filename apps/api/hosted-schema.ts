@@ -77,8 +77,11 @@ export async function ensureHostedSchema(pool: Pool): Promise<void> {
         lab_id text NOT NULL REFERENCES labs(id),
         source text NOT NULL,
         read_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        notices jsonb NOT NULL DEFAULT '[]'::jsonb,
         PRIMARY KEY (lab_id, source)
       );
+      ALTER TABLE hosted_source_reads
+        ADD COLUMN IF NOT EXISTS notices jsonb NOT NULL DEFAULT '[]'::jsonb;
       CREATE TABLE IF NOT EXISTS hosted_source_failures (
         lab_id text NOT NULL REFERENCES labs(id),
         source text NOT NULL,

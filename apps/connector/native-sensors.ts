@@ -14,12 +14,13 @@ import {
   type ConnectorAck, type ConnectorSourceReadAck, type ConnectorUpload, type NativeObservationRecord,
 } from '../../packages/contracts/v1.js';
 import { naiveLocalToUtc } from '../../packages/p03/time.js';
+import { boundedFacts } from './bounded-facts.js';
 import { readCheckpoint } from './local.js';
 import { p04InputOutcomeFacts } from './p04-provenance.js';
 
 export type NativeUploadClient = { upload(input: ConnectorUpload): Promise<ConnectorAck> };
 export type NativeReadClient = NativeUploadClient & {
-  reportRead(source: string): Promise<ConnectorSourceReadAck>;
+  reportRead(source: string, acknowledged?: readonly string[]): Promise<ConnectorSourceReadAck>;
 };
 export type NativeStream = {
   orgId: string; source: string; records: NativeObservationRecord[];
@@ -761,11 +762,11 @@ export function mapSettlement(
         record_kind: 'native_observation',
         operation: `settlement.${makeId('', step.step)}`,
         result,
-        facts: facts({
+        facts: boundedFacts(facts({
           site_id: 'p09_bridge',
-          org_id: orgId,
           payment_ref: paymentRef,
           case_ref: linkedCaseRef,
+          source_store_refs: linkedCaseRef ? 'case_ref' : undefined,
           invoice_ref: invoiceRef,
           payment_status: optionalText(payment.kill_bill_payment_status) ?? 'unknown',
           settlement_status: optionalText(payment.formance_settlement_status) ?? 'unknown',
@@ -782,7 +783,9 @@ export function mapSettlement(
           settlement_transaction_ref: settlementTransactionRef,
           org_scope: orgId,
           source_ref: `p09:payment:${paymentRef}:step:${seq}:${step.step}`,
-        }),
+          // Lowest priority: redundant with org_scope, dropped only at the 20-fact bound.
+          org_id: orgId,
+        })),
       }));
     }
   }
@@ -1157,6 +1160,10 @@ export async function syncAndReportRead(
   client: NativeReadClient, stateDirectory: string, stream: NativeStream,
 ) {
   const result = await syncNativeStream(client, stateDirectory, stream);
-  const read = await client.reportRead(stream.source);
+  const acknowledged = stream.acknowledged && stream.acknowledged.length > 0
+    ? stream.acknowledged : undefined;
+  const read = acknowledged === undefined
+    ? await client.reportRead(stream.source)
+    : await client.reportRead(stream.source, acknowledged);
   return { result, read };
 }

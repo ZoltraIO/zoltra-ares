@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { test } from 'node:test';
 import { Value } from '@sinclair/typebox/value';
 import { CaseExistsConflict, CaseSnapshot } from '../../packages/contracts/v1.js';
@@ -158,6 +158,13 @@ test('P11 hosted console and API: real accounts, roles, labels and anonymous iso
           assert.equal(asset.headers['set-cookie'], undefined, file);
           assert.match(String(asset.headers['content-security-policy']), /connect-src 'none'/, file);
           assert.ok(image.includes(` apps/explorer/${file} `), `${file} in the hosted image`);
+        }
+        // Every core SQL migration must be copied into the hosted image too.
+        const core = new URL('../../packages/core/', STATIC_DIR);
+        const coreSql = (await readdir(core)).filter((name) => name.endsWith('.sql'));
+        assert.ok(coreSql.includes('025-p06-defender-turn-findings.sql'));
+        for (const file of coreSql) {
+          assert.ok(image.includes(` packages/core/${file} `), `${file} in the hosted image`);
         }
         const showcase = await hosted.inject({ method: 'GET', url: '/showcase' });
         assert.equal(showcase.statusCode, 200);

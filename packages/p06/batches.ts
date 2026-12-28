@@ -3,11 +3,15 @@ import type { Pool, PoolClient } from 'pg';
 import { Value } from '@sinclair/typebox/value';
 import {
   isUtc, ObservePacket,
-  type CaseSnapshot, type Observation, type ObserveGap, type SourceRecord,
+  type CaseFinding, type Observation, type ObserveGap, type PacketCase, type SourceRecord,
 } from '../contracts/v1.js';
 import type { DefenderSourceBatchView, DefenderTurnView } from '../contracts/p06.js';
 import { Rejection, type Member } from '../core/store.js';
 import type { DefenderTurns } from './turns.js';
+import {
+  caseSnapshotOf, loadCaseFindings, packetCaseOf, snapshotOf,
+  type CaseFindingsSnapshot, type CaseSnapshotRow,
+} from './packet-cases.js';
 
 const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 const MAX_OBSERVATIONS_PER_TURN = 20;
@@ -19,13 +23,13 @@ const PROBE_TURN_ID = 'turn-00000000-0000-0000-0000-000000000000';
 
 type ArrivalRow = { arrival_seq: number; ref: string; observation: Observation };
 type ArrivalQueryRow = { arrival_seq: string; ref: string; record: SourceRecord; received_at: Date };
-type CaseSnapshotRow = {
-  case_id: string; revision: number; owner: string; status: 'open';
-  org_id: string; source: string; native_invoice_id: string; evidence_ref: string;
-};
+type OpenCaseRow = CaseSnapshotRow & { findings: CaseFinding[] };
 type PartState = 'applied' | 'stale' | 'failed' | 'cancelled' | 'pending';
 type GapState = PartState | 'blocked' | 'self';
-type PreparedPart = { turnId: string; part: number; slice: ArrivalRow[]; packet: ObservePacket };
+type PreparedPart = {
+  turnId: string; part: number; slice: ArrivalRow[]; packet: ObservePacket;
+  snapshot: CaseFindingsSnapshot;
+};
 
 export type DefenderBatchPartDispatch = {
   turn_id: string; part: number; parts: number;
@@ -54,14 +58,6 @@ function observationOf(row: ArrivalQueryRow): Observation {
   return { ...row.record, ref: row.ref, received_at: row.received_at.toISOString() };
 }
 
-function snapshotOf(row: CaseSnapshotRow): CaseSnapshot {
-  return {
-    case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
-    scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
-    evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
-  };
-}
-
 function partStateOf(document: unknown, result: unknown): PartState {
   const storedResult = result as { state?: unknown } | null;
   if (storedResult?.state === 'applied') return 'applied';
@@ -72,18 +68,25 @@ function partStateOf(document: unknown, result: unknown): PartState {
   return 'pending';
 }
 
-function matchingCases(rows: ArrivalRow[], cases: CaseSnapshotRow[]): CaseSnapshot[] {
-  const matched = new Map<string, CaseSnapshot>();
+function matchingCaseRows(rows: ArrivalRow[], cases: OpenCaseRow[]): OpenCaseRow[] {
+  const matched = new Map<string, OpenCaseRow>();
   for (const row of rows) {
     for (const entry of cases) {
       if (entry.evidence_ref !== row.ref ||
           entry.org_id !== row.observation.subject.org_id ||
           entry.source !== row.observation.subject.source ||
           entry.native_invoice_id !== row.observation.subject.native_invoice_id) continue;
-      if (!matched.has(entry.case_id)) matched.set(entry.case_id, snapshotOf(entry));
+      if (!matched.has(entry.case_id)) matched.set(entry.case_id, entry);
     }
   }
   return [...matched.values()].sort((a, b) => a.case_id.localeCompare(b.case_id));
+}
+
+function matchingCases(
+  rows: ArrivalRow[], cases: OpenCaseRow[], withFindings = false,
+): PacketCase[] {
+  return matchingCaseRows(rows, cases).map((entry) =>
+    withFindings ? packetCaseOf(entry, entry.findings) : caseSnapshotOf(entry));
 }
 
 // Durable committed-arrival batching for one bound ARES lab. This is an in-process
@@ -179,15 +182,17 @@ export class DefenderBatches {
     return new Map(rows.map((row) => [row.ref, partStateOf(row.document, row.result)]));
   }
 
-  private async readOpenCases(db: PoolClient): Promise<CaseSnapshotRow[]> {
+  private async readOpenCases(db: PoolClient): Promise<OpenCaseRow[]> {
     const { rows } = await db.query<CaseSnapshotRow>(`
       SELECT case_id::text AS case_id, revision, owner, status, org_id, source,
              native_invoice_id, evidence_ref::text AS evidence_ref
       FROM cases WHERE lab_id=$1 AND status='open' ORDER BY case_id`, [this.labId]);
-    return rows;
+    const findings = await loadCaseFindings(
+      db, this.labId, rows.map((row) => row.case_id));
+    return rows.map((row) => ({ ...row, findings: findings.get(row.case_id) ?? [] }));
   }
 
-  private probePacket(rows: ArrivalRow[], cases: CaseSnapshotRow[], throughSeq: number, createdAt: string): ObservePacket {
+  private probePacket(rows: ArrivalRow[], cases: OpenCaseRow[], throughSeq: number, createdAt: string): ObservePacket {
     return {
       v: '1.0', lab_id: this.labId, turn_id: PROBE_TURN_ID, created_at: createdAt,
       kind: 'observe', commander_id: this.commanderId, context_id: this.contextId, authority_revision: 0,
@@ -195,15 +200,17 @@ export class DefenderBatches {
         batch_id: PROBE_BATCH_ID, part: 1, parts: 1,
         first_seq: rows[0].arrival_seq, last_seq: rows[rows.length - 1].arrival_seq, through_seq: throughSeq,
       },
-      cases: matchingCases(rows, cases),
+      cases: matchingCases(rows, cases, true),
       observations: rows.map((row) => row.observation),
       inputs: [], precedents: [], grants: [], capabilities: [], gaps: [],
     };
   }
 
-  // Capacity is measured on the canonical empty-gap packet for the candidate slice; explicit
-  // gaps[] metadata is allowed beyond this payload bound and is never used to drop evidence.
-  private fits(rows: ArrivalRow[], cases: CaseSnapshotRow[], throughSeq: number, createdAt: string): boolean {
+  // Capacity is measured on the canonical empty-gap packet including case
+  // findings (the effective packet later sent to the defender); explicit
+  // gaps[] metadata is allowed beyond this payload bound and is never used to
+  // drop evidence.
+  private fits(rows: ArrivalRow[], cases: OpenCaseRow[], throughSeq: number, createdAt: string): boolean {
     if (rows.length === 0 || rows.length > this.maxObservationsPerTurn) return false;
     const packet = this.probePacket(rows, cases, throughSeq, createdAt);
     if (!Value.Check(ObservePacket, packet)) return false;
@@ -330,6 +337,7 @@ export class DefenderBatches {
         });
         const part = index + 1;
         const turnId = `turn-${randomUUID()}`;
+        const matchedRows = matchingCaseRows(slice, cases);
         const packet: ObservePacket = {
           v: '1.0', lab_id: this.labId, turn_id: turnId, created_at: createdAt,
           kind: 'observe', commander_id: this.commanderId, context_id: this.contextId, authority_revision: 0,
@@ -337,12 +345,14 @@ export class DefenderBatches {
             batch_id: batchId, part, parts: slices.length,
             first_seq: slice[0].arrival_seq, last_seq: slice[slice.length - 1].arrival_seq, through_seq: throughSeq,
           },
-          cases: matchingCases(slice, cases),
+          cases: matchedRows.map(caseSnapshotOf),
           observations: slice.map((row) => row.observation),
           inputs: [], precedents: [], grants: [], capabilities: [], gaps,
         };
         if (!Value.Check(ObservePacket, packet)) throw new Error('Generated batch packet is invalid');
-        preparedParts.push({ turnId, part, slice, packet });
+        const snapshot = snapshotOf(new Map(
+          matchedRows.map((entry) => [entry.case_id, entry.findings])));
+        preparedParts.push({ turnId, part, slice, packet, snapshot });
       }
 
       await db.query(`
@@ -351,8 +361,10 @@ export class DefenderBatches {
       [this.labId, batchId, source, CONTEXT_ID, throughSeq, slices.length, cursor, createdAt]);
       for (const entry of preparedParts) {
         const { batch } = entry.packet;
-        await db.query('INSERT INTO p06_defender_turns(lab_id,turn_id,packet) VALUES ($1,$2,$3)',
-          [this.labId, entry.turnId, JSON.stringify(entry.packet)]);
+        await db.query(`
+          INSERT INTO p06_defender_turns(lab_id,turn_id,packet,case_findings)
+          VALUES ($1,$2,$3,$4)`, [this.labId, entry.turnId,
+          JSON.stringify(entry.packet), JSON.stringify(entry.snapshot)]);
         await db.query(`
           INSERT INTO p06_batch_parts(lab_id,turn_id,batch_id,part,parts,source,first_seq,last_seq,through_seq,observation_refs)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
@@ -383,7 +395,7 @@ export class DefenderBatches {
       parts.push({
         turn_id: entry.turnId, part: entry.part, parts: prepared.parts.length,
         first_seq: entry.packet.batch.first_seq, last_seq: entry.packet.batch.last_seq,
-        through_seq: entry.packet.batch.through_seq, packet: entry.packet, view,
+        through_seq: entry.packet.batch.through_seq, packet: view.packet as ObservePacket, view,
       });
     }
     const info = await this.inspect(source);

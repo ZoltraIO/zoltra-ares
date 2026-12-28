@@ -271,6 +271,65 @@ export const ObserveGap = Type.Object({
   state: ObserveGapState,
   refs: Type.Array(Id, { minItems: 1, uniqueItems: true }),
 }, Closed);
+// Analyst findings carried inside observe/message work packets so a restored
+// defender can see the record's attributed findings and corrections. This is
+// the stored FindingView without the packet-redundant envelope fields (v,
+// lab_id, case_id); the original finding and each linked correction are
+// separate immutable entries with author, time and correction links. Tool
+// packets keep the exact closed CaseSnapshot shape.
+const CaseFindingText = (max: number) =>
+  Type.String({ minLength: 1, maxLength: max, pattern: '\\S' });
+const CaseFindingSeverity = Type.Union([
+  Type.Literal('informational'), Type.Literal('low'), Type.Literal('medium'),
+  Type.Literal('high'), Type.Literal('critical'),
+]);
+const CaseFindingTimeWindow = Type.Object({
+  start: Time, end: Type.Union([Time, Type.Null()]),
+}, Closed);
+const CaseFindingMapping = Type.Object({
+  framework: Type.Union([Type.Literal('attack-enterprise'), Type.Literal('atlas')]),
+  release: Type.String({ minLength: 2, maxLength: 24, pattern: '^v[0-9][0-9A-Za-z.]*$' }),
+  technique_id: Type.String({ minLength: 1, maxLength: 80, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' }),
+  tactic_id: Type.String({ minLength: 1, maxLength: 80, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' }),
+  evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 5, uniqueItems: true }),
+  why: CaseFindingText(400),
+}, Closed);
+const CaseFindingAffectedParty = Type.Object({
+  name: CaseFindingText(200),
+  kind: Type.Optional(CaseFindingText(80)),
+  detail: Type.Optional(CaseFindingText(400)),
+}, Closed);
+const CaseFindingResponse = Type.Object({
+  summary: CaseFindingText(1000),
+  action_ids: Type.Array(Id, { maxItems: 20, uniqueItems: true }),
+}, Closed);
+const CaseFindingObligation = Type.Object({
+  summary: CaseFindingText(400),
+  owner_principal_id: Type.Union([Id, Type.Null()]),
+  due_at: Type.Union([Time, Type.Null()]),
+}, Closed);
+export const CaseFinding = Type.Object({
+  finding_id: Id,
+  subject: CaseFindingText(300), observed_behavior: CaseFindingText(1000),
+  severity: CaseFindingSeverity, why: CaseFindingText(1000),
+  contrary_evidence: Type.Array(CaseFindingText(500), { maxItems: 10 }),
+  uncertainty: CaseFindingText(600),
+  evidence_refs: Type.Array(Id, { minItems: 1, maxItems: 20, uniqueItems: true }),
+  impact: Type.Optional(CaseFindingText(1000)),
+  time_window: Type.Optional(CaseFindingTimeWindow),
+  supported_mappings: Type.Optional(Type.Array(CaseFindingMapping, { maxItems: 8 })),
+  affected_parties: Type.Optional(Type.Array(CaseFindingAffectedParty, { maxItems: 20 })),
+  response: Type.Optional(CaseFindingResponse),
+  remaining_obligations: Type.Optional(Type.Array(CaseFindingObligation, { maxItems: 10 })),
+  owner_principal_id: Type.Optional(Id),
+  authored_by: Id, recorded_at: Time,
+  corrects_finding_id: Type.Union([Id, Type.Null()]),
+  correction_ids: Type.Array(Id, { maxItems: 100 }),
+}, Closed);
+export const PacketCase = Type.Object({
+  ...CaseSnapshot.properties,
+  findings: Type.Optional(Type.Array(CaseFinding, { maxItems: 100 })),
+}, Closed);
 export const ObservePacket = Type.Object({
   v: Version, lab_id: Id, turn_id: Id, created_at: Time, kind: Type.Literal('observe'),
   commander_id: Id, context_id: Id, authority_revision: Type.Literal(0),
@@ -278,7 +337,7 @@ export const ObservePacket = Type.Object({
     batch_id: Id, part: Seq, parts: Seq,
     first_seq: Seq, last_seq: Seq, through_seq: Seq,
   }, Closed),
-  cases: Type.Array(CaseSnapshot, { maxItems: 20 }),
+  cases: Type.Array(PacketCase, { maxItems: 20 }),
   observations: Type.Array(Observation, { minItems: 1, maxItems: 20 }),
   inputs: Empty, precedents: Empty, grants: Empty, capabilities: Empty,
   gaps: Type.Array(ObserveGap),
@@ -294,7 +353,7 @@ export const MessageConversation = Type.Object({
 export const MessagePacket = Type.Object({
   v: Version, lab_id: Id, turn_id: Id, created_at: Time, kind: Type.Literal('message'),
   commander_id: Id, context_id: Id, authority_revision: Type.Literal(0),
-  cases: Type.Array(CaseSnapshot, { maxItems: 20 }),
+  cases: Type.Array(PacketCase, { maxItems: 20 }),
   observations: Type.Array(Observation, { minItems: 1, maxItems: 20 }),
   inputs: Empty, precedents: Empty, grants: Empty, capabilities: Empty,
   gaps: Type.Array(ObserveGap),
@@ -343,6 +402,8 @@ export type Observation = Static<typeof Observation>;
 export type EvidenceQuery = Static<typeof EvidenceQuery>;
 export type Subject = Static<typeof Subject>;
 export type CaseSnapshot = Static<typeof CaseSnapshot>;
+export type CaseFinding = Static<typeof CaseFinding>;
+export type PacketCase = Static<typeof PacketCase>;
 export type OpenCase = Static<typeof OpenCase>;
 export type ResolveCase = Static<typeof ResolveCase>;
 export type TakeoverCase = Static<typeof TakeoverCase>;

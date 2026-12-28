@@ -3,11 +3,12 @@ import type { Pool, PoolClient } from 'pg';
 import { Value } from '@sinclair/typebox/value';
 import {
   isUtc, ObservePacket,
-  type CaseSnapshot, type Observation, type ObserveGap, type SourceRecord,
+  type CaseFinding, type Observation, type ObserveGap, type PacketCase, type SourceRecord,
 } from '../contracts/v1.js';
 import type { DefenderSourceBatchView, DefenderTurnView } from '../contracts/p06.js';
 import { Rejection, type Member } from '../core/store.js';
 import type { DefenderTurns } from './turns.js';
+import { loadCaseFindings, packetCaseOf, type CaseSnapshotRow } from './packet-cases.js';
 
 const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 const MAX_OBSERVATIONS_PER_TURN = 20;
@@ -19,10 +20,7 @@ const PROBE_TURN_ID = 'turn-00000000-0000-0000-0000-000000000000';
 
 type ArrivalRow = { arrival_seq: number; ref: string; observation: Observation };
 type ArrivalQueryRow = { arrival_seq: string; ref: string; record: SourceRecord; received_at: Date };
-type CaseSnapshotRow = {
-  case_id: string; revision: number; owner: string; status: 'open';
-  org_id: string; source: string; native_invoice_id: string; evidence_ref: string;
-};
+type OpenCaseRow = CaseSnapshotRow & { findings: CaseFinding[] };
 type PartState = 'applied' | 'stale' | 'failed' | 'cancelled' | 'pending';
 type GapState = PartState | 'blocked' | 'self';
 type PreparedPart = { turnId: string; part: number; slice: ArrivalRow[]; packet: ObservePacket };
@@ -54,14 +52,6 @@ function observationOf(row: ArrivalQueryRow): Observation {
   return { ...row.record, ref: row.ref, received_at: row.received_at.toISOString() };
 }
 
-function snapshotOf(row: CaseSnapshotRow): CaseSnapshot {
-  return {
-    case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
-    scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
-    evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
-  };
-}
-
 function partStateOf(document: unknown, result: unknown): PartState {
   const storedResult = result as { state?: unknown } | null;
   if (storedResult?.state === 'applied') return 'applied';
@@ -72,15 +62,16 @@ function partStateOf(document: unknown, result: unknown): PartState {
   return 'pending';
 }
 
-function matchingCases(rows: ArrivalRow[], cases: CaseSnapshotRow[]): CaseSnapshot[] {
-  const matched = new Map<string, CaseSnapshot>();
+function matchingCases(rows: ArrivalRow[], cases: OpenCaseRow[]): PacketCase[] {
+  const matched = new Map<string, PacketCase>();
   for (const row of rows) {
     for (const entry of cases) {
       if (entry.evidence_ref !== row.ref ||
           entry.org_id !== row.observation.subject.org_id ||
           entry.source !== row.observation.subject.source ||
           entry.native_invoice_id !== row.observation.subject.native_invoice_id) continue;
-      if (!matched.has(entry.case_id)) matched.set(entry.case_id, snapshotOf(entry));
+      if (!matched.has(entry.case_id))
+        matched.set(entry.case_id, packetCaseOf(entry, entry.findings));
     }
   }
   return [...matched.values()].sort((a, b) => a.case_id.localeCompare(b.case_id));
@@ -179,15 +170,17 @@ export class DefenderBatches {
     return new Map(rows.map((row) => [row.ref, partStateOf(row.document, row.result)]));
   }
 
-  private async readOpenCases(db: PoolClient): Promise<CaseSnapshotRow[]> {
+  private async readOpenCases(db: PoolClient): Promise<OpenCaseRow[]> {
     const { rows } = await db.query<CaseSnapshotRow>(`
       SELECT case_id::text AS case_id, revision, owner, status, org_id, source,
              native_invoice_id, evidence_ref::text AS evidence_ref
       FROM cases WHERE lab_id=$1 AND status='open' ORDER BY case_id`, [this.labId]);
-    return rows;
+    const findings = await loadCaseFindings(
+      db, this.labId, rows.map((row) => row.case_id));
+    return rows.map((row) => ({ ...row, findings: findings.get(row.case_id) ?? [] }));
   }
 
-  private probePacket(rows: ArrivalRow[], cases: CaseSnapshotRow[], throughSeq: number, createdAt: string): ObservePacket {
+  private probePacket(rows: ArrivalRow[], cases: OpenCaseRow[], throughSeq: number, createdAt: string): ObservePacket {
     return {
       v: '1.0', lab_id: this.labId, turn_id: PROBE_TURN_ID, created_at: createdAt,
       kind: 'observe', commander_id: this.commanderId, context_id: this.contextId, authority_revision: 0,
@@ -203,7 +196,7 @@ export class DefenderBatches {
 
   // Capacity is measured on the canonical empty-gap packet for the candidate slice; explicit
   // gaps[] metadata is allowed beyond this payload bound and is never used to drop evidence.
-  private fits(rows: ArrivalRow[], cases: CaseSnapshotRow[], throughSeq: number, createdAt: string): boolean {
+  private fits(rows: ArrivalRow[], cases: OpenCaseRow[], throughSeq: number, createdAt: string): boolean {
     if (rows.length === 0 || rows.length > this.maxObservationsPerTurn) return false;
     const packet = this.probePacket(rows, cases, throughSeq, createdAt);
     if (!Value.Check(ObservePacket, packet)) return false;

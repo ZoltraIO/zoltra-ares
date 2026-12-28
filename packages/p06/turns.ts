@@ -11,6 +11,7 @@ import type {
   DefenderConnection, DefenderStatus, DefenderTurnResult, DefenderTurnView, ObservationTurnRequest,
 } from '../contracts/p06.js';
 import { Rejection, type Member } from '../core/store.js';
+import { loadCaseFindings, packetCaseOf, caseSnapshotOf } from './packet-cases.js';
 
 export type DefenderReply = { status: number; body?: unknown };
 export type DefenderAdapter = {
@@ -35,14 +36,6 @@ function isTerminal(document: TurnDocument): boolean {
 
 function observationOf(row: ObservationRow): Observation {
   return { ...row.record, ref: row.ref, received_at: row.received_at.toISOString() };
-}
-
-function snapshotOf(row: CaseRow): CaseSnapshot {
-  return {
-    case_id: row.case_id, revision: row.revision, owner: row.owner, status: row.status,
-    scope: { org_id: row.org_id, source: row.source, native_invoice_id: row.native_invoice_id },
-    evidence_refs: [row.evidence_ref], outstanding_action_ids: [],
-  };
 }
 
 export class DefenderTurns {
@@ -163,11 +156,17 @@ export class DefenderTurns {
       [row.lab_id, observation.ref]);
       if (!currentObservation || !isDeepStrictEqual(observationOf(currentObservation), observation)) return true;
     }
+    const findings = await loadCaseFindings(
+      db, row.lab_id, row.packet.cases.map((view) => view.case_id));
     for (const view of row.packet.cases) {
       const { rows: [currentCase] } = await db.query<CaseRow>(`
         SELECT case_id,revision,owner,status,org_id,source,native_invoice_id,evidence_ref
         FROM cases WHERE lab_id=$1 AND case_id::text=$2`, [row.lab_id, view.case_id]);
-      if (!currentCase || !isDeepStrictEqual(snapshotOf(currentCase), view)) return true;
+      const { findings: viewFindings, ...viewSnapshot } = view;
+      if (!currentCase || !isDeepStrictEqual(caseSnapshotOf(currentCase), viewSnapshot))
+        return true;
+      if (!isDeepStrictEqual(findings.get(view.case_id) ?? [], viewFindings ?? []))
+        return true;
     }
     return false;
   }
@@ -303,9 +302,12 @@ export class DefenderTurns {
           AND evidence_ref=$5::uuid AND status='open'
         ORDER BY case_id`, [actor.labId, observation.subject.org_id, observation.subject.source,
         observation.subject.native_invoice_id, observation.ref]);
+      const findings = await loadCaseFindings(
+        db, actor.labId, caseRows.map((caseRow) => caseRow.case_id));
       const turnId = `turn-${randomUUID()}`;
       const packet: ObservePacket = {
-        ...samplePacket(actor.labId, observation, caseRows.map(snapshotOf)),
+        ...samplePacket(actor.labId, observation, caseRows.map((caseRow) =>
+          packetCaseOf(caseRow, findings.get(caseRow.case_id) ?? []))),
         turn_id: turnId,
         created_at: this.now(),
         commander_id: this.commanderId,
@@ -368,11 +370,12 @@ export class DefenderTurns {
           (input.evidenceRefs &&
             input.evidenceRefs.some((ref) => !observationRows.some((row) => row.ref === ref))))
         throw new Rejection(404, 'observation_not_found');
+      const findings = await loadCaseFindings(db, input.labId, [caseRow.case_id]);
       const turnId = `turn-${randomUUID()}`;
       const packet: MessagePacket = {
         v: '1.0', lab_id: input.labId, turn_id: turnId, created_at: this.now(), kind: 'message',
         commander_id: this.commanderId, context_id: input.caseId, authority_revision: 0,
-        cases: [snapshotOf(caseRow)],
+        cases: [packetCaseOf(caseRow, findings.get(caseRow.case_id) ?? [])],
         observations: observationRows.map(observationOf),
         inputs: [], precedents: [], grants: [], capabilities: [], gaps: [],
         conversation: {

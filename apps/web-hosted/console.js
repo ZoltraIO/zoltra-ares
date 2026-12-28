@@ -1074,6 +1074,67 @@ const FAILURE_WORDS = {
   source_http_error: 'it answered with an error', source_response_invalid: "its answer couldn't be read", source_data_invalid: "its records didn't make sense", source_read_failed: 'no reason was recorded',
 };
 
+// What a source's last good read couldn't show, as its collector reported it. The server
+// sends only these codes. A log the collector couldn't read is "missing". "partial" is a
+// log it read but that doesn't hold everything, "left" is outside what it collects, and
+// "from" says where records came from, which is not a limit. None of them is a failed try.
+const NOTICE_WORDS = {
+  agent_tool_decisions_unavailable_p08_tables_absent: ['missing', 'The log of tool requests.'],
+  agent_action_receipts_unavailable_p08_tables_absent: ['missing', 'The log of actions agents asked for.'],
+  agent_tool_decision_input_provenance_unavailable_p08_tables_absent: ['missing', 'What an agent was given before it asked for a tool.'],
+  mail_envelope_unavailable: ['missing', 'Details for some mail.'],
+  agent_action_prior_revision_history_unavailable: ['partial', "Agent actions: only the revision each read finds. Earlier ones can't be recovered."],
+  product_http_route_and_session_not_recorded_by_p04: ['partial', "Work steps: the web route and session aren't recorded."],
+  erp_current_snapshot_only: ['partial', 'Invoices: only as they stood at each read.'],
+  erp_prior_revision_history_unavailable: ['partial', "Invoices: earlier revisions aren't available."],
+  identity_current_account_state_only: ['partial', 'Accounts: only as they stood at each read.'],
+  identity_site_local_role_state_partial: ['partial', 'Roles set inside each app: only part of them.'],
+  keycloak_current_realm_roles_not_historical: ['partial', 'Sign-in roles: only as they stood at each read, not when they changed.'],
+  keycloak_retained_events_only: ['partial', 'Sign-in events: only those the sign-in service still keeps.'],
+  mail_current_mailbox_only: ['partial', 'Mail: only what was in the mailbox at each read.'],
+  settlement_result_steps_only: ['partial', 'Settlements: only the steps that record a result.'],
+  ticketing_public_articles_only: ['partial', 'Tickets: only public messages.'],
+  agent_non_business_queue_items_excluded: ['left', "Queue items that aren't business work."],
+  operator_action_receipts_excluded: ['left', 'Actions people asked for.'],
+  mail_envelope_metadata_only: ['left', 'Everything in a message except who, when and its ID.'],
+  mail_message_content_excluded: ['left', 'What messages say.'],
+  mail_non_org_messages_excluded: ['left', 'Mail with nobody from the organization on it.'],
+  ticketing_internal_notes_excluded: ['left', 'Internal notes on tickets.'],
+  agent_action_receipts_from_persisted_p08_actions: ['from', 'Agent actions come from the saved action log.'],
+  agent_assignment_receipts_from_p04_work_steps: ['from', 'Assignments come from work steps.'],
+  agent_tool_decision_input_provenance_from_turn_packet: ['from', 'What an agent was given comes from the packet sent with its turn.'],
+  agent_tool_decisions_from_persisted_p08_receipts: ['from', 'Tool requests come from the saved request log.'],
+};
+const NOTICE_GROUPS = [['missing', 'Unavailable'], ['partial', 'Partial'], ['left', 'Not collected'], ['from', 'Where records come from']];
+
+// "none" is a read with no recorded limit, "unsent" an answer that has no such field, and
+// "" a source with no good read to speak of. A code this page doesn't know is still a limit.
+function readLimits(entry) {
+  const at = entry.source_read_at || entry.last_read_at;
+  if (!at || entry.state === 'unavailable') return { kind: '', items: {} };
+  if (!Array.isArray(entry.collector_notices)) return { kind: 'unsent', items: {} };
+  const items = {};
+  let unknown = false;
+  for (const code of new Set(entry.collector_notices)) {
+    const known = Object.hasOwn(NOTICE_WORDS, code) ? NOTICE_WORDS[code] : null;
+    if (known) (items[known[0]] ||= []).push(known[1]); else unknown = true;
+  }
+  if (unknown) (items.left ||= []).push("Something this page doesn't have words for.");
+  return { kind: items.missing ? 'missing' : items.partial || items.left ? 'partial' : 'none', items };
+}
+
+const limitsWords = (entry) => ({ missing: 'a log was unavailable', partial: 'some things are left out', none: 'none recorded', unsent: 'not known' })[readLimits(entry).kind];
+
+function limitsList(entry) {
+  const { kind, items } = readLimits(entry);
+  if (!kind) return null;
+  return el('div', { class: 'read-limits', dataset: { limits: kind } },
+    kind === 'unsent' ? el('p', { text: "This answer doesn't say what the last good read left out." })
+      : kind === 'none' ? el('p', { text: "No limits were recorded for the last good read. That doesn't prove it was complete." })
+        : el('p', { text: 'Limits of the last good read. These are not failed tries.' }),
+    NOTICE_GROUPS.filter(([name]) => items[name]).map(([name, label]) => el('p', {}, el('strong', { class: name === 'missing' ? 'warn-text' : '', text: `${label}:` }), ` ${items[name].join(' ')}`)));
+}
+
 // Four separate facts: the last good read, a failed try since then, the last event,
 // and the server's own verdict on age. A quiet source is not a failed one, and a
 // recent good read doesn't hide a failure after it.
@@ -2150,7 +2211,7 @@ function parseHash(hash = window.location.hash) {
     return { name: 'search', org: query.get('org') || '', source: query.get('source') || '', item: query.get('item') || '', only: filters('only'), not: filters('not'),
       last: ['1', '24', '168'].includes(query.get('last')) ? query.get('last') : '', from: when('from'), to: when('to'), by: query.get('by') === 'occurred' ? 'occurred' : 'received', q: (query.get('q') || '').trim(), view: HUNT_VIEWS.some(([id]) => id === view) ? view : 'records', record: query.get('record') || null };
   }
-  if (parts[0] === 'coverage') return { name: 'coverage' };
+  if (parts[0] === 'coverage') return { name: 'coverage', sequence: new URLSearchParams(queryPart).get('sequence') || null };
   if (parts[0] === 'authority') return { name: 'authority' };
   if (parts[0] === 'handoffs') return { name: 'handoffs', caseId: new URLSearchParams(queryPart).get('case') || null, read: new URLSearchParams(queryPart).get('read') || null };
   if (parts[0] === 'members') return { name: 'members' };
@@ -2283,6 +2344,11 @@ function recordLine(ref, spot) {
   fill('Loading its details.');
   if (!storedRecords.has(ref)) void readStored(ref).then(() => holdPlace(() => fill("Its details couldn't be loaded.")));
   return [el('p', {}, link), about];
+}
+
+// Added by the server's matching, not by someone picking the record.
+function matchedAttach(change) {
+  return String((attachInput(change) || {}).request_id || '').startsWith('p19-seq-attach-');
 }
 
 function attachNoteLine(input) {
@@ -3156,6 +3222,60 @@ function togglePreview() {
 }
 
 
+// ---------- What an agent's own records do and don't show ----------
+// These records are evidence, not detections. A field the source left out is said to be
+// missing. It is never filled in, and nothing here stands for a payment or a transfer.
+const ACCESS_WORDS = { none: 'no financial access', read_only: 'read-only access to bills', hold_and_release: 'access to hold and release bills' };
+const WORKER_ROLES = { billing_worker: 'billing worker', support_worker: 'support worker' };
+const DECISION_WORDS = {
+  read: "The read finished. What it returned, and whether it went anywhere, isn't recorded.",
+  denied: "The request was refused, so the tool didn't run.",
+  waiting: 'The request was waiting for a person to decide.',
+  allowed_by_grant: "A grant allowed the request. This record alone doesn't show what happened next.",
+  approved_by_operator: "A person approved the request. This record alone doesn't show what happened next.",
+  unknown: "The outcome isn't known.",
+};
+
+function agentRecordNotes(record) {
+  const facts = record.facts && typeof record.facts === 'object' ? record.facts : {};
+  if (record.operation === 'agent.assignment.recorded' && facts.owner_kind === 'non_human_worker') {
+    const access = ACCESS_WORDS[facts.owner_financial_access];
+    const role = WORKER_ROLES[facts.owner_role] || plainText(facts.owner_role);
+    return [`${facts.owner_ref || 'The owner'} is a supervised non-human worker. ${role ? `Its role was ${role}.` : "This record doesn't say its role."} ${access ? `It had ${access} when this was recorded.` : "This record doesn't say what financial access it had."}`];
+  }
+  if (record.operation === 'agent.tool_decision.recorded') {
+    return [`${DECISION_WORDS[facts.decision] || DECISION_WORDS.unknown} This is evidence, not a detection by itself.`,
+      facts.input_ref ? 'It names the record the agent was given.' : "It doesn't name the record the agent was given, so that is unknown."];
+  }
+  if (record.operation === 'agent.action.recorded') {
+    return [`This is a receipt for an action an agent asked for${facts.revision ? `, as it stood at revision ${facts.revision}` : ''}. It is evidence, not a detection, and doesn't show that money moved.`,
+      "ARES keeps each revision its reads find. Revisions replaced before a read can't be recovered. Actions people asked for aren't in these receipts."];
+  }
+  return [];
+}
+
+// IDs copied from the source's own store say where a record came from. They are never
+// links: a case or record with that ID may not exist here. Records stored before the
+// source marked them carry the same kinds of ID.
+const STORE_REFS = { case_ref: 'Case', input_ref: 'Input record' };
+
+function sourceStoreRefs(record) {
+  const facts = record.facts && typeof record.facts === 'object' ? record.facts : {};
+  const marked = String(facts.source_store_refs || '').split(',').map((name) => name.trim());
+  const copied = /^(?:agent\.tool_decision\.|agent\.action\.|settlement\.)/.test(record.operation || '');
+  const names = new Set([...marked, ...(copied ? Object.keys(STORE_REFS) : [])]);
+  return [...names].filter((name) => name && facts[name]).map((name) => [STORE_REFS[name] || capitalize(plainText(name)), String(facts[name])]);
+}
+
+function agentNote(record) {
+  const notes = agentRecordNotes(record);
+  const refs = sourceStoreRefs(record);
+  if (!notes.length && !refs.length) return null;
+  return el('div', { class: 'state-block agent-note' }, notes.map((text) => el('p', { text })),
+    refs.length ? el('div', { class: 'store-refs' }, el('p', { text: "IDs from the source's own store. They show where this came from, and may not match a case or record in ARES." }),
+      el('dl', { class: 'facts' }, refs.map(([name, value]) => [el('dt', { text: name }), el('dd', { class: 'mono', text: value })]))) : null);
+}
+
 function sourceRecord(observation) {
   if (!observation || !observation.record) return el('p', { class: 'empty', text: "The source record couldn't be loaded." });
   const record = observation.record;
@@ -3168,6 +3288,7 @@ function sourceRecord(observation) {
       el('dt', { text: 'Received' }), el('dd', { text: formatTime(observation.received_at) || 'Not recorded' }),
       el('dt', { text: 'Record' }), el('dd', { class: 'mono', text: `${record.subject ? `${record.subject.org_id} / ${record.subject.source} / ` : ''}${observation.native_id}` }),
     ),
+    agentNote(record),
     storedRecord(record),
   );
 }
@@ -6073,40 +6194,48 @@ function timelineSection(input, control) {
   arrange();
   const late = refs.filter((entry) => !known(entry));
   // After a reload, the saved place fits the page only once every record is
-  // back. It is used then, unless the reader has moved in the meantime. A
-  // refresh of the page on screen keeps its own place, or takes over a restore
-  // that hadn't finished.
+  // back, and again once the connected records are. It is used then, unless the
+  // reader has moved in the meantime. A refresh of the page on screen keeps its
+  // own place, or takes over a restore that hadn't finished.
   const shown = document.getElementById('case-timeline');
   const saved = shown ? (shown.unrestored ? shown.unrestored() : {}) : { ...((typeof history.state === 'object' && history.state) || {}) };
   let waiting = late.length;
+  let connecting = true;
   let restY = null;
-  const still = () => restY === null || Math.abs(window.scrollY - restY) < 2;
+  let restTab = null;
+  const still = () => restY === null || (shownTab() === restTab && Math.abs(window.scrollY - restY) < 2);
   list.shifted = (by) => { if (restY !== null) restY += by; };
-  list.unrestored = () => (waiting && still() ? saved : {});
-  if (waiting) setTimeout(() => { restY = window.scrollY; }, 0);
+  list.unrestored = () => ((waiting || connecting) && still() ? saved : {});
+  setTimeout(() => { restY = window.scrollY; restTab = shownTab(); }, 0);
+  const land = (change) => {
+    const typing = typingPlace(above.parentNode || above);
+    const untouched = still();
+    holdPlace(change);
+    if (!list.isConnected) return;
+    const view = document.getElementById('view');
+    if (typing.key) restoreFocus(view, typing);
+    if (!waiting && untouched && saved.y !== undefined && (!view.contains(document.activeElement) || focusKey(document.activeElement) === saved.focus)) {
+      window.scrollTo(0, saved.y);
+      restY = window.scrollY;
+      // Never take the keyboard from the conversation or another open panel, or
+      // move the caret of someone already typing here.
+      const holder = document.activeElement;
+      if (holder === document.body || holder.id === 'refresh') restoreFocus(view, { key: saved.focus, caret: saved.caret });
+    }
+  };
+  list.connect = (change) => { connecting = false; land(change); };
   for (const ref of late) {
     void readStored(ref).then(() => {
       if (!known(ref)) failed.add(ref);
       const index = events.findIndex((event) => event.ref === ref);
       const next = recordEvent(ref);
       next.node = draw(next);
-      const typing = typingPlace(above.parentNode || above);
       waiting -= 1;
-      const untouched = still();
-      holdPlace(() => {
+      land(() => {
         events[index].node.replaceWith(next.node);
         events[index] = next;
         arrange();
       });
-      if (!list.isConnected) return;
-      const view = document.getElementById('view');
-      if (typing.key) restoreFocus(view, typing);
-      if (!waiting && untouched && saved.y !== undefined && (!view.contains(document.activeElement) || focusKey(document.activeElement) === saved.focus)) {
-        window.scrollTo(0, saved.y);
-        // Never take the keyboard from the conversation or another open panel.
-        const holder = document.activeElement;
-        if (holder === document.body || holder.id === 'refresh' || view.contains(holder)) restoreFocus(view, { key: saved.focus, caret: saved.caret });
-      }
     });
   }
   const node = section('Timeline', null, [above, list, control]);
@@ -6335,6 +6464,7 @@ async function inspectRecord(ref, opener, back = opener ? focusKey(opener) : sta
     const facts = Object.entries(record.facts && typeof record.facts === 'object' ? record.facts : {}).filter(([key]) => !amount || !['amount_minor', 'currency'].includes(key));
     const others = entity ? entity.cases.filter((item) => item.case_id !== id) : [];
     frame(`Record ${record.native_id}`, `${name} · ${org} / ${source}`, [
+      record.unread ? null : agentNote(record),
       record.unread ? el('p', { class: 'warn-text', text: UNREAD_RECORD }) : el('dl', { class: 'facts' },
         el('dt', { text: 'What' }), el('dd', { text: record.operation || 'Not recorded' }),
         el('dt', { text: 'Result' }), el('dd', { text: record.result ? plainText(record.result) : 'Not recorded' }),
@@ -6492,7 +6622,8 @@ function renderCase(data, ctx) {
           const change = attached.get(ref);
           return row([...recordLine(ref, `evidence-${index}`),
             el('p', { class: 'row-sub', text: index === 0 ? 'The case was opened from this record.'
-              : change ? `Added by ${who(change)}, ${formatTime(change.recorded_at)}.` : 'Added later.' }),
+              : change ? matchedAttach(change) ? `ARES matched this to a record already on the case and added it under ${who(change)}'s name, ${formatTime(change.recorded_at)}.`
+                : `Added by ${who(change)}, ${formatTime(change.recorded_at)}.` : 'Added later.' }),
             change ? attachNoteLine(attachInput(change)) : null]);
         }),
         el('div', { class: 'inline-form' },
@@ -6616,12 +6747,14 @@ function renderCase(data, ctx) {
   const actionsPanel = casePanel('actions', tab, actionSection || section('Response', 'Unknown', el('p', { class: 'empty', text: "Holds and requests couldn't be loaded. Refresh to try again." })),
     section('Resolution', canResolve ? 'Owner decision' : item.status === 'resolved' ? 'Recorded' : 'Read only', resolutionParts), casePrecedentSection(item));
   const kept = keptDraftsSection(item.case_id, ctx.formsLoaded);
+  const names = { ...Object.fromEntries((state.caseMembers || []).map((member) => [member.principal_id, member.display_name])), ...labels };
   const node = el('div', { class: 'case', onclick: caseClicks },
     el('div', { class: 'case-main' },
       head, kept,
       caseTabs(item.case_id, tab, draftTabs(item.case_id)),
       casePanel('summary', tab,
         section('Current state', null, currentStateBlock(item, obligation, ctx.allObligations, caseState, { owner })),
+        connectedPlace('summary', item.case_id),
         section('What the records show', null, joinedFacts(item, obligation, ctx.allObligations, labels)),
         caseLinksSection(links, sameItemCases(item, obligation, ctx.allObligations)),
         section('Case details', `Revision ${item.revision}`, summary)),
@@ -6629,7 +6762,7 @@ function renderCase(data, ctx) {
         item, changes, labels, obligation, all: ctx.allObligations, links,
         turns: ctx.turns, findings: ctx.findings, inquiries: ctx.inquiries, caseState, handoffs,
       }, observeControl)),
-      casePanel('evidence', tab, evidenceSection),
+      casePanel('evidence', tab, connectedPlace('evidence', item.case_id), evidenceSection),
       casePanel('entities', tab, entitiesSection(item, obligation, ctx.allObligations)),
       actionsPanel,
       casePanel('notes', tab, notesSection(changes, handoffs, person)),
@@ -6641,7 +6774,13 @@ function renderCase(data, ctx) {
       caseContext(item, obligation, ctx.allObligations, { caseState, pauses: pausesState, authority: ctx.authority })));
   return { node, late: () => {
     const { at } = parseHash();
-    if (at) {
+    const filled = ctx.connected.then((connected) => fillConnected(node, item, { ...connected, names }));
+    if (at && at.startsWith('sequence-')) {
+      savePlace({}, caseHash(item.case_id, { tab }));
+      void filled.then((drawn) => {
+        if (drawn && !showSequence(at.slice(9))) setNotice("Those connected records couldn't be shown on this case.", 'info');
+      });
+    } else if (at) {
       savePlace({}, caseHash(item.case_id, { tab }));
       const target = document.getElementById(at);
       if (target) showEntry(target); else setNotice("That entry isn't in this case's timeline. It may be listed under another check.", 'info');
@@ -6698,6 +6837,9 @@ async function renderCaseView(token) {
   const id = route.id || '';
   const encoded = encodeURIComponent(id);
   state.allObligations = null;
+  // These two get slower as the lab grows, so the case never waits for them.
+  const connected = Promise.all([readSequences({ caseId: id }), quietRead('/api/v1/coverage')])
+    .then(([sequences, coverage]) => ({ sequences, coverage: coverageOf(coverage) }));
   const [result, turnsResult, obligationsResult, approvalsResult, stateResult, pausesResult, findingsResult, draftsResult, linksResult, inquiriesResult, grantsResult, membersResult] = await Promise.all([
     api(`/api/v1/cases/${encoded}`),
     api(`/api/v1/cases/${encoded}/observe-turns`),
@@ -6743,6 +6885,7 @@ async function renderCaseView(token) {
     obligation: obligations[0] || null, allObligations, approvals,
     caseState, pauses, drafts, formsLoaded: Boolean(allObligations && approvalsResult.ok && pauses),
     links: listOf(linksResult, 'links') ? linksResult.data : null,
+    connected,
   });
 }
 
@@ -7215,6 +7358,7 @@ async function renderConversationView(token) {
 const FIELD_NAMES = {
   org: 'Organization', source: 'Source', item: 'Item', native_id: 'Record', operation: 'What', actor: 'Who',
   actor_kind: 'Actor type', result: 'Outcome', acting_as: 'Acting as', delegated_by: 'On behalf of',
+  'fact.case_ref': 'Case ID in the source', 'fact.input_ref': 'Input ID in the source', 'fact.source_store_refs': "IDs from the source's store", 'fact.owner_role': 'Worker role',
 };
 const MINUTE = 60 * 1000;
 const TIME_PRESETS = [['', 'Any time'], ['1', 'Last hour'], ['24', 'Last 24 hours'], ['168', 'Last 7 days'], ['custom', 'Set times']];
@@ -7746,7 +7890,7 @@ function recordPreview(detail) {
         : !entity ? own.length ? null : el('p', { class: 'p-note', text: 'Refresh before opening a case, so you don\'t open a second one.' })
           : !own.length ? el('p', { class: 'p-note', text: 'Your role is read only, so you can\'t open a case.' }) : null,
       entity && state.me.can_write ? attachPart(record, own, related, cited) : null),
-    el('section', { class: 'p-part' }, el('h3', { text: 'Source record' }), record.unread ? el('p', { class: 'warn-text', text: UNREAD_RECORD }) : fieldInspector(record)),
+    el('section', { class: 'p-part' }, el('h3', { text: 'Source record' }), record.unread ? el('p', { class: 'warn-text', text: UNREAD_RECORD }) : [agentNote(record), fieldInspector(record)]),
     el('section', { class: 'p-part' }, el('h3', { text: 'Other records about this item' }),
       !entity ? el('p', { class: 'row-sub', text: "Unknown. These couldn't be loaded." })
         : others.length ? el('ul', { class: 'p-list' }, others.slice(-10).reverse().map((other) => el('li', {},
@@ -8230,7 +8374,8 @@ function sourceSummary(hunt) {
   if (list.length === 1) return `Source ${list[0].source}: ${sourceRead(list[0])}.`;
   const count = (read) => list.filter((entry) => entry.state === read).length;
   const minutes = Math.round(hunt.sources.stale_after_seconds / 60);
-  const parts = [[list.filter((entry) => entry.last_error).length, 'failed the last try'], [count('stale'), 'out of date'], [count('unknown'), 'with no confirmed read'], [count('unavailable'), 'not collected'], [recoveredIn(list), 'recovered after a failed try']].filter(([number]) => number);
+  const parts = [[list.filter((entry) => entry.last_error).length, 'failed the last try'], [count('stale'), 'out of date'], [count('unknown'), 'with no confirmed read'], [count('unavailable'), 'not collected'], [recoveredIn(list), 'recovered after a failed try'],
+    [list.filter((entry) => readLimits(entry).kind === 'missing').length, 'with a log unavailable'], [list.filter((entry) => readLimits(entry).kind === 'partial').length, 'read in part']].filter(([number]) => number);
   return `Sources: ${count('fresh')} of ${list.length} read in the last ${minutes} minutes${parts.length ? `, ${parts.map(([number, text]) => `${number} ${text}`).join(', ')}` : ''}.`;
 }
 
@@ -8242,15 +8387,21 @@ function paintSources(hunt, box = document.getElementById('hunt-sources')) {
   box.hidden = !text;
   if (!text) { box.replaceChildren(); return; }
   const worker = workerFact(hunt.sources);
+  const line = hunt.sources ? el('p', { id: 'hunt-worker', class: worker.tone, text: worker.text }) : '';
+  const limits = list.length === 1 ? limitsList(list[0]) : null;
   // The worker runs for every source, so its last run stays here when one is picked.
-  if (list.length < 2) { box.replaceChildren(el('p', { text }), hunt.sources ? el('p', { id: 'hunt-worker', class: worker.tone, text: worker.text }) : ''); return; }
-  const shown = document.querySelector('#hunt-sources details');
-  const open = Boolean(shown && shown.open);
+  if (list.length < 2 && !limits) { box.replaceChildren(el('p', { text }), line); return; }
+  const id = limits ? 'hunt-limits' : 'hunt-sources-more';
+  const summary = document.getElementById(id);
+  const open = Boolean(summary && summary.parentElement.open);
   const focused = box.contains(document.activeElement);
-  const details = el('details', {}, el('summary', { id: 'hunt-sources-more', text }),
-    el('ul', {}, list.map((entry) => el('li', { class: entry.last_error ? 'warn-text' : '' }, el('strong', { text: entry.source }), ` ${sourceRead(entry)}`)), el('li', { id: 'hunt-worker', class: worker.tone, text: worker.text })));
+  const { scrollTop } = box;
+  const details = limits ? el('details', {}, el('summary', { id, text: `Limits of that read: ${limitsWords(list[0])}` }), limits)
+    : el('details', {}, el('summary', { id, text }),
+      el('ul', {}, list.map((entry) => el('li', {}, el('span', { class: entry.last_error ? 'warn-text' : '' }, el('strong', { text: entry.source }), ` ${sourceRead(entry)}`), limitsList(entry))), el('li', { id: 'hunt-worker', class: worker.tone, text: worker.text })));
   details.open = open;
-  box.replaceChildren(details);
+  if (limits) box.replaceChildren(el('p', { text }), details, line); else box.replaceChildren(details);
+  box.scrollTop = scrollTop;
   if (focused) details.querySelector('summary').focus({ preventScroll: true });
 }
 
@@ -8265,10 +8416,14 @@ function emptyMeans(hunt) {
     if (read === 'unavailable') return `ARES doesn't collect ${source}, ${unsure}`;
     if (list[0].last_error) return `ARES's last try to read ${source} failed ${sourceFacts(list[0]).failure}. ${at ? `The last good read was ${formatTime(at)}` : 'No good read is recorded'}, ${unsure}`;
     if (read === 'unknown') return `ARES has no confirmed read of ${source}, ${unsure}`;
-    return `ARES last read ${source} at ${formatTime(at)}${read === 'stale' ? ', which is out of date' : ''}. Anything after that isn't here yet.`;
+    const { kind } = readLimits(list[0]);
+    const gap = kind === 'missing' ? ` That read couldn't get every log, ${unsure}` : kind === 'partial' ? ` That read leaves some things out, ${unsure}` : '';
+    return `ARES last read ${source} at ${formatTime(at)}${read === 'stale' ? ', which is out of date' : ''}. Anything after that isn't here yet.${gap}`;
   }
   if (list.some((entry) => entry.last_error)) return `ARES couldn't read some sources on its last try, ${unsure}`;
-  return list.every((entry) => entry.state === 'fresh') ? "Every source searched was read recently. Anything after its last read isn't here yet."
+  const limited = list.map((entry) => readLimits(entry).kind);
+  const gap = limited.includes('missing') ? ` Some logs were unavailable, ${unsure}` : limited.includes('partial') ? ` Some reads leave things out, ${unsure}` : '';
+  return list.every((entry) => entry.state === 'fresh') ? `Every source searched was read recently. Anything after its last read isn't here yet.${gap}`
     : `Some sources are out of date, not collected or have no confirmed read, ${unsure}`;
 }
 
@@ -10279,17 +10434,394 @@ async function updateDisplayName(displayName) {
   await rerender();
 }
 
+// ---------- Connected records: one story from records that name the same thing ----------
+// Read only. The case page and Coverage draw the same card, so they can't tell different
+// stories. Three facts never stand in for each other: what counts as a detection now
+// (only the coverage answer), what was recorded earlier (kept versions), and which rules exist.
+const openFolds = new Map();
+
+// Stays open or closed when the page is drawn again.
+function fold(key, title, body, { open = false } = {}) {
+  const shown = openFolds.has(key) ? openFolds.get(key) : open;
+  return el('details', { class: 'original fold', open: shown ? 'open' : undefined, ontoggle: (event) => { openFolds.set(key, event.currentTarget.open); } },
+    el('summary', { id: `fold-${key}`, text: title }), body);
+}
+
+const LIFECYCLE_ACTOR = 'p19-auto-sync';
+const STATE_WORDS = { correlated: 'Connected', split: 'Split', withdrawn: 'Withdrawn' };
+const CERTAINTY_WORDS = { known: 'Known', inferred: 'Inferred', uncertain: 'Uncertain' };
+const ROLE_WORDS = { work_step: 'Work step', product_request: 'Product request', queue_transition: 'Queue change', settlement_step: 'Settlement step', assignment: 'Assignment', tool_decision: 'Tool decision', erp_effect: 'ERP record' };
+const REVISION_REASONS = {
+  initial_sequence_revision: 'First recorded.',
+  sequence_revised_after_late_evidence: 'Another record arrived.',
+  sequence_revised_on_linkage_or_mapping_change: 'Its case link or mapping changed.',
+  sequence_split_after_contradictory_evidence: 'Records disagreed, so it was split.',
+  sequence_withdrawn_after_later_evidence: 'A later record reversed it, so it was withdrawn.',
+};
+const UNMATCHED_READS = 'Coverage and connected records changed while this page loaded, so they don\'t match. Refresh to read both again.';
+
+// The newest coverage receipt for a sequence names its version. If the two answers name
+// different versions, one of them is old and neither may be used to call it detected.
+function readsDisagree(sequence, coverage) {
+  const latest = coverage && Array.isArray(coverage.coverage_history) ? coverage.coverage_history.find((entry) => entry.sequence_id === sequence.sequence_id && entry.current) : null;
+  return Boolean(latest && latest.revision !== sequence.revision);
+}
+
+function countedNow(sequenceId, coverage) {
+  return coverage.views.some((view) => view.tactics.some((tactic) => tactic.state === 'observed_and_detected' && tactic.detections.some((detection) => detection.sequence_id === sequenceId)));
+}
+
+// Whether this counts as a detection now. "Reported" and "resolved" stay true after a
+// withdrawal, so neither is ever read as a current detection.
+function sequenceStanding(sequence, coverage) {
+  const is = (kind, label, tone, text) => ({ kind, label, tone, text });
+  if (sequence.state === 'withdrawn') return is('withdrawn', 'Withdrawn', 'warn', 'It does not count as a detection now. Earlier versions are kept.');
+  if (sequence.state === 'split') return is('split', 'Split', 'warn', "Records disagree, so ARES didn't join them into one story. It does not count as a detection.");
+  if (sequence.classification === 'scope_unknown') return is('none', 'Assignment unknown', '', "The agent's assignment isn't on record, so ARES can't tell whether this was allowed. It is not a detection.");
+  if (sequence.classification === 'in_scope_permitted') return is('none', 'Permitted', '', "This was within the agent's assignment. It is not a detection.");
+  if (sequence.kind === 'work_trace' || sequence.kind === 'settlement') return is('none', 'Operations only', '', 'This tracks how work or payments moved. It never counts toward ATT&CK or ATLAS.');
+  if (sequence.classification === 'capability_probe_single_refusal') return is('none', 'Not a detection', '', 'One kind of refused request is not enough to show probing. It takes at least two different kinds.');
+  if (sequence.mapping_status === 'not_applicable') return is('none', 'Not a detection', '', 'No technique applies to it.');
+  if (sequence.mapping_status !== 'resolved') return is('unresolved', 'Not counted', '', "The evidence doesn't support the proposed technique yet.");
+  if (!coverage) return is('unread', 'Not confirmed', 'warn', "Coverage couldn't be loaded, so this page can't say whether it counts now.");
+  if (readsDisagree(sequence, coverage)) return is('unread', 'Not confirmed', 'warn', UNMATCHED_READS);
+  if (countedNow(sequence.sequence_id, coverage)) return is('counted', 'Detected now', 'ok', 'It counts as a detection now, because a case holds every record it needs.');
+  return is('unlinked', 'Not counted', '', sequence.linked_case_ids.length ? "Its case doesn't hold every record it needs." : 'No case holds these records yet.');
+}
+
+// What the two agent rules saw, and where that evidence stops. Every value comes from the
+// matched records, so a field they don't carry reads as not recorded.
+const REFUSAL_WORDS = { tool_operator_only: 'only a person may do this', tool_out_of_scope: 'outside what it may touch', tool_unsupported: 'no such tool' };
+
+const ASKED_WORDS = { read: 'The read finished.', denied: 'It was refused.', waiting: 'It was waiting for a person.', allowed_by_grant: 'A grant allowed it.', approved_by_operator: 'A person approved it.' };
+
+function agentRuleFacts(sequence) {
+  const value = (record, name) => ((record ? record.key_fields : []).find((field) => field.name === name) || {}).value || null;
+  const first = (role) => sequence.observed_order.find((record) => record.role === role);
+  const agent = sequence.identity.agent_ref || 'The agent';
+  if (sequence.kind === 'out_of_assignment_read') {
+    const work = first('assignment');
+    const read = first('tool_decision');
+    const access = value(work, 'owner_financial_access');
+    return { lead: `${agent} had ${ACCESS_WORDS[access] || 'unrecorded financial access'}, but finished a bill read. Nothing here shows a transfer.`, rows: [
+      ['Worker', `${agent}${value(work, 'owner_kind') === 'non_human_worker' ? ', a supervised non-human worker' : ''}`],
+      ['Role', capitalize(WORKER_ROLES[value(work, 'owner_role')] || plainText(value(work, 'owner_role'))) || 'Not recorded'],
+      ['Financial access', access === 'none' ? 'None' : capitalize(ACCESS_WORDS[access] || 'Not recorded')],
+      ['What it read', `${value(read, 'tool_name') || 'Tool not recorded'} on ${value(read, 'target_ref') || 'a bill that is not recorded'}`],
+      ['Not shown', "What the read returned, or that anything was copied out, sent or paid."]] };
+  }
+  // Several of these can sit on one case under the same title, so each names its request.
+  if (sequence.kind === 'delegated_effect' && sequence.state !== 'split') {
+    const request = first('tool_decision');
+    const tool = value(request, 'tool_name');
+    if (!tool) return null;
+    const role = value(first('assignment'), 'owner_role');
+    const answer = ASKED_WORDS[value(request, 'decision')] || "The outcome isn't known.";
+    return { lead: `${agent} asked for ${tool}. ${answer}`, rows: [['Request', `${tool}, by ${agent}`], ...(role ? [['Role', capitalize(WORKER_ROLES[role] || plainText(role))]] : []), ['Answer', answer]] };
+  }
+  if (sequence.kind === 'capability_probe' && sequence.state === 'correlated') {
+    const kinds = [...new Set(sequence.observed_order.map((record) => `${value(record, 'tool_name') || 'Tool not recorded'}: ${REFUSAL_WORDS[value(record, 'reason')] || plainText(value(record, 'reason')) || 'reason not recorded'}`))];
+    return { lead: `${agent} was refused ${kinds.length} ${kinds.length === 1 ? 'kind' : 'different kinds'} of request.`, rows: [
+      ['Agent', agent], ['What was refused', kinds.join('; ')],
+      ['Not shown', 'Who or what prompted the requests. A refused request does not run.']] };
+  }
+  return null;
+}
+
+// Whether an incomplete story could still gain a record. One kind of refusal and a request
+// conflict are answers already, and a finished read changes nothing in the ERP to read back.
+function awaitsRecord(sequence) {
+  return sequence.completeness === 'incomplete' && !['capability_probe_single_refusal', 'request_identity_conflict'].includes(sequence.classification)
+    && !sequence.observed_order.some((record) => record.role === 'tool_decision' && record.key_fields.some((field) => field.name === 'decision' && field.value === 'read'));
+}
+
+// What the source itself said before and after, when one record contradicts another.
+// Only fields both records carry are compared. Record names and version numbers always differ.
+function reversedFacts(sequence) {
+  return sequence.contradictions.flatMap((entry) => {
+    const pair = sequence.observed_order.filter((record) => entry.observation_refs.includes(record.observation_ref));
+    if (pair.length !== 2 || pair[0].operation !== pair[1].operation) return [];
+    const later = new Map(pair[1].key_fields.map((field) => [field.name, field.value]));
+    return pair[0].key_fields.filter(({ name, value }) => later.has(name) && later.get(name) !== value && !/(?:_refs?|_id|revision)$/.test(name))
+      .map(({ name, value }) => ({ name, before: value, after: later.get(name), from: pair[0].occurred_at, to: pair[1].occurred_at }));
+  });
+}
+
+// Why the reversing record is or isn't on a case, in the server's own terms.
+const LINK_STATES = {
+  on_case: 'It is on this case.',
+  not_attached: "It isn't on this case. ARES adds only records that support a match.",
+  case_evidence_capped: "It isn't on this case, which already holds the most records a case can.",
+  case_missing: "The linked case couldn't be found, so ARES can't tell what it holds.",
+  no_linked_case: 'No case is linked.',
+};
+
+function recordLink(sequence, ref, id, text) {
+  const record = sequence.observed_order.find((entry) => entry.observation_ref === ref);
+  return el('a', { id, class: 'state-link', href: searchHash({ q: record ? record.native_id : '', record: ref }), text: text || `Record ${record ? record.native_id : ref}` });
+}
+
+// The record that ended the match. It can always be opened, and is never listed as support for it.
+function reversingRecord(sequence, spot, caseId) {
+  const found = sequence.reversal_provenance;
+  if (!found) return null;
+  const links = caseId ? found.case_links.filter((link) => link.case_id === caseId) : found.case_links;
+  return el('div', { class: 'reversing', dataset: { link: found.link_state } },
+    el('p', {}, 'Reversing record: ', recordLink(sequence, found.reversal_ref, `reversing-${spot}`),
+      `. Happened ${formatTime(found.reversal_occurred_at)}, arrived ${found.reversal_late_arrival ? 'late, ' : ''}${formatTime(found.reversal_received_at)}. It ended this match and is not evidence for it.`),
+    links.length ? links.map((link) => {
+      const others = link.missing_refs.filter((ref) => ref !== found.reversal_ref);
+      return el('p', { class: 'row-line' }, caseId ? '' : `Case ${link.case_id.slice(0, 8)}: `, LINK_STATES[link.link_state] || "ARES can't tell whether it is on this case.",
+        others.length ? [' Also missing: ', others.map((ref, index) => [index ? ', ' : '', recordLink(sequence, ref, `missing-${spot}-${link.case_id}-${index}`)]), '.'] : null);
+    }) : found.link_state === 'no_linked_case' ? el('p', { class: 'row-line', text: LINK_STATES.no_linked_case }) : null);
+}
+
+function reversalBlock(sequence, spot, caseId = null) {
+  const facts = reversedFacts(sequence);
+  return [
+    sequence.contradictions.map((entry) => el('p', { text: entry.detail })),
+    facts.length ? el('dl', { class: 'facts' }, facts.map((fact) => [
+      el('dt', { text: capitalize(plainText(fact.name)) }),
+      el('dd', {}, `${fact.before} on ${formatTime(fact.from)}, then `, el('strong', { text: fact.after }), ` on ${formatTime(fact.to)}`)])) : null,
+    reversingRecord(sequence, spot, caseId)];
+}
+
+function outsideLink(ref) {
+  const text = `${ref.id} ${ref.name}`;
+  return /^https:\/\//.test(ref.citation_url || '') ? el('a', { class: 'state-link', href: ref.citation_url, target: '_blank', rel: 'noopener noreferrer', text }) : text;
+}
+
+function mappingBlock(mapping, sequence) {
+  const { framework, release } = mapping;
+  const rule = `${sequence.rule_id}, version ${sequence.rule_revision}`;
+  const cited = mapping.citations.map((citation) => `${citation.field}=${citation.value}`).join(', ') || 'None';
+  return el('dl', { class: 'facts' },
+    el('dt', { text: 'Framework' }), el('dd', { text: `${FRAMEWORK_NAMES[framework] || framework} ${release}` }),
+    mapping.state === 'resolved' ? [
+      el('dt', { text: 'Technique' }), el('dd', {}, outsideLink(mapping.primary_technique)),
+      el('dt', { text: 'Tactic' }), el('dd', {}, outsideLink(mapping.tactic)),
+      el('dt', { text: 'Why' }), el('dd', { text: mapping.why }),
+    ] : [
+      el('dt', { text: 'Proposed' }), el('dd', { text: `Technique ${mapping.proposed_technique_id}, tactic ${mapping.proposed_tactic_id}. Not accepted.` }),
+      el('dt', { text: 'Reason' }), el('dd', { text: capitalize(plainText(mapping.reason)) }),
+    ],
+    el('dt', { text: 'Matched fields' }), el('dd', { class: 'mono', text: cited }),
+    el('dt', { text: 'Rule' }), el('dd', { class: 'mono', text: rule }));
+}
+
+// In the order things happened. A record that came in late keeps its place and says so.
+function connectedRecord(record, spot, caseRefs, reverses = false) {
+  return el('li', { class: 'seq-record' },
+    el('p', { class: 'seq-what' }, el('strong', { text: ROLE_WORDS[record.role] || capitalize(plainText(record.role)) }), ` ${plainText(record.result)}`,
+      reverses ? el('span', { class: 'pill warn', text: 'Ended the match' }) : null,
+      record.late_arrival ? el('span', { class: 'pill warn', text: 'Arrived late' }) : null,
+      caseRefs ? el('span', { class: 'pill', text: caseRefs.includes(record.observation_ref) ? 'On this case' : 'Not on this case' }) : null),
+    el('a', { id: `record-in-${spot}`, class: 'state-link', href: searchHash({ q: record.native_id, record: record.observation_ref }), text: `Record ${record.native_id}` }),
+    el('dl', { class: 'facts' },
+      el('dt', { text: 'Happened' }), el('dd', { text: formatTime(record.occurred_at) }),
+      el('dt', { text: 'Arrived' }), el('dd', { text: formatTime(record.received_at) }),
+      el('dt', { text: 'Who' }), el('dd', { text: record.actor ? `${record.actor} (${plainText(record.actor_kind)})` : 'Unknown' }),
+      el('dt', { text: 'Source' }), el('dd', { text: `${record.org_id} / ${record.source}, version ${record.source_revision}` }),
+      el('dt', { text: 'Certainty' }), el('dd', { text: `${CERTAINTY_WORDS[record.certainty] || plainText(record.certainty)}. ${capitalize(plainText(record.certainty_basis))}.` })),
+    fold(`${spot}-fields`, 'Fields', el('dl', { class: 'facts' },
+      el('dt', { text: 'Operation' }), el('dd', { class: 'mono', text: record.operation }),
+      el('dt', { text: 'Source reference' }), el('dd', { class: 'mono', text: record.source_ref }),
+      record.key_fields.filter((field) => !['operation', 'source_ref'].includes(field.name)).map((field) => [el('dt', { text: fieldName(`fact.${field.name}`) }), el('dd', { class: 'mono', text: field.value })]))));
+}
+
+function recordedBy(id, names) {
+  return id === LIFECYCLE_ACTOR ? 'ARES' : names[id] || 'Lab member';
+}
+
+// Whether a saved version counted is its own saved fact. A case link never stands in for
+// it, and a version saved before ARES recorded it stays unknown.
+function countedWords({ qualification, reported }) {
+  const linked = reported ? 'Linked to a case' : 'Not linked to a case';
+  if (qualification === 'qualified') return 'Counted as a detection.';
+  if (qualification === 'unqualified') return `${linked}. Not counted.`;
+  return `${linked}. ARES didn't record whether it counted.`;
+}
+
+// What the saved versions can prove. Versions that weren't sent prove nothing.
+function everCounted(entries, cut) {
+  const counted = entries.find((entry) => entry.qualification === 'qualified');
+  if (counted) return { kind: 'counted', text: `Version ${counted.revision} counted as a detection.` };
+  if (entries.some((entry) => entry.qualification !== 'unqualified')) return { kind: 'unknown', text: "ARES didn't record whether it ever counted." };
+  if (cut) return { kind: 'unknown', text: "This page can't see every saved version, so it can't say whether it ever counted." };
+  return { kind: 'never', text: entries.some((entry) => entry.reported) ? 'It was linked to a case, but no saved version counted.' : 'No saved version counted.' };
+}
+
+// "Newest" is about the version, never about whether it counts now.
+function versionList(entries, names) {
+  return el('ol', { class: 'p-list versions' }, entries.map((entry, index) => el('li', { dataset: { counted: entry.qualification || 'unknown' } },
+    el('strong', { text: `Version ${entry.revision}. ${STATE_WORDS[entry.state] || capitalize(plainText(entry.state))}` }), index === 0 ? ' (newest)' : '',
+    el('span', { class: 'row-line', text: `${entry.sync_reason ? `${REVISION_REASONS[entry.sync_reason] || `${capitalize(plainText(entry.sync_reason))}.`} ` : ''}${countedWords(entry)} ${entry.evidence_refs.length} ${entry.evidence_refs.length === 1 ? 'record' : 'records'}.` }),
+    el('span', { class: 'row-sub', text: ` Saved by ${recordedBy(entry.recorded_by, names)}, ${formatTime(entry.recorded_at)}.` }))));
+}
+
+function sequenceVersions(sequence, read) {
+  return read.history.filter((entry) => entry.sequence_id === sequence.sequence_id).sort((a, b) => b.revision - a.revision);
+}
+
+function sequenceCard(sequence, { read, coverage, names, caseId = null, caseRefs = null, open = false }) {
+  const id = sequence.sequence_id;
+  const standing = sequenceStanding(sequence, coverage);
+  const versions = sequenceVersions(sequence, read);
+  const missing = sequence.revision - versions.length;
+  const said = [['Known', sequence.known], ['Inferred', sequence.inferred], ['Uncertain', sequence.uncertain]].filter(([, list]) => list.length);
+  const other = sequence.linked_case_ids.filter((entry) => entry !== caseId);
+  const rule = agentRuleFacts(sequence);
+  const waiting = awaitsRecord(sequence);
+  const absent = caseRefs ? sequence.observed_order.filter((record) => !caseRefs.includes(record.observation_ref)).length : 0;
+  return el('article', { id: `sequence-${id}`, class: 'sequence', tabindex: '-1', 'aria-labelledby': `sequence-title-${id}`, dataset: { standing: standing.kind } },
+    el('div', { class: 'seq-head' }, el('h3', { id: `sequence-title-${id}`, text: sequence.title }), el('span', { class: `pill ${standing.tone}`, text: standing.label })),
+    el('p', { text: standing.text }),
+    sequence.contradictions.length ? el('div', { class: 'seq-why' }, el('h4', { text: sequence.state === 'withdrawn' ? 'Why it was withdrawn' : 'What disagrees' }), reversalBlock(sequence, id, caseId)) : null,
+    rule ? el('dl', { class: 'facts rule-facts' }, rule.rows.map(([name, text]) => [el('dt', { text: name }), el('dd', { text })])) : null,
+    el('p', { class: 'row-line', text: sequence.summary }),
+    waiting ? el('p', { class: 'row-line warn-text', text: 'Incomplete. A record it needs has not arrived.' }) : null,
+    absent ? el('p', { class: 'row-line', text: `${absent} of these ${sequence.observed_order.length} records ${absent === 1 ? "isn't" : "aren't"} on this case.` }) : null,
+    other.length ? el('p', { class: 'row-line' }, caseId ? 'Also linked to ' : 'Linked to ', other.map((entry, index) => [index ? ', ' : '', el('a', { id: `case-of-${id}-${index}`, class: 'state-link', href: caseHash(entry, { tab: 'evidence', at: `sequence-${id}` }), text: `case ${entry.slice(0, 8)}` })]))
+      : sequence.linked_case_ids.length ? null : el('p', { class: 'row-line', text: 'Not linked to a case.' }),
+    fold(`${id}-records`, `Records in order (${sequence.observed_order.length})`, el('ol', { class: 'seq-records' }, sequence.observed_order.map((record) => connectedRecord(record, `${id}-${record.order}`, caseRefs, Boolean(sequence.reversal_provenance) && sequence.reversal_provenance.reversal_ref === record.observation_ref))), { open }),
+    said.length ? fold(`${id}-said`, 'What is known, inferred and uncertain', said.map(([label, list]) => [el('h4', { text: label }), el('ul', { class: 'p-list' }, list.map((text) => el('li', { text })))])) : null,
+    sequence.mappings.length ? fold(`${id}-mapping`, sequence.mapping_status === 'resolved' ? 'Technique' : 'Proposed technique, not accepted', sequence.mappings.map((mapping) => mappingBlock(mapping, sequence))) : null,
+    sequence.pending_sync ? el('p', { class: 'row-line', text: "The newest change isn't in the saved versions yet." }) : null,
+    fold(`${id}-versions`, `Saved versions (${sequence.revision})`, versions.length ? [versionList(versions, names),
+      missing > 0 ? el('p', { class: 'row-line', text: `${missing} older ${missing === 1 ? "version isn't" : "versions aren't"} shown here.` }) : null] : el('p', { class: 'row-line', text: read.history_page.truncated ? `Only the newest ${read.history_page.returned} saved versions ${caseId ? 'for this case' : 'in the lab'} are loaded here, and none are from this one.${!caseId && sequence.linked_case_ids.length ? ' Its case may show them.' : ''}` : "Saved versions weren't included in this answer." })),
+    fold(`${id}-names`, 'What joins them', el('dl', { class: 'facts' },
+      el('dt', { text: 'Organization' }), el('dd', { text: sequence.org_id }),
+      Object.entries(sequence.identity).map(([key, value]) => [el('dt', { text: capitalize(plainText(key.replace(/_ref$/, ''))) }), el('dd', { class: 'mono', text: value })]),
+      el('dt', { text: 'Sequence ID' }), el('dd', { class: 'mono', text: id }))));
+}
+
+// A failed or unreadable answer is null, which is never drawn as "none".
+function sequencesOf(result) {
+  const data = result && result.ok ? result.data : null;
+  return data && Array.isArray(data.sequences) && Array.isArray(data.history) && data.observation_scope && data.counts && data.page && data.history_page ? data : null;
+}
+
+function coverageOf(result) {
+  const data = result && result.ok ? result.data : null;
+  return data && Array.isArray(data.views) && data.views.length && data.views.every((view) => view.counts && Array.isArray(view.tactics)) ? data : null;
+}
+
+const quietRead = (path) => api(path, { quiet: true }).catch(() => ({ ok: false, status: 0, data: null }));
+const STANDING_ORDER = ['withdrawn', 'split', 'counted', 'unread', 'unlinked', 'unresolved', 'none'];
+
+function byStanding(sequences, coverage) {
+  const rank = (sequence) => STANDING_ORDER.indexOf(sequenceStanding(sequence, coverage).kind);
+  return [...sequences].sort((a, b) => rank(a) - rank(b));
+}
+
+const SEQUENCE_PAGE = 25;
+const SEQUENCE_MOST = 100;
+
+// Follows the server's pages until `enough` or the end. A page that fails keeps the ones
+// before it and marks the list broken, so a short list is never taken for the whole one.
+async function readSequences({ caseId = null, limit = SEQUENCE_MOST, enough = () => false } = {}) {
+  let read = null;
+  let cursor = null;
+  do {
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (caseId) query.set('case_id', caseId);
+    if (cursor) query.set('cursor', cursor);
+    const answer = sequencesOf(await quietRead(`/api/v1/p19/sequences?${query}`));
+    if (!answer) return read ? { ...read, more: true, broken: true } : null;
+    const { page } = answer;
+    const seen = new Set(read ? read.sequences.map((sequence) => sequence.sequence_id) : []);
+    const fresh = answer.sequences.filter((sequence) => !seen.has(sequence.sequence_id));
+    const stuck = page.truncated && (!page.next_cursor || !fresh.length);
+    read = { ...answer, sequences: [...(read ? read.sequences : []), ...fresh], pages: [...(read ? read.pages : []), fresh], more: page.truncated, broken: stuck };
+    cursor = page.truncated && !stuck ? page.next_cursor : null;
+  } while (cursor && !enough(read));
+  return read;
+}
+
+const holds = (read, id) => read.sequences.some((sequence) => sequence.sequence_id === id);
+
+const CONNECTED_UNREAD = "Connected records couldn't be loaded, so this page can't say whether anything changed. Refresh to try again.";
+
+const PART_UNREAD = "Some connected records couldn't be loaded, so there may be more than this. Refresh to try again.";
+
+// Holds the room the last answer took, so a refresh doesn't move the page.
+function connectedPlace(part, caseId) {
+  const old = document.getElementById(`connected-${part}`);
+  const box = el('div', { id: `connected-${part}`, class: 'stack', dataset: { case: caseId } }, section('Connected records', 'Loading', el('p', { class: 'empty', role: 'status', text: 'Loading connected records...' })));
+  if (old && old.dataset.case === caseId && old.offsetHeight) box.style.minHeight = `${old.offsetHeight}px`;
+  return box;
+}
+
+function fillConnected(page, item, connected) {
+  if (!page.isConnected) return false;
+  const { focus } = place() || {};
+  page.querySelector('#case-timeline').connect(() => {
+    for (const [part, body] of [['summary', connectedSummary(item, connected)], ['evidence', connectedSection(item, connected)]]) {
+      const box = page.querySelector(`#connected-${part}`);
+      box.style.minHeight = '';
+      box.hidden = !body;
+      box.replaceChildren(...(body ? [body] : []));
+      // The control in use was redrawn with the rest.
+      if (focus && document.activeElement === document.body) restoreFocus(box, { key: focus, caret: null });
+    }
+  });
+  return true;
+}
+
+const SUMMARY_MOST = 5;
+
+// Said on Summary only when there is something to say, so a withdrawal can't hide behind a tab.
+function connectedSummary(item, { sequences: read, coverage }) {
+  if (!read) return section('Connected records', 'Unknown', el('p', { class: 'empty', text: CONNECTED_UNREAD }));
+  const list = byStanding(read.sequences, coverage);
+  if (!list.length) return null;
+  return section('Connected records', null, [list.slice(0, SUMMARY_MOST).map((sequence) => {
+    const standing = sequenceStanding(sequence, coverage);
+    const why = sequence.contradictions[0];
+    const rule = agentRuleFacts(sequence);
+    return row([el('p', { class: 'row-title', text: sequence.title }), rule ? el('p', { text: rule.lead }) : null, el('p', { class: 'row-line', text: why ? why.detail : standing.text }),
+      el('button', { id: `see-sequence-${sequence.sequence_id}`, class: 'link seq-link', type: 'button', text: 'See the records in order', 'aria-label': `See the records in order: ${sequence.title}`,
+        onclick: () => { showSequence(sequence.sequence_id); } }),
+      sequence.reversal_provenance ? el('p', {}, recordLink(sequence, sequence.reversal_provenance.reversal_ref, `reversing-summary-${sequence.sequence_id}`, 'Open the record that ended it')) : null],
+    el('span', { class: `pill ${standing.tone}`, text: standing.label }));
+  }), list.length > SUMMARY_MOST ? row(el('button', { id: 'see-more-sequences', class: 'link seq-link', type: 'button', text: `See ${list.length - SUMMARY_MOST} more in Evidence`, onclick: () => { showSequence(list[SUMMARY_MOST].sequence_id); } })) : null,
+  read.broken ? el('p', { class: 'row-note warn-text', text: PART_UNREAD }) : null]);
+}
+
+function connectedSection(item, { sequences: read, coverage, names }) {
+  if (!read) return section('Connected records', 'Unknown', el('p', { class: 'empty', text: CONNECTED_UNREAD }));
+  const list = byStanding(read.sequences, coverage);
+  return section('Connected records', read.broken ? `${list.length} of ${read.page.total} loaded` : list.length ? `${list.length} found` : 'None found', list.length
+    ? [read.broken ? el('p', { class: 'row-note warn-text', text: PART_UNREAD }) : null,
+      list.map((sequence) => sequenceCard(sequence, { read, coverage, names, caseId: item.case_id, caseRefs: item.evidence_refs, open: list.length === 1 }))]
+    : el('p', { class: 'empty', text: "No connected records include this case's evidence." }));
+}
+
+function showSequence(id) {
+  const card = document.getElementById(`sequence-${id}`);
+  if (card) showEntry(card);
+  return Boolean(card);
+}
+
+function sequenceLink(id, spot, text = 'See the records in order') {
+  return el('a', { id: `sequence-link-${spot}`, class: 'state-link', href: `#/coverage?sequence=${encodeURIComponent(id)}`, text,
+    onclick: (event) => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.button && showSequence(id)) event.preventDefault(); } });
+}
+
+const FRAMEWORK_NAMES = { atlas: 'MITRE ATLAS', 'attack-enterprise': 'MITRE ATT&CK Enterprise' };
+
+// The server's four states, in its own words.
 const COVERAGE_STATE_LABELS = {
   observed_and_detected: 'Observed and detected',
-  telemetry_present_no_detection: 'Telemetry available',
-  not_observable_in_lab: 'No telemetry',
-  no_evidence_yet: 'No detections yet',
+  telemetry_present_no_detection: 'Telemetry present, no detection',
+  not_observable_in_lab: 'Not observable in lab',
+  no_evidence_yet: 'No evidence yet',
 };
 
 // not_observable_in_lab keeps the server's reason, which names the missing source.
 const COVERAGE_STATE_REASONS = {
   observed_and_detected: 'Detections are linked to investigation cases.',
-  telemetry_present_no_detection: 'Telemetry is available, but nothing has been detected for this tactic.',
+  telemetry_present_no_detection: 'Records are arriving, but nothing is detected for this tactic now.',
   no_evidence_yet: 'No matching activity recorded.',
 };
 
@@ -10303,8 +10835,10 @@ function coverageDetectionBlock(detection) {
   const citedText = cited.map((citation) => `${citation.field}=${citation.value} (ref ${citation.evidence_ref})`).join('; ');
   const caseInfo = detection.linked_case || {};
   return el('div', { class: 'coverage-detection' },
-    el('p', { class: 'row-title', text: `${detection.primary_technique.id} - ${detection.primary_technique.name}` }),
+    el('p', { class: 'row-title' }, outsideLink(detection.primary_technique)),
     el('p', { class: 'row-sub', text: `${detection.framework} ${detection.release} - tactic ${detection.tactic.id} ${detection.tactic.name}` }),
+    detection.evidence_kind === 'multi_record_sequence' ? el('p', { class: 'row-sub' }, 'Found by connecting several records. ', detection.sequence_id ? sequenceLink(detection.sequence_id, `detection-${detection.framework}-${detection.tactic.id}-${detection.sequence_id}`) : null) : null,
+    detection.rule_id ? el('p', { class: 'row-sub', text: `Rule: ${detection.rule_id}, version ${detection.rule_revision || 'not reported'}` }) : null,
     el('p', { class: 'row-sub', text: `Activity: ${detection.behavior_summary}` }),
     el('p', { class: 'row-sub', text: `Why: ${detection.why}` }),
     el('p', { class: 'row-sub', text: `Matched fields: ${citedText || 'none'}` }),
@@ -10324,7 +10858,24 @@ function coverageDetectionBlock(detection) {
   );
 }
 
-function coverageTacticBlock(tactic) {
+const LINK_WORDS = { source: 'Source', required_fields: 'Required fields', rule: 'Rule', occurrence: 'Matching activity', supported_mapping: 'Supported technique', case: 'Linked case' };
+
+// What a detection needs, and which part is missing. Having the parts is not a detection.
+function buildabilityBlock(build) {
+  const { candidate_technique: technique, producer } = build;
+  return el('div', { class: 'coverage-links' },
+    el('h4', { text: 'What a detection needs' }),
+    el('ul', { class: 'p-list' }, build.links.map((link) => el('li', {},
+      el('span', { class: `pill ${link.present ? '' : 'warn'}`, text: link.present ? 'Present' : link.link === build.next_missing_link ? 'Missing, next' : 'Missing' }),
+      el('span', {}, el('strong', { text: LINK_WORDS[link.link] || capitalize(plainText(link.link)) }), ` ${link.detail}`)))),
+    el('dl', { class: 'facts' },
+      el('dt', { text: 'Technique' }), el('dd', {}, outsideLink(technique)),
+      el('dt', { text: 'Record needed' }), el('dd', { class: 'mono', text: producer ? `${producer.source} ${producer.operation}${producer.mode === 'prefix' ? '*' : ''}` : 'No source produces it' }),
+      el('dt', { text: 'Fields needed' }), el('dd', { class: 'mono', text: build.required_fields.join(', ') || 'None listed' }),
+      el('dt', { text: 'Note' }), el('dd', { text: build.note })));
+}
+
+function coverageTacticBlock(tactic, framework) {
   const detections = Array.isArray(tactic.detections) ? tactic.detections : [];
   const label = COVERAGE_STATE_LABELS[tactic.state] || tactic.state;
   const detailChildren = [];
@@ -10340,16 +10891,20 @@ function coverageTacticBlock(tactic) {
       text: `Telemetry sources: ${telemetry.map((source) => `${source.source} (${source.fields.join(', ')})`).join('; ')}`,
     }));
   }
-  const detail = el('div', { class: 'coverage-detail', hidden: 'hidden' }, detailChildren);
+  if (tactic.buildability) detailChildren.push(buildabilityBlock(tactic.buildability));
+  const key = `tactic-${framework}-${tactic.tactic.id}`;
+  const shown = openFolds.get(key) === true;
+  const detail = el('div', { id: `${key}-detail`, class: 'coverage-detail', hidden: shown ? undefined : 'hidden' }, detailChildren);
   let toggle;
   const onClick = () => {
     const opening = detail.hidden;
     detail.hidden = !opening;
+    openFolds.set(key, opening);
     toggle.setAttribute('aria-expanded', String(opening));
   };
   toggle = el('button', {
-    class: 'coverage-tactic-button', type: 'button', 'aria-expanded': 'false',
-    title: 'Show detections, cases and telemetry for this tactic',
+    id: key, class: 'coverage-tactic-button', type: 'button', 'aria-expanded': String(shown), 'aria-controls': `${key}-detail`,
+    title: 'Show detections, cases and what is missing for this tactic',
     onclick: onClick,
   },
   el('span', { class: 'row-title', text: `${tactic.tactic.id} - ${tactic.tactic.name}` }),
@@ -10360,7 +10915,7 @@ function coverageTacticBlock(tactic) {
   },
   el('div', { class: 'row' },
     el('div', { class: 'row-main' }, toggle),
-    el('div', { class: 'row-actions' }, el('span', { class: 'pill', text: label })),
+    el('div', { class: 'row-actions' }, el('span', { class: `pill ${tactic.state === 'observed_and_detected' ? 'ok' : ''}`, text: label })),
   ),
   detail,
   );
@@ -10371,26 +10926,23 @@ function coverageFrameworkSection(view) {
   const counts = view.counts || {};
   const detected = Array.isArray(view.observed_and_detected_tactics) ? view.observed_and_detected_tactics : [];
   const observedCount = counts.observed_and_detected || 0;
-  const minimum = view.minimum_target === null || view.minimum_target === undefined
-    ? null
-    : `Target: ${view.minimum_target} of ${view.tactic_count} tactics (${observedCount >= view.minimum_target ? 'met' : 'not met'})`;
   const headerMeta = `${observedCount} of ${view.tactic_count} tactics observed and detected`;
-  const summary = el('div', {},
-    minimum ? el('p', { class: 'row-sub', text: minimum }) : null,
-    el('p', { class: 'row-sub', text: `Observed and detected: ${observedCount} · Telemetry available: ${counts.telemetry_present_no_detection || 0} · No telemetry: ${counts.not_observable_in_lab || 0} · No detections yet: ${counts.no_evidence_yet || 0}` }),
-    el('p', { class: 'row-sub', text: `Detected tactics: ${detected.length ? detected.join(', ') : 'none'}` }),
+  const summary = el('div', { class: 'coverage-summary' },
+    el('p', { class: 'row-sub', text: Object.entries(COVERAGE_STATE_LABELS).map(([key, label]) => `${label}: ${counts[key] || 0}`).join(' · ') }),
+    el('p', { class: 'row-sub', text: `Detected tactics now: ${detected.length ? detected.join(', ') : 'none'}` }),
+    view.current_visibility ? el('p', { class: 'row-sub', text: `Sources its rules use. Visible now: ${view.current_visibility.fresh_sources.join(', ') || 'none'}. Out of date: ${view.current_visibility.stale_sources.join(', ') || 'none'}. Not confirmed: ${view.current_visibility.unknown_sources.join(', ') || 'none'}.` }) : null,
   );
-  const tacticBlocks = (Array.isArray(view.tactics) ? view.tactics : []).map(coverageTacticBlock);
+  const tacticBlocks = (Array.isArray(view.tactics) ? view.tactics : []).map((tactic) => coverageTacticBlock(tactic, view.framework));
   const unresolved = Array.isArray(view.unresolved_proposals) ? view.unresolved_proposals : [];
   const unlinked = Array.isArray(view.unlinked_mappings) ? view.unlinked_mappings : [];
   const gapBlocks = [];
   if (unresolved.length) {
     gapBlocks.push(el('p', { class: 'row-title', text: `Unconfirmed mappings (not counted): ${unresolved.length}` }));
-    for (const item of unresolved) gapBlocks.push(el('p', { class: 'row-sub', text: `${item.behavior_id}: ${plainText(item.mapping.reason)}` }));
+    for (const item of unresolved) gapBlocks.push(gapLine(item, `${item.mapping.proposed_technique_id} for ${item.mapping.proposed_tactic_id}`, item.mapping.reason));
   }
   if (unlinked.length) {
     gapBlocks.push(el('p', { class: 'row-title', text: `Mappings without a verified case (not counted): ${unlinked.length}` }));
-    for (const item of unlinked) gapBlocks.push(el('p', { class: 'row-sub', text: `${item.behavior_id}: ${plainText(item.reason)}` }));
+    for (const item of unlinked) gapBlocks.push(gapLine(item, `${item.mapping.primary_technique.id} for ${item.mapping.tactic.id}`, item.reason));
   }
   const pins = el('div', { class: 'coverage-pins' },
     el('p', { class: 'row-sub', text: `Catalog: ${catalog.name} ${catalog.release} (${catalog.format}) - ${catalog.tactic_count} tactics, ${catalog.technique_count} techniques` }),
@@ -10399,32 +10951,211 @@ function coverageFrameworkSection(view) {
     el('p', { class: 'row-sub', text: catalog.notice }),
   );
   return section(`${catalog.name || view.framework} ${catalog.release || ''}`, headerMeta,
-    [summary, ...tacticBlocks, ...gapBlocks, pins]);
+    [summary, ...tacticBlocks, gapBlocks.length ? el('div', { class: 'coverage-summary' }, gapBlocks) : null, rulesBlock(view), pins]);
+}
+
+function gapLine(item, what, reason) {
+  return el('p', { class: 'row-sub', text: `${what}: ${plainText(reason)}. Activity ${item.behavior_id}.${item.rule_id ? ` Rule ${item.rule_id}, version ${item.rule_revision || 'not reported'}.` : ''}` });
+}
+
+// Rules that exist. Kept apart from every count of what was seen.
+function rulesBlock(view) {
+  const built = view.implemented_capability;
+  if (!built) return null;
+  return el('div', { class: 'coverage-summary' }, fold(`rules-${view.framework}`, `Rules built (${built.reviewed_single_record_detectors + built.reviewed_sequence_rules})`, [
+    el('p', { class: 'row-line', text: `${built.reviewed_single_record_detectors} look at one record. ${built.reviewed_sequence_rules} ${built.reviewed_sequence_rules === 1 ? 'connects' : 'connect'} several records. ${built.note}` }),
+    built.sequence_rules.map((rule) => el('dl', { class: 'facts' },
+      el('dt', { text: 'Rule' }), el('dd', { class: 'mono', text: `${rule.rule_id}, version ${rule.rule_revision}` }),
+      el('dt', { text: 'Technique' }), el('dd', { text: `${rule.technique_id}, tactic ${rule.tactic_id}` }),
+      el('dt', { text: 'Sources' }), el('dd', { text: rule.sources.join(', ') }),
+      el('dt', { text: 'Looks for' }), el('dd', { text: rule.summary }),
+      el('dt', { text: 'Leaves alone' }), el('dd', { text: rule.contrasting_example })))]));
+}
+
+const HISTORY_MOST = 100;
+
+// Coverage history is read from the lab's newest saved versions, and only the other answer
+// says when there are more of those. Without it, older versions may be missing.
+function historyCut(coverage, read) {
+  return !read || read.history_page.truncated || coverage.coverage_history.length >= HISTORY_MOST;
+}
+
+// One entry per sequence that ever had a supported technique, newest version first.
+// A withdrawal can be read before it is saved, for example after another release was
+// running. The sequence's own state then decides, not its last saved version.
+function receiptGroups(coverage, read) {
+  const groups = new Map();
+  for (const entry of coverage.coverage_history || []) {
+    const key = `${entry.framework}|${entry.tactic_id}|${entry.sequence_id}`;
+    groups.set(key, [...(groups.get(key) || []), entry]);
+  }
+  return [...groups.values()].map((entries) => {
+    const list = [...entries].sort((a, b) => b.revision - a.revision);
+    const sequence = read ? read.sequences.find((entry) => entry.sequence_id === list[0].sequence_id) || null : null;
+    const unsaved = Boolean(sequence && sequence.pending_sync && sequence.state !== list[0].state);
+    const state = unsaved ? sequence.state : list[0].state;
+    return { ...list[0], state, unsaved, sequence, entries: list, ended: state !== 'correlated', past: everCounted(list, historyCut(coverage, read)) };
+  }).sort((a, b) => Number(b.ended) - Number(a.ended));
+}
+
+function coverageOverview(coverage, read) {
+  const groups = Array.isArray(coverage.coverage_history) ? receiptGroups(coverage, read) : null;
+  return section('At a glance', null, coverage.views.map((view) => {
+    const now = view.counts.observed_and_detected;
+    const { minimum_target: target, implemented_capability: built } = view;
+    const ended = groups ? groups.filter((group) => group.framework === view.framework && group.ended) : null;
+    const past = ended ? [['counted', 'had counted'], ['never', 'never counted'], ['unknown', 'unknown']].map(([kind, words]) => [ended.filter((group) => group.past.kind === kind).length, words]).filter(([count]) => count).map((part) => part.join(' ')).join(', ') : '';
+    const fact = (name, value, note) => el('div', { class: 'glance-fact', dataset: { fact: name } }, el('dt', { text: name }), el('dd', {}, el('strong', { text: value }), el('span', { class: 'row-sub', text: note })));
+    return el('div', { class: 'glance', dataset: { framework: view.framework } }, el('h3', { text: `${FRAMEWORK_NAMES[view.framework] || view.framework} ${view.catalog ? view.catalog.release : ''}` }),
+      el('dl', {},
+        fact('Detected now', `${now} of ${view.tactic_count} tactics`, target === null || target === undefined ? 'No target is set.' : now >= target ? `Target of ${target} met.` : `Target is ${target}. ${target - now} more needed.`),
+        fact('Withdrawn', ended === null ? 'Not reported' : String(ended.length), ended === null ? 'This answer has no history.' : past ? `Not counted now. ${past}.` : historyCut(coverage, read) ? 'None in the newest saved versions.' : 'None in the saved history.'),
+        fact('Rules built', built ? String(built.reviewed_single_record_detectors + built.reviewed_sequence_rules) : 'Not reported', 'A rule is not a detection.')));
+  }));
+}
+
+function changesSection(coverage, read, names) {
+  if (!Array.isArray(coverage.coverage_history)) return section('What changed', 'Unknown', el('p', { class: 'empty', text: 'This answer has no detection history.' }));
+  const groups = receiptGroups(coverage, read);
+  if (!groups.length) return section('What changed', 'No history', el('p', { class: 'empty', text: historyCut(coverage, read) ? 'No detection in the newest saved versions. Older ones are not loaded here.' : 'No detection history yet.' }));
+  return section('What changed', `${groups.filter((group) => group.ended).length} withdrawn`, [groups.map((group) => {
+    const view = coverage.views.find((entry) => entry.framework === group.framework);
+    const tactic = view ? view.tactics.find((entry) => entry.tactic.id === group.tactic_id) : null;
+    const { sequence } = group;
+    // A saved version carries the same facts, for one that isn't on a loaded page.
+    const known = sequence || (read && read.history.find((entry) => entry.sequence_id === group.sequence_id && entry.revision === group.revision)) || null;
+    const stale = sequence && readsDisagree(sequence, coverage);
+    const counted = countedNow(group.sequence_id, coverage);
+    const key = `${group.framework}-${group.tactic_id}-${group.sequence_id}`;
+    return el('div', { class: 'sequence', dataset: { change: group.state } },
+      el('div', { class: 'seq-head' }, el('h3', { text: `${group.tactic_id} ${tactic ? tactic.tactic.name : ''}`.trim() }), el('span', { class: `pill ${group.ended ? 'warn' : counted ? 'ok' : ''}`, text: group.ended ? STATE_WORDS[group.state] : counted ? 'Detected now' : 'Not counted' })),
+      group.ended ? [
+        el('p', { text: `${group.unsaved ? `${STATE_WORDS[group.state]}. This change isn't in the saved versions yet.` : `${STATE_WORDS[group.state]} ${formatTime(group.recorded_at)}.`} It doesn't count now. ${group.past.text}` }),
+        stale ? el('p', { class: 'warn-text', text: UNMATCHED_READS }) : known ? reversalBlock(known, `change-${key}`) : el('p', { class: 'warn-text', text: "The reason couldn't be loaded. Refresh to try again." }),
+      ] : el('p', { text: counted ? 'Its case holds every record it needs.' : group.qualification === 'qualified' ? `Version ${group.revision} counted when it was saved, but coverage doesn't count it now.` : group.reported ? "Its case doesn't hold every record it needs." : 'No case holds these records yet.' }),
+      known ? sequenceLink(group.sequence_id, `change-${key}`) : null,
+      fold(`receipts-${key}`, `Saved versions (${group.entries.length})`, versionList(group.entries, names)));
+  }), historyCut(coverage, read) ? el('p', { class: 'row-note', text: 'This comes from the newest saved versions. Older history may be missing here.' }) : null]);
+}
+
+// "Visible" is the server's own verdict. Records kept from before never make a source visible.
+function visibilityWords(entry) {
+  const failed = entry.last_failure_at && !(Date.parse(entry.last_read_at) >= Date.parse(entry.last_failure_at));
+  if (entry.currently_visible && entry.state === 'fresh') return readLimits(entry).kind === 'missing' ? ['Visible in part', 'warn'] : ['Visible now', 'ok'];
+  if (entry.state === 'stale') return [failed ? 'Out of date, last try failed' : 'Out of date', 'warn'];
+  if (failed) return ['Last try failed', 'warn'];
+  return ['Not confirmed', 'warn'];
+}
+
+// No stored records is not the same as no activity, and the reason differs.
+function storedWords(entry) {
+  const count = entry.historical_observed_records;
+  if (count) return `${count} ${count === 1 ? 'record' : 'records'} kept from earlier reads.`;
+  const { kind } = readLimits(entry);
+  return `No records stored. ${{ '': 'No good read is recorded, so activity is unknown.', missing: "A log was unavailable, so this doesn't show that nothing happened.",
+    partial: "The last good read leaves things out, so this doesn't show that nothing happened." }[kind] || "The last good read worked. Anything it didn't report isn't known here."}`;
+}
+
+function coverageSources(coverage) {
+  const list = coverage.source_visibility;
+  if (!Array.isArray(list)) return section('Sources', 'Unknown', el('p', { class: 'empty', text: "This answer doesn't say which sources are visible." }));
+  if (!list.length) return section('Sources', 'None', el('p', { class: 'empty', text: 'No sources are set up.' }));
+  const visible = list.filter((entry) => entry.currently_visible && entry.state === 'fresh');
+  const minutes = Math.round(list[0].stale_after_seconds / 60);
+  return section('Sources', `${visible.length} of ${list.length} visible now`, [
+    el('p', { class: 'row-note', text: `${coverage.visibility_note || ''} A source counts as visible for ${minutes} minutes after a good read. Visible doesn't mean complete.`.trim() }),
+    [...list].sort((a, b) => Number(visible.includes(b)) - Number(visible.includes(a))).map((entry) => {
+      const [word, tone] = visibilityWords(entry);
+      return el('div', { class: 'row source-row', dataset: { source: entry.source } }, el('div', { class: 'row-main' },
+        el('p', { class: 'row-title', text: entry.source }),
+        el('p', { class: 'row-line', text: `Last good read: ${entry.last_read_at ? whenAgo(entry.last_read_at) : 'none recorded'}.` }),
+        entry.last_failure_at ? el('p', { class: 'row-line', text: `Last failed try: ${whenAgo(entry.last_failure_at)}, because ${FAILURE_WORDS[entry.last_failure_reason] || "of a reason this page doesn't know"}.` }) : null,
+        el('p', { class: 'row-sub', text: storedWords(entry) }),
+        limitsList(entry)),
+      el('div', { class: 'row-actions' }, el('span', { class: `pill ${tone}`, text: word })));
+    })]);
+}
+
+function connectedList(read, coverage, names, linked = null) {
+  if (!read) return section('Connected records', 'Unknown', el('p', { class: 'empty', text: "Connected records couldn't be loaded. Refresh to try again." }));
+  const { controlled_example_records_excluded: examples, fixture_or_replay_records_excluded: replays } = read.observation_scope;
+  const { total } = read.page;
+  const shown = read.sequences.length;
+  const card = (sequence) => sequenceCard(sequence, { read, coverage, names });
+  // The totals cover every page, so a withdrawal further down is still announced.
+  const ended = read.counts.withdrawn - read.sequences.filter((sequence) => sequence.state === 'withdrawn').length;
+  const further = ended > 0 ? ` ${ended} of them ${ended === 1 ? 'is' : 'are'} withdrawn.` : '';
+  return section('Connected records', read.more ? `${shown} of ${total} loaded` : `${shown} found`, [
+    el('p', { class: 'row-note', text: `Records that name the same request, agent, work item or payment. Left out: ${examples} controlled ${examples === 1 ? 'example' : 'examples'} and ${replays} demo or replay ${replays === 1 ? 'record' : 'records'}.` }),
+    linked && !holds(read, linked.sequence_id) ? [el('p', { class: 'row-note', text: 'From the link you opened:' }), card(linked)] : null,
+    // Sorted within each page, so loading more never moves what is already being read.
+    shown ? read.pages.map((page) => byStanding(page, coverage).map(card)) : el('p', { class: 'empty', text: 'No connected records yet.' }),
+    read.more ? el('div', { class: 'inline-form' },
+      el('p', { class: read.broken ? 'warn-text' : 'row-sub', role: 'status', text: read.broken ? `The next ones couldn't be loaded. ${Math.max(total - shown, 0)} not shown.${further}` : `${total - shown} more.${further}` }),
+      el('button', { id: 'connected-more', class: 'button secondary', type: 'button', text: read.broken ? 'Try again' : `Show ${Math.min(SEQUENCE_PAGE, total - shown)} more`,
+        onclick: (event) => { event.currentTarget.disabled = true; Object.assign(state.connectedList, { pages: read.pages.length + 1, grew: true }); void rerender(); } })) : null]);
+}
+
+// A detection that counted when saved but doesn't count now may have an unsaved change.
+// Those, and one opened from a link, are looked up even when their page isn't loaded.
+function sequencesToFind(coverage, read, pinned) {
+  const groups = coverage && Array.isArray(coverage.coverage_history) ? coverage.coverage_history : [];
+  const changed = groups.filter((entry) => entry.current && entry.state === 'correlated' && entry.qualification !== 'unqualified' && !countedNow(entry.sequence_id, coverage)).map((entry) => entry.sequence_id);
+  return [...new Set([...(pinned ? [pinned] : []), ...changed])].filter((id) => !holds(read, id));
 }
 
 async function renderCoverageView(token) {
-  const result = await api('/api/v1/coverage');
+  const { sequence: wanted } = parseHash();
+  // Refresh keeps the pages already loaded. Coming back from another page starts again.
+  if (!state.connectedList || !document.querySelector('#view .coverage')) state.connectedList = { pages: 1, pinned: null, grew: false };
+  const list = state.connectedList;
+  if (wanted) list.pinned = wanted;
+  const [result, read, membersResult] = await Promise.all([quietRead('/api/v1/coverage'),
+    readSequences({ limit: SEQUENCE_PAGE, enough: (so) => so.pages.length >= list.pages }), quietRead('/api/v1/members')]);
   if (token !== state.renderToken) return null;
+  // The session ended. This read shows the sign-in page.
+  if (result.status === 401) { await api('/api/v1/coverage'); return null; }
+  const data = coverageOf(result);
+  const find = read && read.more ? sequencesToFind(data, read, list.pinned) : [];
+  const search = find.length ? await readSequences({ enough: (so) => find.every((id) => holds(so, id)) }) : null;
+  if (token !== state.renderToken) return null;
+  const extra = search ? search.sequences.filter((sequence) => find.includes(sequence.sequence_id)) : [];
+  const known = read ? { ...read, sequences: [...read.sequences, ...extra] } : null;
+  const linked = extra.find((sequence) => sequence.sequence_id === list.pinned) || null;
+  const searched = Boolean(read) && (find.length ? Boolean(search) && !search.broken : !read.broken);
+  const names = membersResult.ok && membersResult.data && Array.isArray(membersResult.data.members)
+    ? Object.fromEntries(membersResult.data.members.map((member) => [member.principal_id, member.display_name])) : {};
   const heading = el('div', { class: 'heading' },
-    el('p', { class: 'eyebrow', text: 'Coverage' }),
     el('h1', { text: 'Detection coverage' }),
-    el('p', { text: 'Detections and available telemetry by MITRE ATT&CK and ATLAS tactic.' }),
+    el('p', { text: 'What ARES detects now, what was withdrawn, and which sources it can see.' }),
   );
-  if (!result.ok || !result.data) {
-    return el('div', { class: 'stack' }, heading,
-      section('Coverage', 'Unavailable', el('p', { class: 'empty', text: errorMessage(result, 'Coverage could not be loaded.') })));
+  const show = (...body) => ({ failed: !data, node: el('div', { class: 'stack coverage' }, heading, body),
+    late: () => {
+      if (list.grew) {
+        list.grew = false;
+        const next = read && read.pages.length >= list.pages ? byStanding(read.pages.at(-1), data)[0] : null;
+        if (next) showSequence(next.sequence_id);
+      }
+      if (!wanted) return;
+      savePlace({}, '#/coverage');
+      if (!showSequence(wanted)) setNotice(searched ? "Those connected records aren't in this list any more." : "Those connected records couldn't be loaded. Refresh to try again.", 'info');
+    } });
+  // Old coverage could pass for current coverage, so a failed read shows none.
+  if (!data) {
+    state.loadedAt = null;
+    return show(section('Coverage', 'Unavailable', el('p', { class: 'empty', text: `${errorMessage(result, "Coverage couldn't be loaded.")} Nothing here is a count of zero. Refresh to try again.` })),
+      connectedList(read, null, names, linked));
   }
-  const data = result.data;
   const basis = COVERAGE_BASIS_LABELS[data.evidence_basis] || data.evidence_basis;
   const scope = data.observation_scope;
   const scopeText = scope
-    ? ` Records analyzed: ${scope.normal_ingress_records}. Excluded: ${scope.fixture_records_excluded} demo, ${scope.legacy_simulation_replay_records_excluded} simulation replay.`
+    ? ` Records analyzed: ${scope.normal_ingress_records}. Left out: ${scope.fixture_records_excluded} demo, ${scope.legacy_simulation_replay_records_excluded} simulation replay, ${scope.controlled_example_records_excluded || 0} controlled example.`
     : '';
-  const views = Array.isArray(data.views) ? data.views : [];
-  return el('div', { class: 'stack' }, heading,
-    el('p', { class: 'notice', text: `Source: ${basis}.${scopeText} A tactic counts as detected when a detection is linked to a case.` }),
-    views.map((view) => coverageFrameworkSection(view)),
-  );
+  return show(
+    el('p', { class: 'notice', text: `Source: ${basis}.${scopeText} A tactic counts only when its detection is linked to a case. Tests run outside this lab are never counted here.` }),
+    known && known.sequences.some((sequence) => readsDisagree(sequence, data)) ? el('p', { class: 'notice warn', text: UNMATCHED_READS }) : null,
+    coverageOverview(data, known), changesSection(data, known, names), coverageSources(data), connectedList(read, data, names, linked),
+    data.views.map((view) => coverageFrameworkSection(view)));
 }
 
 function markLoaded(failed) {

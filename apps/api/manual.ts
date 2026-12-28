@@ -45,6 +45,11 @@ import {
 import type { Intervene } from '../../packages/p10/intervene.js';
 import type { Inquiries } from '../../packages/p06/inquiries.js';
 import type { InvoiceObservation } from '../../packages/contracts/p03.js';
+import {
+  P19ControlledExampleAck, P19ControlledExampleInput, P19ReconciliationRead,
+  P19SequenceSyncAck, P19SequenceSyncInput, P19SequencesQuery, P19SequencesRead, P19SignalsRead,
+} from '../../packages/contracts/p19.js';
+import { P19Service } from '../../packages/p19/service.js';
 
 const params = Type.Object({ id: Id }, { additionalProperties: false });
 const CaseChange = Type.Union([ResolveCase, AttachEvidence]);
@@ -509,6 +514,23 @@ export function manualApi(
     { schema: { params: grantParams, body: HandoffAckInput, response: { 200: HandoffV1View } } },
     async (req) => handoffV1View(
       await needIntervene().acknowledgeHandoff(identity, req.params.id, req.body)));
+  // ---------- P19: predicate reconciliation, trace findings, controlled examples ----------
+  const p19 = new P19Service(store);
+  app.get('/api/v1/p19/reconciliation',
+    { schema: { response: { 200: P19ReconciliationRead } } },
+    () => p19.reconciliation(identity));
+  app.get('/api/v1/p19/signals',
+    { schema: { response: { 200: P19SignalsRead } } },
+    () => p19.signals(identity));
+  app.post<{ Body: P19ControlledExampleInput }>('/api/v1/p19/controlled-examples',
+    { schema: { body: P19ControlledExampleInput, response: { 200: P19ControlledExampleAck } } },
+    (req) => p19.recordControlledExample(identity, req.body));
+  app.get<{ Querystring: P19SequencesQuery }>('/api/v1/p19/sequences',
+    { schema: { querystring: P19SequencesQuery, response: { 200: P19SequencesRead } } },
+    (req) => p19.sequences(identity, req.query));
+  app.post<{ Body: P19SequenceSyncInput }>('/api/v1/p19/sequences/sync',
+    { schema: { body: P19SequenceSyncInput, response: { 200: P19SequenceSyncAck } } },
+    (req) => p19.syncSequences(identity, req.body));
   return {
     inject: (options: string | InjectOptions) => app.inject(options),
     close: () => app.close(),

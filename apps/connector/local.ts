@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Value } from '@sinclair/typebox/value';
 import {
-  ConnectorAck, ConnectorSourceFailure, ConnectorSourceFailureAck, ConnectorSourceReadAck,
-  ConnectorUpload, isUtc,
+  CollectorNoticeList, ConnectorAck, ConnectorSourceFailure, ConnectorSourceFailureAck,
+  ConnectorSourceReadAck, ConnectorUpload, isUtc,
 } from '../../packages/contracts/v1.js';
 import {
   ConnectorWorkResponse, WorkBeginInput, WorkBeginResponse, WorkReceiptAck, type ConnectorReceipt,
@@ -136,9 +136,12 @@ async function connector(stateDirectory: string, token: string, destination: Req
         uploading = false;
       }
     },
-    async reportRead(source: string, signal?: AbortSignal) {
+    async reportRead(source: string, acknowledged?: readonly string[], signal?: AbortSignal) {
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(source)) throw new Error('Invalid source identifier');
-      const result = await call('POST', sourceReadPath, { v: '1.0' }, signal);
+      const notices = [...new Set(acknowledged ?? [])];
+      if (!Value.Check(CollectorNoticeList, notices)) throw new Error('Invalid collector notice');
+      const body = notices.length > 0 ? { v: '1.0', acknowledged: notices } : { v: '1.0' };
+      const result = await call('POST', sourceReadPath, body, signal);
       if (!Value.Check(ConnectorSourceReadAck, result) || result.source !== source || !isUtc(result.read_at))
         throw new Error('Invalid source read acknowledgment');
       return result;

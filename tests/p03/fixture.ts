@@ -443,6 +443,17 @@ export class ErpFixture {
       if (!user) return sendJson(res, 401, { exc_type: 'AuthenticationError' });
       return sendJson(res, 200, { message: user.id });
     }
+    if (method === 'GET' && url.pathname === '/api/resource/Purchase%20Invoice') {
+      if (!user) return sendJson(res, 401, { exc_type: 'AuthenticationError' });
+      if (!user.canRead) return sendJson(res, 403, { exc_type: 'PermissionError' });
+      const start = Number.parseInt(url.searchParams.get('limit_start') ?? '0', 10);
+      const length = Number.parseInt(url.searchParams.get('limit_page_length') ?? '20', 10);
+      const ordered = [...this.docs.values()].sort((left, right) =>
+        left.modified === right.modified ? left.name.localeCompare(right.name) : left.modified.localeCompare(right.modified));
+      const page = ordered.slice(Number.isFinite(start) && start > 0 ? start : 0,
+        (Number.isFinite(start) && start > 0 ? start : 0) + (Number.isFinite(length) && length > 0 ? length : 20));
+      return sendJson(res, 200, { data: page.map((doc) => structuredClone(doc)) });
+    }
     if (method === 'GET' && url.pathname.startsWith('/api/resource/Purchase%20Invoice/')) {
       if (!user) return sendJson(res, 401, { exc_type: 'AuthenticationError' });
       if (!user.canRead) return sendJson(res, 403, { exc_type: 'PermissionError' });

@@ -4,6 +4,9 @@ import type { Pool, PoolClient } from 'pg';
 import { Value } from '@sinclair/typebox/value';
 import { isInvoiceObservation, isNativeObservation, isUtc, SourceRecord, type AttachEvidence, type ConnectorUpload, type ConnectorAck, type CaseRead, type CaseSnapshot, type EvidenceQuery, type Observation, type OpenCase,
   type ResolveCase } from '../contracts/v1.js';
+import {
+  p19AutoManaged, p19SequenceRelevantSource, runP19SequenceSync, P19_AUTO_SYNC_RECORDED_BY,
+} from '../p19/lifecycle.js';
 
 export class Rejection extends Error {
   constructor(readonly status: number, readonly code: string) { super(code); }
@@ -83,7 +86,7 @@ async function connectorScope(db: PoolClient, scope: ConnectorScope, exclusive: 
   if (!allowed.rowCount) throw new Rejection(403, 'connector_scope');
 }
 
-function validSource(input: unknown): asserts input is SourceRecord {
+export function validSource(input: unknown): asserts input is SourceRecord {
   if (!Value.Check(SourceRecord, input) || !isUtc(input.occurred_at) ||
     ((input.actor === null) !== (input.actor_kind === 'unknown'))) {
     throw new Rejection(422, 'invalid_source_record');
@@ -164,6 +167,19 @@ export class Store {
           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (lab_id, connector_id, org_id, source)
           DO UPDATE SET cursor=EXCLUDED.cursor, ref=EXCLUDED.ref`, [...key, cursor, observation.ref]);
       }
+      // Normal connector ingress drives the sequence lifecycle synchronously in
+      // the same transaction, so an accepted native record never needs a
+      // manual sync driver. Replayed deliveries and sources outside the
+      // sequence evaluator cannot change a sequence and are skipped.
+      if (!duplicate && cursor !== previous && isNativeObservation(observation) &&
+          p19SequenceRelevantSource(record.subject.source)) {
+        await db.query('SELECT id FROM labs WHERE id=$1 FOR NO KEY UPDATE', [scope.labId]);
+        await runP19SequenceSync(db, {
+          labId: scope.labId,
+          recordedBy: P19_AUTO_SYNC_RECORDED_BY,
+          attach: { kind: 'case_owner' },
+        });
+      }
       return { v: '1.0', accepted_cursor: cursor, observation, duplicate };
     });
   }
@@ -186,6 +202,23 @@ export class Store {
     return transaction(this.pool, async (db) =>
       ({ v: '1.0', lab_id: actor.labId, principal_id: actor.principalId,
         role: await this.role(db, actor), defender_mode: 'manual' }));
+  }
+
+  // P19 read/write transaction runners. Store owns membership enforcement and
+  // transaction boundaries; the P19 service owns its own queries.
+  async p19Read<T>(actor: Member, run: (db: PoolClient) => Promise<T>): Promise<T> {
+    return transaction(this.pool, async (db) => {
+      await this.role(db, actor);
+      return run(db);
+    });
+  }
+
+  async p19Write<T>(actor: Member, run: (db: PoolClient) => Promise<T>): Promise<T> {
+    return transaction(this.pool, async (db) => {
+      await this.role(db, actor, true);
+      await db.query('SELECT id FROM labs WHERE id=$1 FOR NO KEY UPDATE', [actor.labId]);
+      return run(db);
+    });
   }
 
   async observation(actor: Member, ref: string) {
@@ -326,6 +359,19 @@ export class Store {
       const view = snapshot(row, attached);
       await db.query(`INSERT INTO case_changes(lab_id,principal_id,request_id,case_id,revision,change,snapshot)
         VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...key, row.case_id, row.revision, record, view]);
+      // Labs fed by normal connector ingress keep their sequence revisions and
+      // case linkages current automatically. Opening or attaching evidence can
+      // link a correlated sequence; the lifecycle appends a revision and
+      // attaches only missing contributing refs to the case just changed,
+      // under the authenticated member who made the change. Resolves and
+      // replay receipts never trigger writes.
+      if ((!('kind' in body) || body.kind === 'attach') && await p19AutoManaged(db, actor.labId)) {
+        await runP19SequenceSync(db, {
+          labId: actor.labId,
+          recordedBy: actor.principalId,
+          attach: { kind: 'case', caseId: row.case_id, principal: actor },
+        });
+      }
       return view;
     });
   }

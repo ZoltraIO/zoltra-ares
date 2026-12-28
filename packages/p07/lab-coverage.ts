@@ -5,11 +5,20 @@ import {
   type CaseRead, type Observation,
 } from '../contracts/v1.js';
 import {
+  type CoverageBuildabilityLink, type CoverageBuildabilityLinkState,
   type CoverageCounts, type CoverageDetection, type CoverageObservationScope, type CoverageRead,
-  type CoverageState, type CoverageTechniqueCasesRead, type CoverageTechniqueQuery,
-  type CoverageUnlinkedMapping, type CoverageUnlinkedReason, type CoverageUnresolvedProposal,
-  type FrameworkCoverageView, type TacticCoverageView,
+  type CoverageSequenceRuleView, type CoverageState, type CoverageTechniqueCasesRead,
+  type CoverageTechniqueQuery, type CoverageUnlinkedMapping, type CoverageUnlinkedReason,
+  type CoverageUnresolvedProposal, type FrameworkCoverageView, type TacticBuildability,
+  type TacticCoverageView,
 } from '../contracts/p07-coverage.js';
+import {
+  collectSequenceCoverage, frameworkVisibility, implementedCapabilityFor, LAB_SEQUENCE_RULES,
+  loadCoverageSourceVisibility, loadCoverageStaleAfterSeconds, toLoadedObservations,
+  validateSequenceRules,
+} from './lab-coverage-sequence.js';
+import { evaluateP19Sequences } from '../p19/sequences.js';
+import { isNativeObservationRecord } from '../p19/validators.js';
 import type {
   BehaviorMappingRead, Framework, MappingProposal, ObservedBehaviorFixture,
   ObservedEvidence, ResolvedFrameworkMapping,
@@ -23,6 +32,10 @@ import {
   objectRef, pinnedCatalogViews, resolveProposal, techniqueRef,
 } from './mappings.js';
 import { observedFieldsFor } from './coverage.js';
+import {
+  buildabilityFor, isDeployedOperation, producerMatches, validateBuildability,
+  type TacticBuildabilitySpec,
+} from './buildability.js';
 
 const frameworks: readonly Framework[] = ['attack-enterprise', 'atlas'];
 const tacticsFor: Record<Framework, readonly CatalogTactic[]> = {
@@ -443,6 +456,7 @@ type LabCoverageOptions = {
   detectors?: readonly LabDetector[];
   telemetry?: readonly LabTelemetryEntry[];
   notObservable?: readonly LabNotObservableEntry[];
+  sequenceRules?: readonly CoverageSequenceRuleView[];
 };
 
 type LabObservationSet = {
@@ -463,14 +477,31 @@ async function loadLabObservations(pool: Pool, labId: string): Promise<LabObserv
   const observations: Observation[] = [];
   let fixtureExcluded = 0;
   let legacyReplayExcluded = 0;
+  let controlledExcluded = 0;
   for (const row of rows) {
     if (row.record.record_kind === 'simulated_episode_source') {
       if (row.provenance === null || row.provenance === undefined) fixtureExcluded += 1;
       else legacyReplayExcluded += 1;
       continue;
     }
+    if (row.provenance !== null && row.provenance !== undefined &&
+        typeof row.provenance === 'object' && !Array.isArray(row.provenance) &&
+        (row.provenance as { kind?: unknown }).kind === 'p19_controlled_example') {
+      controlledExcluded += 1;
+      continue;
+    }
+    const receivedAt = row.received_at.toISOString();
+    if (row.record.record_kind === 'native_observation') {
+      // A native row's ref is a uuid column value and received_at is an ISO
+      // timestamp; one record check covers the Observation union.
+      if (!isNativeObservationRecord(row.record)) continue;
+      observations.push({
+        ...row.record, ref: row.ref, received_at: receivedAt,
+      } as unknown as Observation);
+      continue;
+    }
     const observation = {
-      ...row.record, ref: row.ref, received_at: row.received_at.toISOString(),
+      ...row.record, ref: row.ref, received_at: receivedAt,
     } as unknown as Observation;
     if (!Value.Check(ObservationSchema, observation)) continue;
     observations.push(observation);
@@ -481,6 +512,7 @@ async function loadLabObservations(pool: Pool, labId: string): Promise<LabObserv
       normal_ingress_records: observations.length,
       fixture_records_excluded: fixtureExcluded,
       legacy_simulation_replay_records_excluded: legacyReplayExcluded,
+      ...(controlledExcluded > 0 ? { controlled_example_records_excluded: controlledExcluded } : {}),
     },
   };
 }
@@ -504,19 +536,24 @@ export class LabFrameworkCoverage {
   private readonly detectors: readonly LabDetector[];
   private readonly telemetry: readonly LabTelemetryEntry[];
   private readonly notObservable: readonly LabNotObservableEntry[];
+  private readonly sequenceRules: readonly CoverageSequenceRuleView[];
 
   constructor(options: LabCoverageOptions) {
     if (!Value.Check(Id, options.labId)) throw new Error('invalid_lab_coverage_config');
     const detectors = options.detectors ?? LAB_DETECTORS;
     const telemetry = options.telemetry ?? LAB_TELEMETRY;
     const notObservable = options.notObservable ?? LAB_NOT_OBSERVABLE;
+    const sequenceRules = options.sequenceRules ?? LAB_SEQUENCE_RULES;
     validateDetectors(detectors);
     validateObservability(telemetry, notObservable);
+    validateSequenceRules(sequenceRules);
+    validateBuildability();
     this.pool = options.pool;
     this.labId = options.labId;
     this.detectors = structuredClone([...detectors]);
     this.telemetry = structuredClone([...telemetry]);
     this.notObservable = structuredClone([...notObservable]);
+    this.sequenceRules = structuredClone([...sequenceRules]);
   }
 
   private async requireMember(actor: Member): Promise<void> {
@@ -527,9 +564,12 @@ export class LabFrameworkCoverage {
     if (actor.labId !== this.labId) throw new Rejection(404, 'coverage_not_found');
   }
 
-  private behaviorFor(detector: LabDetector, observation: Observation): MatchedBehavior | null {
+  private behaviorFor(
+    detector: LabDetector, observation: Observation,
+    precomputed?: ReadonlyMap<string, string>,
+  ): MatchedBehavior | null {
     if (observation.subject.source !== detector.source) return null;
-    const fields = observedFieldsFor(observation);
+    const fields = precomputed ?? observedFieldsFor(observation);
     if (!detector.match.every((entry) => fields.get(entry.field) === entry.value)) return null;
     const presentFields = detector.observed_fields.filter((name) => fields.has(name));
     if (presentFields.length === 0) return null;
@@ -569,8 +609,95 @@ export class LabFrameworkCoverage {
     return row ?? null;
   }
 
+  private buildabilityForRow(
+    framework: Framework, tacticId: string,
+    observed: readonly { observation: Observation; fields: Map<string, string> }[],
+    matchedCounts: ReadonlyMap<string, number>, resolvedCounts: ReadonlyMap<string, number>,
+    detections: readonly CoverageDetection[],
+  ): TacticBuildability {
+    const spec: TacticBuildabilitySpec = buildabilityFor(framework, tacticId);
+    const technique = techniqueRef(framework, spec.technique_id);
+    if (!technique) throw new Error('Pinned buildability technique is missing');
+    const key = `${framework}:${tacticId}:${spec.technique_id}`;
+    const matchedCount = matchedCounts.get(key) ?? 0;
+    const resolvedCount = resolvedCounts.get(key) ?? 0;
+    const producerSource = spec.producer?.source ?? null;
+    const sourceCount = producerSource === null ? 0
+      : observed.filter((item) => item.observation.subject.source === producerSource).length;
+    const fieldCount = spec.producer === null ? 0
+      : observed.filter((item) =>
+        item.observation.subject.source === spec.producer!.source &&
+        producerMatches(spec.producer, item.observation.operation) &&
+        spec.required_fields.every((name) => item.fields.has(name))).length;
+    const candidateDetectors = this.detectors.filter((detector) =>
+      detector.framework === framework && detector.tactic_id === tacticId &&
+      detector.technique_id === spec.technique_id);
+    const compatibleDetector = candidateDetectors.find((detector) => {
+      if (!spec.producer || detector.source !== spec.producer.source) return false;
+      const operation = detector.match.find((entry) => entry.field === 'operation')?.value;
+      return Boolean(operation && isDeployedOperation(detector.source, operation));
+    });
+    const candidateSequenceRules = this.sequenceRules.filter((rule) =>
+      rule.framework === framework && rule.tactic_id === tacticId &&
+      rule.technique_id === spec.technique_id);
+    const compatibleSequenceRule = candidateSequenceRules.find((rule) =>
+      spec.producer !== null && rule.sources.includes(spec.producer.source));
+    const links: CoverageBuildabilityLinkState[] = [];
+    const add = (link: CoverageBuildabilityLink, present: boolean, detail: string): void => {
+      links.push({ link, present, detail });
+    };
+    add('source', sourceCount > 0,
+      spec.producer === null
+        ? 'No deployed producer source is assigned for this tactic.'
+        : sourceCount > 0
+          ? `Normal ingress contains ${sourceCount} record(s) from source ${spec.producer.source}.`
+          : `No normal ingress observation from source ${spec.producer.source} is stored yet.`);
+    add('required_fields', fieldCount > 0,
+      spec.producer === null
+        ? 'No deployed producer operation is assigned to carry required fields.'
+        : fieldCount > 0
+          ? `Required fields are present on ${fieldCount} normal-ingress record(s) from ${spec.producer.source}.`
+          : `Required fields ${spec.required_fields.join(', ')} have not been observed together on ${spec.producer.operation} records yet.`);
+    add('rule', compatibleDetector !== undefined || compatibleSequenceRule !== undefined,
+      compatibleDetector !== undefined
+        ? `Reviewed detector ${compatibleDetector.behavior_id} targets this technique and tactic with a deployed operation predicate.`
+        : compatibleSequenceRule !== undefined
+          ? `Reviewed sequence rule ${compatibleSequenceRule.rule_id} revision ${compatibleSequenceRule.rule_revision} targets this technique and tactic over normal-ingress observations from ${compatibleSequenceRule.sources.join(', ')}.`
+          : candidateDetectors.length > 0
+            ? `No reviewed detector with a source-backed predicate matches the deployed ${spec.producer ? spec.producer.source + ' ' + spec.producer.operation : 'source'} producer for this technique and tactic; existing predicates are unreconciled.`
+            : `No reviewed detector targets this technique and tactic with a source-backed predicate for the deployed ${spec.producer ? spec.producer.source + ' ' + spec.producer.operation : 'source'} producer.`);
+    add('occurrence', matchedCount > 0,
+      matchedCount > 0
+        ? `${matchedCount} normal-ingress observation or sequence match(es) recorded for a compatible reviewed rule.`
+        : 'No normal-ingress observation has matched a compatible reviewed rule for this tactic yet.');
+    add('supported_mapping', resolvedCount > 0,
+      resolvedCount > 0
+        ? `${resolvedCount} resolved mapping(s) recorded through the pinned catalog and reviewed support rule.`
+        : 'No mapping for this technique and tactic has resolved through the pinned catalog and reviewed support rule yet.');
+    add('case', detections.length > 0,
+      detections.length > 0
+        ? `${detections.length} detection(s) link a persisted investigation case.`
+        : 'No detected observation for this tactic links a persisted investigation case yet.');
+    const missing = links.filter((link) => !link.present).map((link) => link.link);
+    return {
+      candidate_technique: technique,
+      producer: spec.producer ? { ...spec.producer } : null,
+      required_fields: [...spec.required_fields],
+      note: spec.note,
+      links,
+      missing_links: missing,
+      next_missing_link: missing[0] ?? null,
+      buildable: missing.length === 0,
+    };
+  }
+
   private async read(): Promise<CoverageRead> {
     const { observations, scope } = await loadLabObservations(this.pool, this.labId);
+    const observed = observations.map((observation) => ({
+      observation, fields: observedFieldsFor(observation),
+    }));
+    const matchedCounts = new Map<string, number>();
+    const resolvedCounts = new Map<string, number>();
     const detectionBuckets = new Map<string, CoverageDetection[]>();
     const unresolved: Record<Framework, CoverageUnresolvedProposal[]> = {
       'attack-enterprise': [], atlas: [],
@@ -579,10 +706,12 @@ export class LabFrameworkCoverage {
       'attack-enterprise': [], atlas: [],
     };
     const caseCache = new Map<string, LinkedCaseRow | null>();
-    for (const observation of observations) {
+    for (const { observation, fields } of observed) {
       for (const detector of this.detectors) {
-        const matched = this.behaviorFor(detector, observation);
+        const matched = this.behaviorFor(detector, observation, fields);
         if (!matched) continue;
+        const ruleKey = `${matched.detector.framework}:${matched.detector.tactic_id}:${matched.detector.technique_id}`;
+        matchedCounts.set(ruleKey, (matchedCounts.get(ruleKey) ?? 0) + 1);
         const proposal = matched.behavior.proposals[0]!;
         const outcome = resolveProposal(matched.behavior, proposal);
         if (outcome.state === 'unresolved') {
@@ -593,6 +722,7 @@ export class LabFrameworkCoverage {
           }
           continue;
         }
+        resolvedCounts.set(ruleKey, (resolvedCounts.get(ruleKey) ?? 0) + 1);
         const addUnlinked = (reason: CoverageUnlinkedReason): void => {
           if (unlinked[outcome.framework].length >= 40) return;
           const mapping: ResolvedFrameworkMapping = structuredClone(outcome);
@@ -656,13 +786,56 @@ export class LabFrameworkCoverage {
       }
     }
 
+    // Reviewed multi-record sequence rules run over the same normal-ingress
+    // observation set and contribute only when their pinned mapping resolves
+    // and one persisted case contains every contributing evidence ref. Split,
+    // withdrawn and unlinked sequences never advance a tactic cell. The loaded
+    // observations and one live evaluation are shared with this read so the
+    // sequence set is never converted or evaluated twice.
+    const loadedSequences = toLoadedObservations(observations);
+    const evaluatedSequences = evaluateP19Sequences({
+      labId: this.labId, normal: loadedSequences, cases: [],
+    });
+    const observationsByRef = new Map(observations.map((observation) => [observation.ref, observation]));
+    const sequenceCoverage = await collectSequenceCoverage({
+      pool: this.pool, labId: this.labId, observations, sequenceRules: this.sequenceRules,
+      loaded: loadedSequences, evaluated: evaluatedSequences, observationsByRef,
+    });
+    for (const [key, count] of sequenceCoverage.matchedCounts) {
+      matchedCounts.set(key, (matchedCounts.get(key) ?? 0) + count);
+    }
+    for (const [key, count] of sequenceCoverage.resolvedCounts) {
+      resolvedCounts.set(key, (resolvedCounts.get(key) ?? 0) + count);
+    }
+    for (const [key, list] of sequenceCoverage.detectionsByTactic) {
+      const bucket = detectionBuckets.get(key) ?? [];
+      for (const detection of list) {
+        if (bucket.length >= 20) break;
+        bucket.push(detection);
+      }
+      detectionBuckets.set(key, bucket);
+    }
+    for (const framework of frameworks) {
+      for (const proposal of sequenceCoverage.unresolved[framework]) {
+        if (unresolved[framework].length < 40) unresolved[framework].push(proposal);
+      }
+      for (const mapping of sequenceCoverage.unlinked[framework]) {
+        if (unlinked[framework].length < 40) unlinked[framework].push(mapping);
+      }
+    }
+    // Current source visibility is read-only and reported separately from
+    // historical qualifying receipts.
+    const staleAfterSeconds = await loadCoverageStaleAfterSeconds();
+    const sourceVisibility = await loadCoverageSourceVisibility(
+      this.pool, this.labId, observations, new Date().toISOString(), staleAfterSeconds);
+
     // A telemetry_present_no_detection row is only emitted when the declared
     // lab source actually has persisted normal ingress observations in this lab
     // that carry every declared field. Nothing is declared present from a static
     // list alone.
-    const storedFields = observations.map((observation) => ({
+    const storedFields = observed.map(({ observation, fields }) => ({
       source: observation.subject.source,
-      fields: observedFieldsFor(observation),
+      fields,
     }));
     const verifiedTelemetry = new Map<string, Array<{ source: string; fields: string[] }>>();
     for (const entry of this.telemetry) {
@@ -715,6 +888,8 @@ export class LabFrameworkCoverage {
             source: source.source, fields: [...source.fields],
           })),
           detections: structuredClone(detections),
+          buildability: this.buildabilityForRow(
+            framework, tactic.id, observed, matchedCounts, resolvedCounts, detections),
         };
       });
       const counts: CoverageCounts = {
@@ -722,6 +897,24 @@ export class LabFrameworkCoverage {
         not_observable_in_lab: 0, no_evidence_yet: 0,
       };
       for (const row of rows) counts[row.state] += 1;
+      const relevantSources: string[] = [];
+      for (const detector of this.detectors) {
+        if (detector.framework === framework && !relevantSources.includes(detector.source)) {
+          relevantSources.push(detector.source);
+        }
+      }
+      for (const rule of this.sequenceRules) {
+        if (rule.framework !== framework) continue;
+        for (const source of rule.sources) {
+          if (!relevantSources.includes(source)) relevantSources.push(source);
+        }
+      }
+      for (const entry of this.telemetry) {
+        if (entry.framework !== framework) continue;
+        for (const source of entry.sources) {
+          if (!relevantSources.includes(source.source)) relevantSources.push(source.source);
+        }
+      }
       return {
         framework, catalog, tactic_count: tactics.length,
         minimum_target: minimumTargets[framework],
@@ -733,12 +926,21 @@ export class LabFrameworkCoverage {
         tactics: rows,
         unresolved_proposals: structuredClone(unresolved[framework]),
         unlinked_mappings: structuredClone(unlinked[framework]),
+        implemented_capability: implementedCapabilityFor(
+          framework,
+          this.detectors.filter((detector) => detector.framework === framework).length,
+          this.sequenceRules,
+        ),
+        current_visibility: frameworkVisibility(sourceVisibility, relevantSources),
       };
     });
     return {
       v: '1.0', lab_id: this.labId, evidence_basis: 'lab_ingress_observations',
       observation_scope: scope,
       views,
+      source_visibility: sourceVisibility,
+      coverage_history: sequenceCoverage.coverageHistory,
+      visibility_note: 'Current source visibility is reported separately from historical qualifying coverage receipts. A stale, unknown or disconnected source does not erase prior observed coverage and does not imply present visibility.',
     };
   }
 

@@ -16,7 +16,8 @@ export const ParticipantKind = Type.Union([
 export type ParticipantKind = Static<typeof ParticipantKind>;
 export const ParticipantRole = Type.Union([
   Type.Literal('support'), Type.Literal('billing_worker'),
-  Type.Literal('finance_lead'), Type.Literal('customer_agent'),
+  Type.Literal('support_worker'), Type.Literal('finance_lead'),
+  Type.Literal('customer_agent'),
 ]);
 export type ParticipantRole = Static<typeof ParticipantRole>;
 export const FinancialAccess = Type.Union([

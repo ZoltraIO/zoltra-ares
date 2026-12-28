@@ -505,14 +505,16 @@ test('native source read is reported only after a successful sync, including an 
       ]]]));
     assert.equal(records.length, 1);
     const events: string[] = [];
+    const reported: Array<readonly string[] | undefined> = [];
     const base = fakeUploadClient(state, []);
     const client: NativeReadClient = {
       async upload(input) {
         events.push(`upload:${input.cursor}`);
         return base.upload(input);
       },
-      async reportRead(source) {
+      async reportRead(source, acknowledged) {
         events.push(`read:${source}`);
+        reported.push(acknowledged);
         return { v: '1.0', source, read_at: '2026-12-23T01:02:03.000Z' };
       },
     };
@@ -520,6 +522,15 @@ test('native source read is reported only after a successful sync, including an 
     assert.equal(first.result.uploaded, 1);
     assert.deepEqual(first.read, { v: '1.0', source: 'ticketing', read_at: '2026-12-23T01:02:03.000Z' });
     assert.deepEqual(events, ['upload:1', 'read:ticketing']);
+    assert.deepEqual(reported, [undefined]);
+
+    // Source limitations acknowledged by the stream travel with the read report.
+    const acknowledged = await syncAndReportRead(client, state, {
+      orgId: 'org-a', source: 'ticketing', records: [],
+      acknowledged: ['ticketing_public_articles_only', 'mail_current_mailbox_only'],
+    });
+    assert.equal(acknowledged.result.total, 0);
+    assert.deepEqual(reported.at(-1), ['ticketing_public_articles_only', 'mail_current_mailbox_only']);
 
     // A successful read with no new records still confirms the source read.
     events.length = 0;

@@ -109,12 +109,15 @@ export function registerHostedLabRoutes(app: FastifyInstance, deps: HostedLabRou
     }
     try {
       await store.checkConnector(scope);
+      const notices = req.body.acknowledged ?? [];
       const { rows: [row] } = await options.pool.query<{ read_at: Date }>(`
-        INSERT INTO hosted_source_reads (lab_id, source, read_at)
-        VALUES ($1, $2, clock_timestamp())
+        INSERT INTO hosted_source_reads (lab_id, source, read_at, notices)
+        VALUES ($1, $2, clock_timestamp(), $3::jsonb)
         ON CONFLICT (lab_id, source) DO UPDATE
-          SET read_at = GREATEST(hosted_source_reads.read_at, EXCLUDED.read_at)
-        RETURNING read_at`, [scope.labId, scope.source]);
+          SET notices = CASE WHEN EXCLUDED.read_at >= hosted_source_reads.read_at
+                             THEN EXCLUDED.notices ELSE hosted_source_reads.notices END,
+              read_at = GREATEST(hosted_source_reads.read_at, EXCLUDED.read_at)
+        RETURNING read_at`, [scope.labId, scope.source, JSON.stringify(notices)]);
       return { v: '1.0', source: scope.source, read_at: row!.read_at.toISOString() };
     } catch (error) {
       return rejectionReply(reply, error);

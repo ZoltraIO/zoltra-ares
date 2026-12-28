@@ -2,6 +2,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
+import { collectorNotices, type CollectorNotice } from '../../packages/contracts/v1.js';
 import type { AnalystRecordCitation } from './hosted-analyst-facts.js';
 import type { HostedAppOptions } from './hosted-constants.js';
 import { fallbackMemberLabel } from './hosted-labels.js';
@@ -246,6 +247,7 @@ type SearchSourceFreshnessEntry = {
   source_read_at: string | null; stale: boolean;
   last_event_at: string | null; last_attempt_at: string | null; last_error: string | null;
   last_failure_at: string | null; last_failure_reason: string | null;
+  collector_notices: CollectorNotice[];
 };
 export type SearchDefenderCitation = {
   source: 'zoltra'; defender_id: string; defender_label: 'Lab defender';
@@ -285,9 +287,12 @@ type SearchSourceFreshness = {
 // stored failure row (time and closed safe reason code) even after a later
 // successful read clears last_error, so a recovered source's latest outage
 // remains visible; both are null when no failure row is stored for this lab and
-// source. worker carries the stored hosted worker tick record (last_run_at /
-// last_result), or nulls when none is stored. Missing records stay null rather
-// than being inferred. Sources named
+// source. collector_notices carries the bounded notices persisted with the last
+// confirmed read (normalized to the closed enum), so a quiet source whose
+// collector log was partial or unavailable stays distinct from genuine no
+// activity; it is an empty list when no notices were stored. worker carries the
+// stored hosted worker tick record (last_run_at / last_result), or nulls when
+// none is stored. Missing records stay null rather than being inferred. Sources named
 // only by the request are kept so an empty result can be told apart from a
 // source the lab does not collect.
 async function searchSourceFreshness(
@@ -302,10 +307,11 @@ async function searchSourceFreshness(
     [labId]);
   const reads = await pool.query<{
     source: string; read_at: Date | null; last_attempt_at: Date | null; last_error: string | null;
-    last_failure_at: Date | null; last_failure_reason: string | null;
+    last_failure_at: Date | null; last_failure_reason: string | null; notices: unknown;
   }>(`
     SELECT COALESCE(r.source, f.source) AS source,
            r.read_at,
+           r.notices,
            CASE
              WHEN r.read_at IS NULL THEN f.attempted_at
              WHEN f.attempted_at IS NULL THEN r.read_at
@@ -317,7 +323,7 @@ async function searchSourceFreshness(
            END AS last_error,
            f.attempted_at AS last_failure_at,
            f.reason AS last_failure_reason
-    FROM (SELECT source, read_at FROM hosted_source_reads WHERE lab_id=$1) r
+    FROM (SELECT source, read_at, notices FROM hosted_source_reads WHERE lab_id=$1) r
     FULL OUTER JOIN (SELECT source, attempted_at, reason FROM hosted_source_failures WHERE lab_id=$1) f
       ON r.source = f.source`, [labId]);
   const workerRow = (await pool.query<{ last_run_at: Date; last_result: SearchWorkerResult }>(
@@ -344,7 +350,7 @@ async function searchSourceFreshness(
         return {
           source, collected: false, state: 'unavailable', source_read_at: null, stale: false,
           last_event_at: null, last_attempt_at: null, last_error: null,
-          last_failure_at: null, last_failure_reason: null,
+          last_failure_at: null, last_failure_reason: null, collector_notices: [],
         };
       }
       const read = confirmed.get(source);
@@ -354,11 +360,13 @@ async function searchSourceFreshness(
       const lastError = read?.last_error ?? null;
       const lastFailureAt = read?.last_failure_at?.toISOString() ?? null;
       const lastFailureReason = read?.last_failure_reason ?? null;
+      const notices = collectorNotices(read?.notices);
       if (!readAt) {
         return {
           source, collected: true, state: 'unknown', source_read_at: null, stale: false,
           last_event_at: lastEventAt, last_attempt_at: lastAttemptAt, last_error: lastError,
           last_failure_at: lastFailureAt, last_failure_reason: lastFailureReason,
+          collector_notices: notices,
         };
       }
       const sourceReadAt = readAt.toISOString();
@@ -368,6 +376,7 @@ async function searchSourceFreshness(
         source_read_at: sourceReadAt, stale,
         last_event_at: lastEventAt, last_attempt_at: lastAttemptAt, last_error: lastError,
         last_failure_at: lastFailureAt, last_failure_reason: lastFailureReason,
+        collector_notices: notices,
       };
     });
   return { checked_at: nowIso, stale_after_seconds: staleAfterSeconds, worker, sources };

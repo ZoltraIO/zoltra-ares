@@ -16,7 +16,8 @@ import { connector, disposableLab, invoice, operator } from '../../apps/api/synt
 import { InvoiceObservation } from '../../packages/contracts/p03.js';
 import { Store } from '../../packages/core/store.js';
 import {
-  ConnectorSourceFailure, SOURCE_FAILURE_REASONS, type ConnectorAck, type ConnectorUpload,
+  COLLECTOR_NOTICES, ConnectorSourceFailure, SOURCE_FAILURE_REASONS,
+  type ConnectorAck, type ConnectorUpload,
 } from '../../packages/contracts/v1.js';
 import { ERP_TOKENS, ErpFixture, baseConfig, makeErpDocuments } from '../p03/fixture.js';
 
@@ -187,6 +188,19 @@ test('connector reports a confirmed source read for its bound token', async () =
     replyReadAt = 'not-a-time';
     await assert.rejects(client.reportRead('erp'), { message: 'Invalid source read acknowledgment' });
     assert.equal(requests.length, 3);
+    replyReadAt = '2026-12-23T01:02:03.000Z';
+    await client.reportRead('erp', [
+      'erp_current_snapshot_only', 'mail_current_mailbox_only', 'erp_current_snapshot_only',
+    ]);
+    assert.deepEqual(requests[3], {
+      method: 'POST', url: sourceReadPath, authorization: `Bearer ${fixtureToken}`,
+      body: { v: '1.0', acknowledged: ['erp_current_snapshot_only', 'mail_current_mailbox_only'] },
+    });
+    await assert.rejects(client.reportRead('erp', ['not_a_collector_notice']),
+      { message: 'Invalid collector notice' });
+    await assert.rejects(client.reportRead('erp', COLLECTOR_NOTICES.slice(0, 21)),
+      { message: 'Invalid collector notice' });
+    assert.equal(requests.length, 4, 'invalid notices never reach the network');
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve())));

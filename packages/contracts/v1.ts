@@ -94,9 +94,65 @@ export const ConnectorAck = Type.Object({
 }, Closed);
 export const ConnectorPoll = Type.Object({ v: Version }, Closed);
 export const ConnectorIdle = Type.Object({ v: Version, work: Type.Null() }, Closed);
+// Closed collector availability notices. A connector may include the bounded
+// notices that describe what its source collection could and could not see, so
+// a hosted read keeps "the source log was unavailable" separate from "the
+// source had no activity". Codes are fixed safe strings and never raw collector
+// error text.
+export const COLLECTOR_NOTICES = [
+  'agent_action_prior_revision_history_unavailable',
+  'agent_action_receipts_from_persisted_p08_actions',
+  'agent_action_receipts_unavailable_p08_tables_absent',
+  'agent_assignment_receipts_from_p04_work_steps',
+  'agent_non_business_queue_items_excluded',
+  'agent_tool_decision_input_provenance_from_turn_packet',
+  'agent_tool_decision_input_provenance_unavailable_p08_tables_absent',
+  'agent_tool_decisions_from_persisted_p08_receipts',
+  'agent_tool_decisions_unavailable_p08_tables_absent',
+  'erp_current_snapshot_only',
+  'erp_prior_revision_history_unavailable',
+  'identity_current_account_state_only',
+  'identity_site_local_role_state_partial',
+  'keycloak_current_realm_roles_not_historical',
+  'keycloak_retained_events_only',
+  'mail_current_mailbox_only',
+  'mail_envelope_metadata_only',
+  'mail_envelope_unavailable',
+  'mail_message_content_excluded',
+  'mail_non_org_messages_excluded',
+  'operator_action_receipts_excluded',
+  'product_http_route_and_session_not_recorded_by_p04',
+  'settlement_result_steps_only',
+  'ticketing_internal_notes_excluded',
+  'ticketing_public_articles_only',
+] as const;
+export type CollectorNotice = (typeof COLLECTOR_NOTICES)[number];
+export const CollectorNoticeSchema = Type.Union(COLLECTOR_NOTICES.map((notice) => Type.Literal(notice)));
+export const CollectorNoticeList = Type.Array(CollectorNoticeSchema, {
+  maxItems: 20, uniqueItems: true,
+});
+const CollectorNoticeCodes: ReadonlySet<string> = new Set(COLLECTOR_NOTICES);
+// Normalize a stored or received notice list to the closed enum, in first-seen
+// order, deduplicated and capped at 20. Unknown entries are dropped rather than
+// echoed, so stored JSONB cannot widen the closed contract.
+export function collectorNotices(value: unknown): CollectorNotice[] {
+  if (!Array.isArray(value)) return [];
+  const notices: CollectorNotice[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !CollectorNoticeCodes.has(entry)) continue;
+    const notice = entry as CollectorNotice;
+    if (notices.includes(notice)) continue;
+    notices.push(notice);
+    if (notices.length >= 20) break;
+  }
+  return notices;
+}
 // A connector confirms the source bound to its own scoped bearer token was read
 // successfully. The server stamps read_at; the request never names a source.
-export const ConnectorSourceRead = Type.Object({ v: Version }, Closed);
+// Optional acknowledged carries bounded collector notices with the read.
+export const ConnectorSourceRead = Type.Object({
+  v: Version, acknowledged: Type.Optional(CollectorNoticeList),
+}, Closed);
 export const ConnectorSourceReadAck = Type.Object({
   v: Version, source: Id, read_at: Time,
 }, Closed);
